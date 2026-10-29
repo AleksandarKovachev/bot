@@ -1,0 +1,671 @@
+# Review package: snapshot t1b-base..t1b-head
+
+## Stat
+ src/po3bt/sim/backtest.py | 55 ++++++++++++++++++++++++++++++++++++++++++++++---------
+ 1 file changed, 46 insertions(+), 9 deletions(-)
+ tests/sim/test_backtest.py | 60 +++++++++++++++++++++++++++++++++++++++++++++++++++++++++---
+ 1 file changed, 57 insertions(+), 3 deletions(-)
+ tests/sim/test_lookahead.py | 17 +++++++++++++----
+ 1 file changed, 13 insertions(+), 4 deletions(-)
+ tests/sim/test_intrabar_mode.py | 4 ++--
+ 1 file changed, 2 insertions(+), 2 deletions(-)
+
+## Diff
+diff --git a/src/po3bt/sim/backtest.py b/src/po3bt/sim/backtest.py
+index c87c0b6..8ddc0b4 100644
+--- a/src/po3bt/sim/backtest.py
++++ b/src/po3bt/sim/backtest.py
+@@ -35,20 +35,21 @@ from po3bt.sim.fees import (
+     trades_fill,
+ )
+ from po3bt.sim.forming import MINUTE_SECS
+ from po3bt.sim.intrabar import (
+     first_confluence,
+     first_signal,
+     max_minute_for,
+     mid_reaction_sources,
+     smt_sources,
+ )
++from po3bt.stats.features import TOUCH_WINDOWS
+ from po3bt.timeutil import ny_hour, ny_weekday, regime_of, session_of
+ 
+ SYMBOLS = {
+     "btc": "BTCUSDT",
+     "eth": "ETHUSDT",
+     "sol": "SOLUSDT",
+     "xrp": "XRPUSDT",
+     "doge": "DOGEUSDT",
+ }
+ WARMUP_BARS = 300  # bars of the longest timeframe loaded before start_ts so the ATR has settled
+@@ -57,35 +58,35 @@ DAY_S = 86400
+ COUNT_KEYS = (
+     "expected", "missing", "windows", "signals", "bets", "no_signal", "conflict", "no_data",
+     "no_price", "no_fill", "no_trades", "above_cap", "unresolved", "fee_unknown", "filtered",
+     "overlap",
+ )  # fmt: skip
+ NOT_A_SIGNAL = {"none": "no_signal", "conflict": "conflict", "no_data": "no_data"}
+ 
+ BET_DTYPES = {
+     "slug": "object", "start_ts": "int64", "decision_ts": "int64", "minute": "int64",
+     "dir": "int64", "signal": "object", "tfs": "object", "kind": "object", "mid": "float64",
+-    "cycles": "object", "smt_cycle": "object", "overlap": "bool", "smt_x1": "float64",
++    "strength": "float64", "first_touch": "bool", "cycles": "object", "smt_cycle": "object", "overlap": "bool", "smt_x1": "float64",
+     "smt_y1": "float64", "smt_x2": "float64", "smt_y2": "float64", "entry": "float64",
+     "entry_delay_s": "int64", "quote_ts": "int64", "fill": "object", "fee_ps": "float64",
+     "fee_rate": "float64", "fee_exponent": "float64", "outcome": "int64", "won": "bool",
+     "pnl": "float64", "stake": "float64", "session": "object", "hour": "int64",
+     "weekday": "int64", "regime": "object", "fee_regime": "object", "holdout": "bool",
+ }  # fmt: skip
+ 
+ QUOTE_CAP = 0.99  # the most a quote fill pays per share; s.price_cap then skips a bet above it
+ MAX_QUOTE_AGE_S = 120  # last_quote: the oldest quote before the decision it still takes
+ 
+ # The signals that read B, the SMT of the chart against its correlates.
+ _SMT_SIGNALS = frozenset({"smt", "confluence"})
+ # The frame columns a bet reads off the bar of A's largest fired timeframe, and of B's.
+-_MID_DETAIL = ("kind", "mid")
++_MID_DETAIL = ("kind", "mid", "strength")
+ _SMT_DETAIL = ("cycles", "line_id", "x1", "y1", "x2", "y2")
+ 
+ 
+ @dataclass(frozen=True)
+ class BacktestResult:
+     bets: pd.DataFrame
+     counts: dict[str, int]
+ 
+ 
+ @dataclass(frozen=True)
+@@ -108,20 +109,21 @@ _NO_SMT = _SmtBar(tf="", cycles="", line_id=-1, line=(math.nan,) * 4)  # a bet B
+ 
+ 
+ @dataclass(frozen=True)
+ class _Decision:
+     dir: int
+     fired: list[str]
+     reason: str
+     minute: int = 0
+     kind: str | None = None
+     mid: float = math.nan
++    strength: float = math.nan
+     b_fired: list[str] | None = None  # confluence only: B's timeframes, while fired has A's
+     smt: _SmtBar = _NO_SMT
+ 
+     @property
+     def tfs(self) -> str:
+         if self.b_fired is None:
+             return "+".join(self.fired)
+         return f"A:{'+'.join(self.fired)}|B:{'+'.join(self.b_fired)}"
+ 
+     @property
+@@ -163,22 +165,25 @@ def run_backtest(s: BacktestSettings, cache_dir: Path) -> BacktestResult:
+     "trades" walks the window's real buys of the bet's side in [decision_ts + s.latency_s,
+     that + s.fill_window_s] until s.stake is spent, at their own prices; and "last_quote"
+     buys at the last quote at or before decision_ts, at most MAX_QUOTE_AGE_S old, a price
+     from before the decision kept only as the optimistic baseline. A quote fill adds
+     s.premium and pays at most QUOTE_CAP. Fees are charged at the fill price.
+ 
+     A bet records that decision_ts, the minute (0 after close), its fill, quote_ts (the
+     second of the quote or of the last trade that priced it) and entry_delay_s = quote_ts -
+     decision_ts, negative only under "last_quote"; and the market's fee_rate and
+     fee_exponent (0 and 1 when it charges no fee). The filters, the holdout and the New York
+-    context go by t0. It also records its signal; kind and mid from A's largest fired
+-    timeframe (None and NaN without A); and from B's the fired cycles, the longest of them
++    context go by t0. It also records its signal; kind, mid and strength from A's largest
++    fired timeframe (None and NaN without A; strength is the close's distance past the mid in
++    half-band widths); first_touch, whether no earlier signal on its (mid, dir) level fired
++    within TOUCH_WINDOWS windows before the decision (always True without A), counting
++    signals the filters or the pricing dropped; and from B's the fired cycles, the longest of them
+     as smt_cycle and its SMT line as smt_x1, smt_y1, smt_x2, smt_y2 ("" and NaN without B),
+     as they stood at the decision. tfs joins the fired timeframes with "+", for
+     confluence reads "A:<A's tfs>|B:<B's tfs>", and for a baseline "baseline:<kind>".
+ 
+     windows counts the stored markets of the range, and each ends in exactly one of the counts:
+     unresolved, fee_unknown, no_signal, conflict, no_data, filtered, no_price, no_fill,
+     no_trades, above_cap or bets. signals counts the windows that had a signal, so it equals
+     bets + filtered + no_price + no_fill + no_trades + above_cap. A quote fill without a
+     quote in time is no_price; under "trades" a window whose trades were never synced is
+     no_trades, and one whose buys fall short of the stake no_fill; a fill above s.price_cap
+@@ -203,49 +208,52 @@ def run_backtest(s: BacktestSettings, cache_dir: Path) -> BacktestResult:
+     markets = load_markets(cache_dir, s.asset, s.duration)
+     in_range = markets[(markets["start_ts"] >= s.start_ts) & (markets["start_ts"] < s.end_ts)]
+     windows = in_range.sort_values("start_ts", kind="stable").to_dict("records")
+     counts = dict.fromkeys(COUNT_KEYS, 0)
+     starts = window_starts(s.duration, s.start_ts, s.end_ts)
+     counts["expected"] = len({slug_for(s.asset, s.duration, ts) for ts in starts})
+     counts["windows"] = len(windows)
+     counts["missing"] = counts["expected"] - counts["windows"]
+     rows: list[dict] = []
+     triggered: set[tuple[str, str, int, int]] = set()  # the SMT lines that placed a bet so far
++    touches: defaultdict[tuple[float, int], list[int]] = defaultdict(list)  # (mid, dir) -> ts
++    touch_span_s = TOUCH_WINDOWS * WINDOW_S[s.duration]
+ 
+     if windows:
+         decide = DECIDERS[s.mode](s, *_load_candles(s, cache_dir))
+         price = PRICERS[s.fill](s, cache_dir, {window["slug"] for window in windows})
+         holdout_from = s.start_ts + (1 - s.holdout_frac) * (s.end_ts - s.start_ts)
+ 
+         for window in windows:
+             t0 = window["start_ts"]
+             if window["outcome"] not in (0, 1):
+                 counts["unresolved"] += 1
+                 continue
+             if not window["fee_known"]:
+                 counts["fee_unknown"] += 1
+                 continue
+ 
+             decision = decide(t0)
+             if decision.reason != "signal":
+                 counts[NOT_A_SIGNAL[decision.reason]] += 1
+                 continue
+             counts["signals"] += 1
++            decision_ts = t0 + MINUTE_SECS * decision.minute
++            first_touch = _record_touch(touches, decision, decision_ts, touch_span_s)
+ 
+             session = session_of(t0) or "none"
+             hour = ny_hour(t0)
+             weekday = ny_weekday(t0)
+             if not _allowed(s, session, hour, weekday):
+                 counts["filtered"] += 1
+                 continue
+ 
+-            decision_ts = t0 + MINUTE_SECS * decision.minute
+             fill = price(window["slug"], decision_ts, decision.dir, window["end_ts"])
+             if not isinstance(fill, Fill):
+                 counts[fill] += 1
+                 continue
+             entry = fill.price
+             if entry > s.price_cap:
+                 counts["above_cap"] += 1
+                 continue
+ 
+             counts["bets"] += 1
+@@ -261,20 +269,22 @@ def run_backtest(s: BacktestSettings, cache_dir: Path) -> BacktestResult:
+                 {
+                     "slug": window["slug"],
+                     "start_ts": t0,
+                     "decision_ts": decision_ts,
+                     "minute": decision.minute,
+                     "dir": decision.dir,
+                     "signal": s.signal,
+                     "tfs": decision.tfs,
+                     "kind": decision.kind,
+                     "mid": decision.mid,
++                    "strength": decision.strength,
++                    "first_touch": first_touch,
+                     "cycles": decision.smt.cycles,
+                     "smt_cycle": decision.smt.cycle,
+                     "overlap": overlap,
+                     "smt_x1": x1,
+                     "smt_y1": y1,
+                     "smt_x2": x2,
+                     "smt_y2": y2,
+                     "entry": entry,
+                     "entry_delay_s": fill.quote_ts - decision_ts,
+                     "quote_ts": fill.quote_ts,
+@@ -322,22 +332,22 @@ def _after_close(
+ def _mid_after_close(
+     s: BacktestSettings, candles: pd.DataFrame, correlates: Sequence[pd.DataFrame]
+ ) -> Callable[[int], _Decision]:
+     a = _TfBars(_signal_frames(s, candles), _MID_DETAIL)
+     window_secs = WINDOW_S[s.duration]
+ 
+     def decide(t0: int) -> _Decision:
+         direction, fired, reason = decide_arrays(a.arrays, t0, window_secs, s.rule, s.rule_n)
+         if reason != "signal":
+             return _Decision(direction, fired, reason)
+-        kind, mid = a.detail(fired[-1], t0)
+-        return _Decision(direction, fired, reason, kind=kind, mid=mid)
++        kind, mid, strength = a.detail(fired[-1], t0)
++        return _Decision(direction, fired, reason, kind=kind, mid=mid, strength=strength)
+ 
+     return decide
+ 
+ 
+ def _smt_after_close(
+     s: BacktestSettings, candles: pd.DataFrame, correlates: Sequence[pd.DataFrame]
+ ) -> Callable[[int], _Decision]:
+     b = _TfBars(_smt_frames(s, candles, correlates), _SMT_DETAIL)
+     window_secs = WINDOW_S[s.duration]
+ 
+@@ -366,23 +376,32 @@ def _confluence_after_close(
+             t0,
+             window_secs,
+             s.rule,
+             s.rule_n,
+             s.smt_rule,
+             s.smt_rule_n,
+             s.confluence_k,
+         )
+         if reason != "signal":
+             return _Decision(direction, a_fired, reason)
+-        kind, mid = a.detail(a_fired[-1], t0)
++        kind, mid, strength = a.detail(a_fired[-1], t0)
+         smt = _smt_bar(b, b_fired[-1], b_ts)  # B's bar where it agreed, up to k windows back
+-        return _Decision(direction, a_fired, reason, kind=kind, mid=mid, b_fired=b_fired, smt=smt)
++        return _Decision(
++            direction,
++            a_fired,
++            reason,
++            kind=kind,
++            mid=mid,
++            strength=strength,
++            b_fired=b_fired,
++            smt=smt,
++        )
+ 
+     return decide
+ 
+ 
+ def _baseline_after_close(
+     s: BacktestSettings, candles: pd.DataFrame, correlates: Sequence[pd.DataFrame]
+ ) -> Callable[[int], _Decision]:
+     # the chart's 1m candles as arrays; baseline_dir reads only those before t0
+     ts, open_, high, low, close = (
+         candles[column].to_numpy() for column in ("ts", "open", "high", "low", "close")
+@@ -425,20 +444,21 @@ def _mid_intrabar(
+         if decision.reason != "signal":
+             return _Decision(decision.dir, decision.fired, decision.reason)
+         detail = decision.readings[decision.fired[-1]].detail
+         return _Decision(
+             decision.dir,
+             decision.fired,
+             decision.reason,
+             decision.minute,
+             detail["kind"],
+             detail["mid"],
++            detail["strength"],
+         )
+ 
+     return decide
+ 
+ 
+ def _smt_intrabar(
+     s: BacktestSettings, candles: pd.DataFrame, correlates: Sequence[pd.DataFrame]
+ ) -> Callable[[int], _Decision]:
+     sources = smt_sources(s, candles, correlates)
+     max_minute = max_minute_for(s)
+@@ -477,20 +497,21 @@ def _confluence_intrabar(
+             return _Decision(decision.dir, decision.fired, decision.reason)
+         detail = decision.readings[decision.fired[-1]].detail
+         b_largest = decision.b_fired[-1]
+         return _Decision(
+             decision.dir,
+             decision.fired,
+             decision.reason,
+             decision.minute,
+             detail["kind"],
+             detail["mid"],
++            detail["strength"],
+             b_fired=decision.b_fired,
+             smt=_smt_reading(b_largest, decision.b_readings[b_largest]),
+         )
+ 
+     return decide
+ 
+ 
+ # the intrabar decision of each signal
+ _INTRABAR_SIGNALS = {
+     "mid": _mid_intrabar,
+@@ -669,20 +690,36 @@ def _smt_bar(b: _TfBars, tf: str, decision_ts: int) -> _SmtBar:
+ 
+ def _smt_reading(tf: str, reading: TfReading) -> _SmtBar:
+     # an SmtIntrabar reading as mode 1's _smt_bar gives a closed bar's
+     line = reading.detail["line"]
+     if line is None:
+         return _SmtBar(tf, reading.detail["cycles"], -1, _NO_SMT.line)
+     coords = (float(line.x1_ts), float(line.y1), float(line.x2_ts), float(line.y2))
+     return _SmtBar(tf, reading.detail["cycles"], line.id_ts, coords)
+ 
+ 
++def _record_touch(
++    touches: defaultdict[tuple[float, int], list[int]],
++    decision: _Decision,
++    decision_ts: int,
++    span_s: int,
++) -> bool:
++    # Whether no earlier signal on this (mid, dir) fired in (decision_ts - span_s,
++    # decision_ts); records the signal. A signal without a mid is a first touch.
++    if math.isnan(decision.mid):
++        return True
++    seen = touches[(decision.mid, decision.dir)]
++    first = not any(decision_ts - span_s < ts < decision_ts for ts in seen)
++    seen.append(decision_ts)
++    return first
++
++
+ def _overlaps(
+     key: tuple[str, str, int, int] | None, triggered: set[tuple[str, str, int, int]]
+ ) -> bool:
+     # Whether an earlier bet of the run came from this bet's SMT line; records the line.
+     if key is None:
+         return False
+     seen = key in triggered
+     triggered.add(key)
+     return seen
+ 
+diff --git a/tests/sim/test_backtest.py b/tests/sim/test_backtest.py
+index 4eac389..624ecc1 100644
+--- a/tests/sim/test_backtest.py
++++ b/tests/sim/test_backtest.py
+@@ -24,47 +24,49 @@ from fixtures.synthetic_cache import (
+     SYMBOL,
+     UNRESOLVED_OFFSET,
+     WARMUP_S,
+     WIN_OFFSET,
+     build_synthetic_cache,
+     one_minute_path,
+     synthetic_market,
+ )
+ 
+ from po3bt.data.polymarket import LONG_NAMES, slug_for, window_starts
++from po3bt.data.bars import resample
++from po3bt.data.binance import load_1m
+ from po3bt.data.sync import BINANCE_SYMBOLS
+ from po3bt.data.store import (
+     load_markets,
+     load_prices,
+     load_trade_slugs,
+     markets_frame,
+     prices_frame,
+     save_markets,
+     save_prices,
+     save_trade_slugs,
+ )
+ from po3bt.indicator.smt import CORRELATES, SmtLine
+ from po3bt.settings import FILLS, BacktestSettings
+ from po3bt.signals.intrabar import TfReading
+-from po3bt.signals.mid_reaction import MidReactionCfg
++from po3bt.signals.mid_reaction import MidReactionCfg, mid_reaction_series
+ from po3bt.signals.smt_signal import SmtCfg
+ from po3bt.sim import backtest
+ from po3bt.sim.backtest import run_backtest
+ from po3bt.sim.fees import bet_result, fee_per_share
+ 
+ WIN_T0 = START_TS + WIN_OFFSET
+ NO_PRICE_T0 = START_TS + NO_PRICE_OFFSET
+ LOSS_T0 = START_TS + LOSS_OFFSET
+ 
+ BET_COLUMNS = [
+     "slug", "start_ts", "decision_ts", "minute", "dir", "signal", "tfs", "kind", "mid",
+-    "cycles", "smt_cycle", "overlap", "smt_x1", "smt_y1", "smt_x2", "smt_y2", "entry",
++    "strength", "first_touch", "cycles", "smt_cycle", "overlap", "smt_x1", "smt_y1", "smt_x2", "smt_y2", "entry",
+     "entry_delay_s", "quote_ts", "fill", "fee_ps", "fee_rate", "fee_exponent", "outcome",
+     "won", "pnl", "stake", "session", "hour", "weekday", "regime", "fee_regime", "holdout",
+ ]  # fmt: skip
+ SMT_COLUMNS = [
+     "signal", "cycles", "smt_cycle", "overlap", "smt_x1", "smt_y1", "smt_x2", "smt_y2"
+ ]  # fmt: skip
+ COUNT_KEYS = {
+     "expected", "missing", "windows", "signals", "bets", "no_signal", "conflict", "no_data",
+     "no_price", "no_fill", "no_trades", "above_cap", "unresolved", "fee_unknown", "filtered",
+     "overlap",
+@@ -72,20 +74,22 @@ COUNT_KEYS = {
+ OUTCOMES = (
+     "unresolved", "fee_unknown", "no_signal", "conflict", "no_data", "filtered", "no_price",
+     "no_fill", "no_trades", "above_cap", "bets",
+ )  # fmt: skip
+ # the outcomes of a window with a signal
+ SIGNAL_OUTCOMES = ("bets", "filtered", "no_price", "no_fill", "no_trades", "above_cap")
+ WINDOWS_IN_AN_HOUR = 12
+ DECISION_FIELDS = ["slug", "start_ts", "dir", "tfs", "kind", "mid", "entry"]
+ SMT_DECISION_FIELDS = [*DECISION_FIELDS, *SMT_COLUMNS]
+ ENTRY = 0.505
++STRENGTH_WIN = 28 / 9  # close 4159 on the RHRL 4131, half-band 9
++STRENGTH_LOSS = 7 / 9  # close 4205 on the RHRL 4212
+ FEE_PS = fee_per_share(ENTRY, FEE_RATE, FEE_EXPONENT, True)
+ # Keeps the warm-up of a day-long SMT cycle (3 days) or of 300 15m bars inside the month.
+ WALK_START_TS = MONTH_START_TS + 4 * 86400
+ 
+ 
+ @pytest.fixture(autouse=True)
+ def no_network(monkeypatch):
+     def refuse(*args, **kwargs):
+         raise AssertionError("the backtest must read the cache, never the network")
+ 
+@@ -335,21 +339,22 @@ def test_holdout_fraction_extremes_cover_none_or_all_of_the_range(
+ 
+ def test_bets_have_numeric_dtypes_and_bool_flags(tmp_path, settings):
+     result = run_backtest(settings, tmp_path)
+ 
+     dtypes = result.bets.dtypes.astype(str).to_dict()
+     assert dtypes["start_ts"] == dtypes["dir"] == dtypes["outcome"] == "int64"
+     assert dtypes["decision_ts"] == dtypes["minute"] == dtypes["entry_delay_s"] == "int64"
+     assert dtypes["quote_ts"] == dtypes["hour"] == dtypes["weekday"] == "int64"
+     assert dtypes["won"] == dtypes["holdout"] == "bool"
+     assert dtypes["fill"] == "object"
+-    for column in ("mid", "entry", "fee_ps", "fee_rate", "fee_exponent", "pnl", "stake"):
++    assert dtypes["first_touch"] == "bool"
++    for column in ("mid", "strength", "entry", "fee_ps", "fee_rate", "fee_exponent", "pnl", "stake"):
+         assert dtypes[column] == "float64"
+ 
+ 
+ def test_stake_and_premium_flow_into_entry_and_pnl(tmp_path, settings):
+     s = dataclasses.replace(settings, stake=20.0, premium=0.02)
+ 
+     result = run_backtest(s, tmp_path)
+ 
+     win = result.bets.iloc[0]
+     entry = 0.495 + 0.02
+@@ -975,39 +980,88 @@ def test_smt_min_corr_up_to_the_assets_correlates_runs(tmp_path, smt_settings):
+ 
+ 
+ def test_the_symbol_tables_agree():
+     assert set(backtest.SYMBOLS) == set(BINANCE_SYMBOLS) == set(CORRELATES) == set(LONG_NAMES)
+     assert {"xrp", "doge"} <= set(backtest.SYMBOLS)
+     for asset, symbol in backtest.SYMBOLS.items():
+         assert BINANCE_SYMBOLS[asset][0] == symbol
+         assert set(CORRELATES[asset]) <= set(BINANCE_SYMBOLS[asset])
+ 
+ 
++def test_strength_of_a_mid_bet_is_the_series_value_of_its_bar(tmp_path, settings):
++    result = run_backtest(settings, tmp_path)
++
++    bets = result.bets.set_index("start_ts")
++    assert bets.loc[WIN_T0, "strength"] == pytest.approx(STRENGTH_WIN)
++    assert bets.loc[LOSS_T0, "strength"] == pytest.approx(STRENGTH_LOSS)
++    series = mid_reaction_series(
++        resample(load_1m(SYMBOL, settings.start_ts - 3600, settings.end_ts, tmp_path), "5m"),
++        300,
++        settings.mid,
++        settings.po3,
++        settings.dr_width,
++    )
++    bar = series[series["close_ts"] == WIN_T0].iloc[0]
++    assert bets.loc[WIN_T0, "strength"] == bar["strength"]
++
++
++def test_second_signal_on_the_same_level_within_three_windows_is_not_a_first_touch(
++    tmp_path, settings
++):
++    s = dataclasses.replace(settings, fill="next_quote")  # prices NO_PRICE too
++
++    bets = run_backtest(s, tmp_path).bets.set_index("start_ts")
++
++    assert bets.loc[WIN_T0, "mid"] == bets.loc[NO_PRICE_T0, "mid"]
++    assert bets.loc[WIN_T0, "first_touch"]
++    assert not bets.loc[NO_PRICE_T0, "first_touch"]
++    assert bets.loc[LOSS_T0, "first_touch"]
++
++
++def test_a_signal_dropped_by_the_price_cap_still_counts_as_a_touch(tmp_path, settings):
++    s = dataclasses.replace(settings, fill="next_quote", price_cap=0.6)  # WIN is above the cap
++
++    bets = run_backtest(s, tmp_path).bets.set_index("start_ts")
++
++    assert WIN_T0 not in bets.index
++    assert not bets.loc[NO_PRICE_T0, "first_touch"]
++
++
++def test_a_bet_without_a_mid_has_nan_strength_and_is_a_first_touch(tmp_path, smt_settings):
++    result = run_backtest(smt_settings, tmp_path)
++
++    assert len(result.bets) > 0
++    assert result.bets["strength"].isna().all()
++    assert result.bets["first_touch"].all()
++
++
+ # --- signals B (SMT) and C (confluence) -------------------------------------------------
+ 
+ 
+ def test_mid_signal_results_unchanged(tmp_path):
+     s = build_synthetic_cache(tmp_path, correlates=True)
+ 
+     result = run_backtest(s, tmp_path)
+ 
+     plan_1_columns = [column for column in BET_COLUMNS if column not in SMT_COLUMNS]
+     golden = pd.DataFrame(
+         {
+             "slug": [slug_for(ASSET, DURATION, WIN_T0), slug_for(ASSET, DURATION, LOSS_T0)],
+             "start_ts": [WIN_T0, LOSS_T0],
+             "decision_ts": [WIN_T0, LOSS_T0],
+             "minute": [0, 0],
+             "dir": [1, -1],
+             "tfs": ["5m", "5m"],
+             "kind": ["RHRL", "RHRL"],
+             "mid": [4131.0, 4212.0],
++            "strength": [STRENGTH_WIN, STRENGTH_LOSS],
++            "first_touch": [True, True],
+             "entry": [ENTRY, ENTRY],
+             "entry_delay_s": [-30, -20],
+             "quote_ts": [WIN_T0 - 30, LOSS_T0 - 20],
+             "fill": ["last_quote", "last_quote"],
+             "fee_ps": [FEE_PS, FEE_PS],
+             "fee_rate": [FEE_RATE, FEE_RATE],
+             "fee_exponent": [FEE_EXPONENT, FEE_EXPONENT],
+             "outcome": [1, 1],
+             "won": [True, False],
+             "pnl": [bet_result(10, ENTRY, FEE_PS, True), bet_result(10, ENTRY, FEE_PS, False)],
+diff --git a/tests/sim/test_lookahead.py b/tests/sim/test_lookahead.py
+index 12f26c6..376f9df 100644
+--- a/tests/sim/test_lookahead.py
++++ b/tests/sim/test_lookahead.py
+@@ -17,22 +17,25 @@ from fixtures.synthetic_cache import (
+     LOSS_OFFSET,
+     START_TS,
+     WIN_OFFSET,
+     build_synthetic_cache,
+ )
+ 
+ from po3bt.data.polymarket import slug_for
+ from po3bt.data.store import load_prices, load_trades, save_prices, save_trades
+ from po3bt.sim.backtest import run_backtest
+ 
+-SAME = ["dir", "decision_ts", "minute", "kind", "mid", "smt_cycle", "entry", "quote_ts"]
+-SIGNALS = ["mid", "smt", "confluence"]
++SAME = [
++    "dir", "decision_ts", "minute", "kind", "mid", "strength", "first_touch", "smt_cycle",
++    "entry", "quote_ts",
++]  # fmt: skip
++SIGNALS = ["mid", "smt", "confluence", "baseline"]
+ MODES = ["after_close", "intrabar"]
+ FILLS = ["next_quote", "trades"]
+ WIN_SLUG = slug_for(ASSET, DURATION, START_TS + WIN_OFFSET)
+ LOSS_SLUG = slug_for(ASSET, DURATION, START_TS + LOSS_OFFSET)
+ 
+ 
+ @pytest.fixture(autouse=True)
+ def no_network(monkeypatch):
+     def refuse(*args, **kwargs):
+         raise AssertionError("the backtest must read the cache, never the network")
+@@ -42,21 +45,21 @@ def no_network(monkeypatch):
+ 
+ def _build(cache_dir, signal, mode, fill):
+     cache_dir.mkdir(parents=True, exist_ok=True)
+     base = build_synthetic_cache(
+         cache_dir,
+         intrabar=mode == "intrabar",
+         correlates=signal != "mid",
+         trades=fill == "trades",
+         smt_minute_trades=True,
+     )
+-    return dataclasses.replace(base, signal=signal, mode=mode, fill=fill)
++    return dataclasses.replace(base, signal=signal, mode=mode, fill=fill, baseline="momentum")
+ 
+ 
+ def _corrupt_candles_from(cache_dir, ts):
+     for path in (cache_dir / "binance").glob("*/*.parquet"):
+         frame = pd.read_parquet(path)
+         frame.loc[frame["ts"] >= ts, ["open", "high", "low", "close"]] *= 1.5
+         frame.to_parquet(path, index=False)
+ 
+ 
+ def _corrupt_quotes_before(cache_dir, asset, duration, ts):
+@@ -71,21 +74,27 @@ def _corrupt_quotes_before(cache_dir, asset, duration, ts):
+ 
+ def _same(a, b):
+     return (pd.isna(a) and pd.isna(b)) or a == b
+ 
+ 
+ def _bets(settings, cache_dir):
+     return run_backtest(settings, cache_dir).bets.set_index("slug")
+ 
+ 
+ CASES = pytest.mark.parametrize(
+-    "signal,mode,fill", list(itertools.product(SIGNALS, MODES, FILLS)), ids=lambda v: str(v)
++    "signal,mode,fill",
++    [
++        case
++        for case in itertools.product(SIGNALS, MODES, FILLS)
++        if case[:2] != ("baseline", "intrabar")  # a baseline is after-close only
++    ],
++    ids=lambda v: str(v),
+ )
+ 
+ 
+ @CASES
+ def test_candles_from_the_decision_never_change_the_bet(tmp_path, signal, mode, fill):
+     settings = _build(tmp_path / "clean", signal, mode, fill)
+     clean = _bets(settings, tmp_path / "clean")
+     assert len(clean) > 0, f"no bets for {signal}/{mode}/{fill}: the guard would check nothing"
+ 
+     for i, (slug, bet) in enumerate(clean.iterrows()):
+diff --git a/tests/sim/test_intrabar_mode.py b/tests/sim/test_intrabar_mode.py
+index b30715e..0106b6f 100644
+--- a/tests/sim/test_intrabar_mode.py
++++ b/tests/sim/test_intrabar_mode.py
+@@ -474,21 +474,21 @@ def test_intrabar_trades_fill_walks_the_buys_after_the_minute(tmp_path):
+ 
+ LATE_MINUTE = 4  # the last decision minute of a 5m window, 60 s before it ends
+ 
+ 
+ class LateSource:
+     # reads Up at minute 4 of every window and nothing before it
+     tf = "5m"
+ 
+     def at(self, decision_ts):
+         direction = 1 if decision_ts % BAR_S == 60 * LATE_MINUTE else 0
+-        return TfReading(direction, {"kind": "RHRL", "mid": 4131.0})
++        return TfReading(direction, {"kind": "RHRL", "mid": 4131.0, "strength": 1.0})
+ 
+ 
+ def decide_late(monkeypatch, settings, **overrides):
+     # every resolved window of the fixture is bet Up at t0 + 240
+     monkeypatch.setattr(backtest, "mid_reaction_sources", lambda s, candles: [LateSource()])
+     return dataclasses.replace(settings, max_minute=LATE_MINUTE, **overrides)
+ 
+ 
+ # WIN's only quote: decided at t0 + 240, next_quote waits until t0 + 332, past the end at
+ # t0 + 300, where the price has all but settled
+@@ -579,21 +579,21 @@ def test_intrabar_two_timeframes_firing_together_join_in_length_order(tmp_path,
+     assert (win["minute"], win["dir"], win["tfs"], win["kind"], win["mid"]) == (
+         SIGNAL_MINUTE, 1, "1m+5m", "RHRL", 4131.0
+     )  # fmt: skip
+     assert (loss["minute"], loss["dir"], loss["tfs"]) == (SIGNAL_MINUTE, -1, "1m+5m")
+     assert result.counts == counts_of(windows=4, signals=3, bets=2, no_price=1, unresolved=1)
+ 
+ 
+ class FiringSource:
+     def __init__(self, tf, kind, mid):
+         self.tf = tf
+-        self._reading = TfReading(1, {"kind": kind, "mid": mid})
++        self._reading = TfReading(1, {"kind": kind, "mid": mid, "strength": 1.0})
+ 
+     def at(self, decision_ts):
+         return self._reading
+ 
+ 
+ def test_intrabar_bet_details_come_from_the_largest_fired_timeframe(
+     tmp_path, settings, monkeypatch
+ ):
+     def sources(s, candles):
+         return [

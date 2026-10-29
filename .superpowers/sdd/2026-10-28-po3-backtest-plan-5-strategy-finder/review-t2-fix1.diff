@@ -1,0 +1,939 @@
+# Review package: snapshot t2-fix1-base..t2-fix1-head
+
+## Stat
+ src/po3bt/sim/memo.py | 5 +++++
+ 1 file changed, 5 insertions(+)
+ src/po3bt/search/runner.py | 49 +++++++++++++++++++++++++++++++++++++++----------
+ 1 file changed, 39 insertions(+), 10 deletions(-)
+ src/po3bt/sim/backtest.py | 63 +++++++++++++++++++++++++++++++++++++--------------------------
+ 1 file changed, 37 insertions(+), 26 deletions(-)
+ src/po3bt/data/binance.py | 23 ++++++++++++++++++++---
+ 1 file changed, 20 insertions(+), 3 deletions(-)
+ tests/sim/test_memo.py | 168 +++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++-----
+ 1 file changed, 163 insertions(+), 5 deletions(-)
+ tests/search/test_finder_runner.py | 76 ++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++----
+ 1 file changed, 72 insertions(+), 4 deletions(-)
+ tests/data/test_binance.py | 58 ++++++++++++++++++++++++++++++++++++++++++++++++++++++++++
+ 1 file changed, 58 insertions(+)
+
+## Diff
+diff --git a/src/po3bt/sim/memo.py b/src/po3bt/sim/memo.py
+index 882a8a5..ec6ce8d 100644
+--- a/src/po3bt/sim/memo.py
++++ b/src/po3bt/sim/memo.py
+@@ -17,10 +17,15 @@ class SeriesMemo:
+ 
+     def get(self, key: tuple, compute: Callable[[], T]) -> T:
+         if key in self._entries:
+             self._entries.move_to_end(key)
+             return self._entries[key]  # type: ignore[return-value]
+         value = compute()
+         self._entries[key] = value
+         while len(self._entries) > self._max_entries:
+             self._entries.popitem(last=False)
+         return value
++
++    def discard(self, predicate: Callable[[tuple], bool]) -> None:
++        """Drop every entry whose key satisfies predicate."""
++        for key in [key for key in self._entries if predicate(key)]:
++            del self._entries[key]
+diff --git a/src/po3bt/search/runner.py b/src/po3bt/search/runner.py
+index 4d42714..ff0f2fd 100644
+--- a/src/po3bt/search/runner.py
++++ b/src/po3bt/search/runner.py
+@@ -1,31 +1,36 @@
+ import hashlib
+ import json
+ import math
+ import os
+ import time
+ from collections.abc import Callable, Sequence
+-from concurrent.futures import ProcessPoolExecutor
++from concurrent.futures import ProcessPoolExecutor, as_completed
+ from pathlib import Path
+ 
+ import pandas as pd
+ 
++from po3bt.data.binance import load_1m
+ from po3bt.settings import BacktestSettings, settings_from_dict
+-from po3bt.sim.backtest import run_backtest
++from po3bt.sim.backtest import BET_DTYPES, COUNT_KEYS, candle_symbols, loaded_range, run_backtest
+ from po3bt.sim.memo import SeriesMemo
+ 
+ REPLACE_ATTEMPTS = 20
+ CHUNKS_PER_WORKER = 4
++MEMO_ENTRIES = 16
++ENGINE_VERSION = 1  # bump when a change to the engine alters bets without altering their schema
+ 
+ 
+ def bets_cache_dir(runs_root: Path, asset: str, duration: str, stamp: tuple) -> Path:
+-    digest = hashlib.sha1(repr(stamp).encode("utf-8")).hexdigest()[:12]
++    # the engine fingerprint keeps bets of another schema or engine version from being reused
++    fingerprint = (stamp, tuple(BET_DTYPES.items()), COUNT_KEYS, ENGINE_VERSION)
++    digest = hashlib.sha1(repr(fingerprint).encode("utf-8")).hexdigest()[:12]
+     return runs_root / "search" / "cache" / f"{asset}_{duration}_{digest}"
+ 
+ 
+ def group_key(s: BacktestSettings) -> tuple:
+     """What the configurations of a chunk share in their memo keys; sorting by it groups them."""
+     return (
+         s.signal,
+         s.mode,
+         s.tfs,
+         s.smt_tfs,
+@@ -40,61 +45,85 @@ def run_configs(
+     cache_dir: Path,
+     bets_dir: Path,
+     workers: int = 1,
+     progress: Callable[[int, int], None] | None = None,
+ ) -> dict[str, Path]:
+     """Backtest every configuration and write its bets and counts under bets_dir.
+ 
+     A configuration whose parquet and counts files both exist and read back is skipped, so a
+     rerun resumes. Returns each settings_hash mapped to its bets parquet.
+     """
++    if workers < 1:
++        raise ValueError(f"workers must be at least 1, got {workers}")
+     bets_dir.mkdir(parents=True, exist_ok=True)
+     paths = {s.settings_hash(): _bets_path(bets_dir, s.settings_hash()) for s in configs}
+     pending = {s.settings_hash(): s for s in configs if not _done(bets_dir, s.settings_hash())}
+     todo = sorted(pending.values(), key=group_key)
+-    total = len(todo)
+-    if total == 0:
++    total = len(paths)
++    done = total - len(todo)  # the skipped ones count as done
++    if not todo:
++        if progress is not None:
++            progress(done, total)
+         return paths
+-    size = max(1, math.ceil(total / (max(1, workers) * CHUNKS_PER_WORKER)))
+-    chunks = [[s.canonical_json() for s in todo[i : i + size]] for i in range(0, total, size)]
+-    done = 0
++    size = max(1, math.ceil(len(todo) / (workers * CHUNKS_PER_WORKER)))
++    chunks = [[s.canonical_json() for s in todo[i : i + size]] for i in range(0, len(todo), size)]
+     if workers == 1:
+         for chunk in chunks:
+             done += len(_run_chunk(chunk, str(cache_dir), str(bets_dir)))
+             if progress is not None:
+                 progress(done, total)
+         return paths
++    _warm_candles(todo, cache_dir)  # workers filling one cold cache together would collide
+     with ProcessPoolExecutor(max_workers=workers) as pool:
+         futures = [
+             pool.submit(_run_chunk, chunk, str(cache_dir), str(bets_dir)) for chunk in chunks
+         ]
+         try:
+-            for future in futures:
++            for future in as_completed(futures):
+                 done += len(future.result())
+                 if progress is not None:
+                     progress(done, total)
+         except BaseException:
+             for future in futures:
+                 future.cancel()
+             raise
+     return paths
+ 
+ 
++def _warm_candles(configs: Sequence[BacktestSettings], cache_dir: Path) -> None:
++    # Load, once per symbol, the union of the ranges the configurations load, so the monthly
++    # candle files exist before the workers read them.
++    ranges: dict[str, tuple[int, int]] = {}
++    for s in configs:
++        start, end = loaded_range(s)
++        for symbol in candle_symbols(s):
++            low, high = ranges.get(symbol, (start, end))
++            ranges[symbol] = (min(low, start), max(high, end))
++    for symbol, (start, end) in ranges.items():
++        load_1m(symbol, start, end, cache_dir)
++
++
+ def _run_chunk(settings_json: list[str], cache_dir: str, bets_dir: str) -> list[str]:
+     # Module-level with plain arguments so a spawned worker can run it. One memo per chunk:
+     # the configurations of a chunk are grouped by group_key and share its series.
+-    memo = SeriesMemo()
++    memo = SeriesMemo(max_entries=MEMO_ENTRIES)
++    previous = None
+     out = Path(bets_dir)
+     out.mkdir(parents=True, exist_ok=True)
+     hashes = []
+     for text in settings_json:
+         s = settings_from_dict(json.loads(text))
++        key = group_key(s)
++        if previous is not None and key != previous:
++            # the series of the old group will not be asked for again; candles and bars may be
++            memo.discard(lambda entry: entry[1] in ("mid", "smt"))
++        previous = key
+         result = run_backtest(s, Path(cache_dir), memo)
+         digest = s.settings_hash()
+         _write_atomic(
+             _bets_path(out, digest),
+             lambda tmp, bets=result.bets: bets.to_parquet(tmp, index=False),
+         )
+         _write_atomic(
+             _counts_path(out, digest),
+             lambda tmp, counts=result.counts: tmp.write_text(json.dumps(counts), encoding="utf-8"),
+         )
+diff --git a/src/po3bt/sim/backtest.py b/src/po3bt/sim/backtest.py
+index 0bdabf4..4d0f4cf 100644
+--- a/src/po3bt/sim/backtest.py
++++ b/src/po3bt/sim/backtest.py
+@@ -230,21 +230,21 @@ def run_backtest(
+     counts["expected"] = len({slug_for(s.asset, s.duration, ts) for ts in starts})
+     counts["windows"] = len(windows)
+     counts["missing"] = counts["expected"] - counts["windows"]
+     rows: list[dict] = []
+     triggered: set[tuple[str, str, int, int]] = set()  # the SMT lines that placed a bet so far
+     touches: defaultdict[tuple[float, int], list[int]] = defaultdict(list)  # (mid, dir) -> ts
+     touch_span_s = TOUCH_WINDOWS * WINDOW_S[s.duration]
+ 
+     if windows:
+         series = _Series(s, cache_dir, memo)
+-        chart, correlates = _load_candles(s, cache_dir, series)
++        chart, correlates = _load_candles(s, series)
+         decide = DECIDERS[s.mode](s, chart, correlates, series)
+         features = FeatureSource(chart, s.duration) if _needs_features(s) else None
+         price = PRICERS[s.fill](s, cache_dir, {window["slug"] for window in windows})
+         holdout_from = s.start_ts + (1 - s.holdout_frac) * (s.end_ts - s.start_ts)
+ 
+         for window in windows:
+             t0 = window["start_ts"]
+             # every window's decision is read, so a signal on an unresolved or fee-unknown
+             # window still counts as a touch; it reads only candles before the decision
+             decision = decide(t0)
+@@ -356,61 +356,61 @@ def _after_close(
+ ) -> Callable[[int], _Decision]:
+     return _AFTER_CLOSE_SIGNALS[s.signal](s, candles, correlates, series)
+ 
+ 
+ def _mid_after_close(
+     s: BacktestSettings,
+     candles: pd.DataFrame,
+     correlates: Sequence[pd.DataFrame],
+     series: "_Series",
+ ) -> Callable[[int], _Decision]:
+-    a = _TfBars(series.mid_frames(candles), _MID_DETAIL)
++    a = _TfBars(series.mid_frames(), _MID_DETAIL)
+     window_secs = WINDOW_S[s.duration]
+ 
+     def decide(t0: int) -> _Decision:
+         direction, fired, reason = decide_arrays(a.arrays, t0, window_secs, s.rule, s.rule_n)
+         if reason != "signal":
+             return _Decision(direction, fired, reason)
+         kind, mid, strength = a.detail(fired[-1], t0)
+         return _Decision(direction, fired, reason, kind=kind, mid=mid, strength=strength)
+ 
+     return decide
+ 
+ 
+ def _smt_after_close(
+     s: BacktestSettings,
+     candles: pd.DataFrame,
+     correlates: Sequence[pd.DataFrame],
+     series: "_Series",
+ ) -> Callable[[int], _Decision]:
+-    b = _TfBars(series.smt_frames(candles, correlates), _SMT_DETAIL)
++    b = _TfBars(series.smt_frames(), _SMT_DETAIL)
+     window_secs = WINDOW_S[s.duration]
+ 
+     def decide(t0: int) -> _Decision:
+         direction, fired, reason = decide_arrays(
+             b.arrays, t0, window_secs, s.smt_rule, s.smt_rule_n
+         )
+         if reason != "signal":
+             return _Decision(direction, fired, reason)
+         return _Decision(direction, fired, reason, smt=_smt_bar(b, fired[-1], t0))
+ 
+     return decide
+ 
+ 
+ def _confluence_after_close(
+     s: BacktestSettings,
+     candles: pd.DataFrame,
+     correlates: Sequence[pd.DataFrame],
+     series: "_Series",
+ ) -> Callable[[int], _Decision]:
+-    a = _TfBars(series.mid_frames(candles), _MID_DETAIL)
+-    b = _TfBars(series.smt_frames(candles, correlates), _SMT_DETAIL)
++    a = _TfBars(series.mid_frames(), _MID_DETAIL)
++    b = _TfBars(series.smt_frames(), _SMT_DETAIL)
+     window_secs = WINDOW_S[s.duration]
+ 
+     def decide(t0: int) -> _Decision:
+         direction, a_fired, b_fired, reason, b_ts = confluence_decide(
+             a.arrays,
+             b.arrays,
+             t0,
+             window_secs,
+             s.rule,
+             s.rule_n,
+@@ -666,29 +666,42 @@ def _check_timeframes(tfs: tuple[str, ...], label: str) -> None:
+     if not tfs:
+         raise ValueError(f"at least one {label}timeframe is required")
+     unknown = [tf for tf in tfs if tf not in TF_SECONDS]
+     if unknown:
+         raise ValueError(
+             f"unsupported {label}timeframes {unknown}, expected from {list(TF_SECONDS)}"
+         )
+ 
+ 
+ def _load_candles(
+-    s: BacktestSettings, cache_dir: Path, series: "_Series"
++    s: BacktestSettings, series: "_Series"
+ ) -> tuple[pd.DataFrame, list[pd.DataFrame]]:
+     # The chart, then the correlates in CORRELATES slot order; those only for a signal that
+     # reads B, so a mid run loads the chart alone.
+-    symbols = (SYMBOLS[s.asset], *(CORRELATES[s.asset] if s.signal in _SMT_SIGNALS else ()))
+-    chart, *correlates = (series.candles(symbol) for symbol in symbols)
++    chart, *correlates = (series.candles(symbol) for symbol in candle_symbols(s))
+     return chart, correlates
+ 
+ 
++def candle_symbols(s: BacktestSettings) -> tuple[str, ...]:
++    """The symbols whose 1m candles a run loads: the chart, then the correlates for B."""
++    return (SYMBOLS[s.asset], *(CORRELATES[s.asset] if s.signal in _SMT_SIGNALS else ()))
++
++
++def loaded_range(s: BacktestSettings) -> tuple[int, int]:
++    """The [start, end) of 1m candles a run loads: the warm-up before start_ts, through the close
++    of the last window, whose own minutes the intrabar mode reads (end_ts itself whenever
++    end_ts is on the window grid).
++    """
++    window_secs = WINDOW_S[s.duration]
++    return s.start_ts - _warmup_s(s), -(-s.end_ts // window_secs) * window_secs
++
++
+ def _warmup_s(s: BacktestSettings) -> int:
+     # The signal's warm-up, extended to the features' when a trend or volatility gate is on.
+     signal_s = _signal_warmup_s(s)
+     return max(signal_s, warmup_s(s.duration)) if _needs_features(s) else signal_s
+ 
+ 
+ def _signal_warmup_s(s: BacktestSettings) -> int:
+     # WARMUP_BARS of the longest timeframe the signal reads. B also needs the window of its
+     # longest cycle and the one before it, plus a day.
+     # A baseline reads only its look-back of baseline_n windows.
+@@ -705,79 +718,77 @@ def _signal_warmup_s(s: BacktestSettings) -> int:
+ class _Series:
+     # The per-run source of the candles and of the series built from them, through the memo
+     # when there is one. A memo key holds everything the value depends on: the cache dir, the
+     # symbol and the loaded range (start, end) of the candles, which the warm-up moves with
+     # the signal, then the timeframe and the settings the series is computed with. A memo
+     # value is shared between runs, so nothing here mutates one.
+     def __init__(self, s: BacktestSettings, cache_dir: Path, memo: SeriesMemo | None):
+         self._s = s
+         self._cache_dir = cache_dir
+         self._memo = memo
+-        window_secs = WINDOW_S[s.duration]
+-        self._start = s.start_ts - _warmup_s(s)
+-        # through the close of the last window, whose own minutes the intrabar mode reads; that
+-        # is end_ts itself whenever end_ts is on the window grid
+-        self._end = -(-s.end_ts // window_secs) * window_secs
++        self._start, self._end = loaded_range(s)
++        self._loaded: dict[str, pd.DataFrame] = {}
+ 
+     def _get(self, key: tuple, compute: Callable[[], T]) -> T:
+         if self._memo is None:
+             return compute()
+         return self._memo.get((str(self._cache_dir), *key), compute)
+ 
+     def candles(self, symbol: str) -> pd.DataFrame:
+-        return self._get(
+-            ("candles", symbol, self._start, self._end),
+-            lambda: load_1m(symbol, self._start, self._end, self._cache_dir),
+-        )
++        if symbol not in self._loaded:  # once per run, with or without a memo
++            self._loaded[symbol] = self._get(
++                ("candles", symbol, self._start, self._end),
++                lambda: load_1m(symbol, self._start, self._end, self._cache_dir),
++            )
++        return self._loaded[symbol]
+ 
+-    def bars(self, symbol: str, tf: str, frame: pd.DataFrame) -> pd.DataFrame:
++    def bars(self, symbol: str, tf: str) -> pd.DataFrame:
++        frame = self.candles(symbol)
+         return self._get(
+             ("bars", symbol, tf, self._start, self._end), lambda: resample(frame, tf)
+         )
+ 
+-    def mid_frames(self, candles: pd.DataFrame) -> dict[str, pd.DataFrame]:
++    def mid_frames(self) -> dict[str, pd.DataFrame]:
+         """Per-timeframe reactions of every bar, computed once over the whole loaded range.
+ 
+         This is safe because a bar closing at or before t0 only contains candles before t0, and
+         each bar's reaction depends on that bar and the ones before it.
+         """
+         s = self._s
+         symbol = SYMBOLS[s.asset]
+         return {
+             tf: self._get(
+                 ("mid", symbol, tf, self._start, self._end, s.mid, s.po3, s.dr_width),
+                 lambda tf=tf: mid_reaction_series(
+-                    self.bars(symbol, tf, candles), TF_SECONDS[tf], s.mid, s.po3, s.dr_width
++                    self.bars(symbol, tf), TF_SECONDS[tf], s.mid, s.po3, s.dr_width
+                 ),
+             )
+             for tf in s.tfs
+         }
+ 
+-    def smt_frames(
+-        self, candles: pd.DataFrame, correlates: Sequence[pd.DataFrame]
+-    ) -> dict[str, pd.DataFrame]:
++    def smt_frames(self) -> dict[str, pd.DataFrame]:
+         # B's per-timeframe signal of every closed bar, computed once over the whole loaded
+         # range for the same reason as mid_frames: the engine steps the bars in order, and a
+         # chart bar only reads the correlate bars that opened at or before it. Only smt_series
+         # is memoised; smt_signal_series reads the state and rules of s.smt, which differ.
+         s = self._s
+         chart_symbol = SYMBOLS[s.asset]
+         frames = {}
+         for tf in s.smt_tfs:
+             tf_secs = TF_SECONDS[tf]
+             series = self._get(
+                 ("smt", s.asset, tf, self._start, self._end, s.smt.cycles, s.smt.tol_pct),
+                 lambda tf=tf, tf_secs=tf_secs: smt_series(
+-                    self.bars(chart_symbol, tf, candles),
++                    self.bars(chart_symbol, tf),
+                     [
+-                        self.bars(symbol, tf, frame)
+-                        for symbol, frame in zip(CORRELATES[s.asset], correlates)
++                        self.bars(symbol, tf)
++                        for symbol in CORRELATES[s.asset]
+                     ],
+                     tf_secs,
+                     s.smt.cycles,
+                     s.smt.tol_pct,
+                 ),
+             )
+             frames[tf] = smt_signal_series(series, tf_secs, s.smt)
+         return frames
+ 
+ 
+diff --git a/src/po3bt/data/binance.py b/src/po3bt/data/binance.py
+index c48607f..dda3445 100644
+--- a/src/po3bt/data/binance.py
++++ b/src/po3bt/data/binance.py
+@@ -1,32 +1,36 @@
+ import calendar
+ import io
++import os
++import time
+ import zipfile
+ from collections.abc import Iterator
+ from datetime import date, datetime, timedelta, timezone
+ from pathlib import Path
+ 
+ import numpy as np
+ import pandas as pd
+ import requests
+ 
+ MONTHLY_URL = "https://data.binance.vision/data/spot/monthly/klines/{symbol}/1m/{symbol}-1m-{period}.zip"
+ DAILY_URL = "https://data.binance.vision/data/spot/daily/klines/{symbol}/1m/{symbol}-1m-{period}.zip"
+ REST_URL = "https://data-api.binance.vision/api/v3/klines"
+ 
+ REQUEST_TIMEOUT_S = 30
+ REST_PAGE_LIMIT = 1000
+ CANDLE_MS = 60_000
+ DAY_MS = 86_400_000
+ 
+ PRICE_COLUMNS = ["open", "high", "low", "close", "volume"]
+ 
++REPLACE_ATTEMPTS = 20
++
+ 
+ def _empty_frame() -> pd.DataFrame:
+     return pd.DataFrame(
+         {
+             "ts": pd.Series(dtype="int64"),
+             **{name: pd.Series(dtype="float64") for name in PRICE_COLUMNS},
+         }
+     )
+ 
+ 
+@@ -113,23 +117,36 @@ def _fetch_rest_day(symbol: str, day: date, now: datetime) -> pd.DataFrame:
+             if row[0] + CANDLE_MS <= now_ms
+         )
+         if len(page) < REST_PAGE_LIMIT:
+             break
+         start_ms = page[-1][0] + CANDLE_MS
+     return parse_kline_lines(lines)
+ 
+ 
+ def _write_parquet(frame: pd.DataFrame, path: Path) -> None:
+     path.parent.mkdir(parents=True, exist_ok=True)
+-    tmp_path = path.with_name(path.name + ".tmp")
+-    frame.to_parquet(tmp_path, index=False)
+-    tmp_path.replace(path)
++    # a per-process temp name, so concurrent workers filling one cold cache never share a file
++    tmp_path = path.with_name(f"{path.name}.{os.getpid()}.tmp")
++    try:
++        frame.to_parquet(tmp_path, index=False)
++        for attempt in range(REPLACE_ATTEMPTS):
++            try:
++                os.replace(tmp_path, path)
++                return
++            except PermissionError:  # Windows: another process has the destination open
++                if attempt == REPLACE_ATTEMPTS - 1:
++                    if path.exists():
++                        return  # another process wrote the same data
++                    raise
++                time.sleep(0.05)
++    finally:
++        tmp_path.unlink(missing_ok=True)
+ 
+ 
+ def _load_day(symbol: str, day: date, cache_dir: Path, now: datetime) -> pd.DataFrame:
+     if day == now.date():
+         return _fetch_rest_day(symbol, day, now)  # today is still changing: never cached
+     path = cache_dir / "binance" / symbol / "daily" / f"{day.isoformat()}.parquet"
+     if path.exists():
+         return pd.read_parquet(path)
+     lines = _download_zip_lines(DAILY_URL.format(symbol=symbol, period=day.isoformat()))
+     frame = (
+diff --git a/tests/sim/test_memo.py b/tests/sim/test_memo.py
+index 01ec6b9..1b7c048 100644
+--- a/tests/sim/test_memo.py
++++ b/tests/sim/test_memo.py
+@@ -1,16 +1,41 @@
+ import dataclasses
+ 
++import numpy as np
++import pandas as pd
+ import pandas.testing as pdt
+-from fixtures.synthetic_cache import ASSET, DURATION, build_synthetic_cache
+-
+-from po3bt.data.store import data_stamp, save_trades, trades_frame
++import pytest
++from fixtures.synthetic_cache import (
++    ASSET,
++    CORRELATE_LEVELS,
++    CORRELATE_SYMBOLS,
++    DURATION,
++    MONTH_END_TS,
++    MONTH_START_TS,
++    build_synthetic_cache,
++    one_minute_path,
++    synthetic_market,
++)
++
++from po3bt.data.polymarket import window_starts
++from po3bt.data.store import (
++    data_stamp,
++    markets_frame,
++    prices_frame,
++    save_markets,
++    save_prices,
++    save_trades,
++    trades_frame,
++)
++from po3bt.settings import BacktestSettings
++from po3bt.signals.mid_reaction import MidReactionCfg
++from po3bt.signals.smt_signal import SmtCfg
+ from po3bt.sim import backtest
+ from po3bt.sim.backtest import run_backtest
+ from po3bt.sim.memo import SeriesMemo
+ 
+ 
+ def test_get_computes_once_per_key():
+     memo = SeriesMemo()
+     calls = []
+ 
+     def compute():
+@@ -76,19 +101,152 @@ def test_smt_series_is_computed_once_for_configs_sharing_tf_cycles_and_tol(tmp_p
+     assert len(calls) == len(base.smt_tfs)
+ 
+ 
+ def test_data_stamp_changes_when_a_trades_file_is_written(tmp_path):
+     build_synthetic_cache(tmp_path)
+     before = data_stamp(tmp_path, ASSET, DURATION)
+ 
+     save_trades(tmp_path, ASSET, DURATION, trades_frame([("x", 1, 1, "BUY", 0.5, 1.0)]))
+     after = data_stamp(tmp_path, ASSET, DURATION)
+ 
+-    assert len(before) == 4
+-    assert before != after
++    assert before[2] == 0
+     assert after[2] > 0
++    assert after[:2] == before[:2]
++    assert after[3] == before[3]
+ 
+ 
+ def test_data_stamp_is_zero_for_missing_files(tmp_path):
+     assert data_stamp(tmp_path, ASSET, DURATION) == (0, 0, 0, 0)
+ 
+ 
++
++
++def test_discard_drops_only_the_entries_the_predicate_matches():
++    memo = SeriesMemo()
++    memo.get(("x", "mid"), lambda: 1)
++    memo.get(("x", "bars"), lambda: 2)
++
++    memo.discard(lambda key: key[1] == "mid")
++
++    recomputed = []
++    memo.get(("x", "bars"), lambda: recomputed.append("bars") or 2)
++    memo.get(("x", "mid"), lambda: recomputed.append("mid") or 1)
++    assert recomputed == ["mid"]
++
++
++START = MONTH_START_TS + 12 * 86400
++SPAN = 6 * 3600
++
++
++def walk(rng, level, step):
++    ts = np.arange(MONTH_START_TS, MONTH_END_TS, 60)
++    close = level + np.cumsum(rng.normal(0, step, len(ts)))
++    open_ = np.concatenate(([close[0]], close[:-1]))
++    wicks = np.abs(rng.normal(0, step / 2, (2, len(ts))))
++    return pd.DataFrame(
++        {
++            "ts": ts,
++            "open": open_,
++            "high": np.maximum(open_, close) + wicks[0],
++            "low": np.minimum(open_, close) - wicks[1],
++            "close": close,
++            "volume": 1.0,
++        }
++    )
++
++
++@pytest.fixture(scope="module")
++def walk_cache(tmp_path_factory):
++    cache = tmp_path_factory.mktemp("walk")
++    rng = np.random.default_rng(5)
++    levels = {"BTCUSDT": 95_000.0, **dict(zip(CORRELATE_SYMBOLS, CORRELATE_LEVELS, strict=True))}
++    for symbol, level in levels.items():
++        path = one_minute_path(cache, symbol)
++        path.parent.mkdir(parents=True, exist_ok=True)
++        walk(rng, level, level / 3000).to_parquet(path, index=False)
++    markets = [
++        synthetic_market(t0, outcome=int(rng.integers(0, 2)))
++        for t0 in window_starts(DURATION, START, START + SPAN)
++    ]
++    points = [(m.slug, m.start_ts - 30, 0.5) for m in markets]
++    for asset in (ASSET, "eth"):  # eth reuses the btc windows, on its own candles
++        save_markets(cache, asset, DURATION, markets_frame(markets))
++        save_prices(cache, asset, DURATION, prices_frame(points))
++    return cache
++
++
++def walk_base(**overrides):
++    return BacktestSettings(
++        asset=ASSET,
++        duration=DURATION,
++        start_ts=START,
++        end_ts=START + SPAN,
++        fill="last_quote",
++        smt=SmtCfg(cycles=frozenset({"3M", "10M"})),
++        **overrides,
++    )
++
++
++def test_configs_differing_in_one_key_field_each_equal_their_plain_run_through_one_memo(
++    walk_cache,
++):
++    base = walk_base()
++    smt = dataclasses.replace(base, signal="smt")
++    steps = [
++        ("base", base),
++        ("po3", dataclasses.replace(base, po3=40)),
++        ("dr_width", dataclasses.replace(base, po3=40, dr_width="Narrower (÷3)")),
++        (
++            "mid cfg",
++            dataclasses.replace(
++                base, po3=40, dr_width="Narrower (÷3)", mid=MidReactionCfg(touch="band")
++            ),
++        ),
++        ("tf", dataclasses.replace(base, tfs=("3m",))),
++        ("warm-up start", dataclasses.replace(base, tfs=("3m",), vol_filter="low")),
++        ("asset", dataclasses.replace(base, asset="eth")),
++        ("intrabar", dataclasses.replace(base, mode="intrabar", max_minute=3)),
++        ("baseline", dataclasses.replace(base, signal="baseline", baseline_n=2)),
++        ("baseline warm-up", dataclasses.replace(base, signal="baseline", baseline_n=6)),
++        ("smt", smt),
++        ("smt cycles", dataclasses.replace(smt, smt=SmtCfg(cycles=frozenset({"10M", "30M"})))),
++        (
++            "smt tol",
++            dataclasses.replace(smt, smt=SmtCfg(cycles=frozenset({"10M", "30M"}), tol_pct=0.5)),
++        ),
++        ("smt tf", dataclasses.replace(smt, smt_tfs=("3m",))),
++        ("confluence", dataclasses.replace(base, signal="confluence")),
++    ]
++    memo = SeriesMemo()
++    plains = []
++
++    for name, s in steps:
++        plain = run_backtest(s, walk_cache)
++        shared = run_backtest(s, walk_cache, memo)
++
++        pdt.assert_frame_equal(shared.bets, plain.bets, obj=name)
++        assert shared.counts == plain.counts, name
++        plains.append(plain)
++
++    assert any(not a.bets.equals(b.bets) for a, b in zip(plains, plains[1:]))
++    assert plains[0].counts["bets"] > 0
++
++
++def test_a_longer_warm_up_recomputes_the_series_on_the_longer_bars(walk_cache, monkeypatch):
++    # A settled warm-up leaves the results alike, so the keys' start is pinned by the bar count.
++    base = walk_base(tfs=("3m",))
++    gated = dataclasses.replace(base, vol_filter="low")
++    lengths = []
++    real = backtest.mid_reaction_series
++
++    def spy(bars, *args):
++        lengths.append(len(bars))
++        return real(bars, *args)
++
++    monkeypatch.setattr(backtest, "mid_reaction_series", spy)
++    memo = SeriesMemo()
++
++    run_backtest(base, walk_cache, memo)
++    run_backtest(gated, walk_cache, memo)
++
++    assert len(lengths) == 2
++    assert lengths[1] > lengths[0]
+diff --git a/tests/search/test_finder_runner.py b/tests/search/test_finder_runner.py
+index 27e981d..f691201 100644
+--- a/tests/search/test_finder_runner.py
++++ b/tests/search/test_finder_runner.py
+@@ -1,21 +1,25 @@
+ import dataclasses
+ import json
++from concurrent.futures import Future
+ 
+ import pandas as pd
+ import pandas.testing as pdt
+ import pytest
+ from fixtures.synthetic_cache import build_synthetic_cache
+ 
++from po3bt.indicator.smt import CORRELATES
+ from po3bt.search import runner
+ from po3bt.search.runner import bets_cache_dir, group_key, run_configs
++from po3bt.settings import settings_from_dict
+ from po3bt.sim import backtest
++from po3bt.sim.backtest import run_backtest
+ 
+ 
+ @pytest.fixture
+ def configs(tmp_path):
+     base = build_synthetic_cache(tmp_path / "cache", correlates=True)
+     return [
+         base,
+         dataclasses.replace(base, tfs=("1m",)),
+         dataclasses.replace(base, signal="smt"),
+         dataclasses.replace(
+@@ -33,48 +37,51 @@ def spy_on_backtests(monkeypatch):
+         return real(s, cache_dir, memo)
+ 
+     monkeypatch.setattr(runner, "run_backtest", spy)
+     return calls
+ 
+ 
+ def test_bets_cache_dir_is_keyed_by_the_asset_duration_and_stamp(tmp_path):
+     a = bets_cache_dir(tmp_path, "btc", "5m", (1, 2, 3, 4))
+     b = bets_cache_dir(tmp_path, "btc", "5m", (1, 2, 3, 5))
+ 
+-    assert a.parent == tmp_path / "search" / "cache"
+-    assert a.name.startswith("btc_5m_")
++    assert a == tmp_path / "search" / "cache" / "btc_5m_b05fa5881ff6"
+     assert a != b
+ 
+ 
+ def test_group_key_ignores_the_state_and_fill(configs):
+     a, _, c, d = configs
+ 
+     assert group_key(c) == group_key(d)
+     assert group_key(a) != group_key(c)
+     assert group_key(dataclasses.replace(c, fill="trades")) == group_key(c)
+ 
+ 
+ def test_run_configs_writes_bets_and_counts_per_hash(tmp_path, configs):
+     bets_dir = tmp_path / "bets"
+     seen = []
+ 
++    by_hash = {s.settings_hash(): s for s in configs}
++
+     paths = run_configs(
+         configs, tmp_path / "cache", bets_dir, progress=lambda d, t: seen.append((d, t))
+     )
+ 
+     assert set(paths) == {s.settings_hash() for s in configs}
+     for digest, path in paths.items():
+         assert path == bets_dir / f"{digest}.parquet"
+         assert path.exists()
+         counts = json.loads((bets_dir / f"{digest}.counts.json").read_text())
+-        assert counts["windows"] > 0
+-    assert seen[-1] == (len(configs), len(configs))
++        expected = run_backtest(by_hash[digest], tmp_path / "cache")
++        assert counts == expected.counts
++        pdt.assert_frame_equal(pd.read_parquet(path), expected.bets, check_dtype=False)
++    assert seen == [(1, 4), (2, 4), (3, 4), (4, 4)]
+ 
+ 
+ def test_run_configs_a_second_call_computes_nothing(tmp_path, configs, monkeypatch):
+     run_configs(configs, tmp_path / "cache", tmp_path / "bets")
+     calls = spy_on_backtests(monkeypatch)
+ 
+     run_configs(configs, tmp_path / "cache", tmp_path / "bets")
+ 
+     assert calls == []
+ 
+@@ -113,10 +120,71 @@ def test_run_configs_shares_series_within_a_chunk(tmp_path, configs, monkeypatch
+         backtest, "smt_series", lambda *a, **k: smt_calls.append(1) or real(*a, **k)
+     )
+ 
+     chunk = [s.canonical_json() for s in configs[2:]]
+ 
+     runner._run_chunk(chunk, str(tmp_path / "cache"), str(tmp_path / "bets"))
+ 
+     assert len(smt_calls) == 1
+ 
+ 
++def test_run_configs_counts_the_skipped_configs_as_done(tmp_path, configs):
++    run_configs(configs[:3], tmp_path / "cache", tmp_path / "bets")
++    seen = []
++
++    run_configs(configs, tmp_path / "cache", tmp_path / "bets", progress=lambda *a: seen.append(a))
++
++    assert seen == [(4, 4)]
++
++
++def test_run_configs_rejects_fewer_than_one_worker(tmp_path, configs):
++    with pytest.raises(ValueError, match="workers"):
++        run_configs(configs, tmp_path / "cache", tmp_path / "bets", workers=0)
++
++
++def test_run_configs_runs_in_group_order_in_chunks_of_the_formula(tmp_path, configs, monkeypatch):
++    base = configs[0]
++    many = [dataclasses.replace(base, stake=float(10 + i)) for i in range(9)]
++    many += [dataclasses.replace(configs[2], stake=float(10 + i)) for i in range(2)]
++    sizes = []
++    order = []
++    real = runner._run_chunk
++
++    def spy(chunk, cache_dir, bets_dir):
++        sizes.append(len(chunk))
++        order.extend(group_key(settings_from_dict(json.loads(text))) for text in chunk)
++        return real(chunk, cache_dir, bets_dir)
++
++    monkeypatch.setattr(runner, "_run_chunk", spy)
++
++    run_configs(many[::-1], tmp_path / "cache", tmp_path / "bets")
++
++    assert sizes == [3, 3, 3, 2]  # ceil(11 / (1 * 4)) = 3
++    assert order == sorted(order)
++
++
++def test_run_configs_warms_each_symbol_once_before_the_workers(tmp_path, configs, monkeypatch):
++    warmed = []
++    monkeypatch.setattr(runner, "load_1m", lambda symbol, *a: warmed.append(symbol))
++    monkeypatch.setattr(runner, "ProcessPoolExecutor", InlinePool)
++
++    run_configs(configs, tmp_path / "cache", tmp_path / "bets", workers=2)
++
++    assert sorted(warmed) == sorted({"BTCUSDT", *CORRELATES["btc"]})
++    assert len(warmed) == len(set(warmed))
++
++
++class InlinePool:
++    # runs the chunks in this process, so the parent's warm-up can be observed
++    def __init__(self, max_workers):
++        pass
++
++    def __enter__(self):
++        return self
++
++    def __exit__(self, *exc):
++        return False
++
++    def submit(self, fn, *args):
++        future = Future()
++        future.set_result(fn(*args))
++        return future
+diff --git a/tests/data/test_binance.py b/tests/data/test_binance.py
+index 19551b1..adea0a9 100644
+--- a/tests/data/test_binance.py
++++ b/tests/data/test_binance.py
+@@ -1,11 +1,15 @@
++import multiprocessing
++import os
++
+ import pandas as pd
++import pytest
+ 
+ from po3bt.data import binance
+ from po3bt.data.binance import load_1m, parse_kline_lines
+ 
+ US = "1792368000000000,82116.00000000,82133.76000000,82085.88000000,82108.01000000,11.43975000,1792368059999999,939336.78,4266,5.99,491846.51,0"
+ MS = "1767225600000,93000.0,93010.0,92990.0,93005.0,1.0,1767225659999,0,0,0,0,0"
+ 
+ JAN_2025 = 1735689600  # 2025-01-01 00:00Z
+ 
+ 
+@@ -37,10 +41,64 @@ def test_load_1m_filters_range_and_second_call_reads_cache(tmp_path, monkeypatch
+     monkeypatch.setattr(binance, "_download_zip_lines", fake_download)
+     start_ts, end_ts = JAN_2025 + 120, JAN_2025 + 300
+ 
+     first = load_1m("BTCUSDT", start_ts, end_ts, tmp_path)
+     second = load_1m("BTCUSDT", start_ts, end_ts, tmp_path)
+ 
+     assert list(first.ts) == [JAN_2025 + 120, JAN_2025 + 180, JAN_2025 + 240]
+     assert len(urls) == 1 and "BTCUSDT-1m-2025-01.zip" in urls[0]
+     assert (tmp_path / "binance" / "BTCUSDT" / "2025-01.parquet").exists()
+     pd.testing.assert_frame_equal(first, second)
++
++
++def write_same_frame(path):
++    frame = pd.DataFrame({"ts": range(200_000), "close": 1.5})
++    binance._write_parquet(frame, path)
++
++
++def test_write_parquet_from_four_processes_at_once_all_succeed(tmp_path):
++    path = tmp_path / "binance" / "BTCUSDT" / "2025-01.parquet"
++    context = multiprocessing.get_context("spawn")
++    processes = [context.Process(target=write_same_frame, args=(path,)) for _ in range(4)]
++    try:
++        for process in processes:
++            process.start()
++    finally:
++        for process in processes:
++            if process.pid is not None:
++                process.join(120)
++    for process in processes:
++        if process.is_alive():
++            process.terminate()
++            process.join()
++
++    assert [process.exitcode for process in processes] == [0, 0, 0, 0]
++    assert len(pd.read_parquet(path)) == 200_000
++    assert list(path.parent.glob("*.tmp")) == []
++
++
++def test_write_parquet_treats_a_denied_replace_as_done_when_the_file_exists(tmp_path, monkeypatch):
++    path = tmp_path / "2025-01.parquet"
++    pd.DataFrame({"ts": [1]}).to_parquet(path, index=False)
++
++    def denied(src, dst):
++        raise PermissionError
++
++    monkeypatch.setattr(os, "replace", denied)
++    monkeypatch.setattr(binance.time, "sleep", lambda s: None)
++
++    binance._write_parquet(pd.DataFrame({"ts": [1]}), path)
++
++    assert list(tmp_path.glob("*.tmp")) == []
++
++
++def test_write_parquet_raises_a_denied_replace_when_nothing_exists(tmp_path, monkeypatch):
++    def denied(src, dst):
++        raise PermissionError
++
++    monkeypatch.setattr(os, "replace", denied)
++    monkeypatch.setattr(binance.time, "sleep", lambda s: None)
++
++    with pytest.raises(PermissionError):
++        binance._write_parquet(pd.DataFrame({"ts": [1]}), tmp_path / "x.parquet")
++
++    assert list(tmp_path.glob("*.tmp")) == []

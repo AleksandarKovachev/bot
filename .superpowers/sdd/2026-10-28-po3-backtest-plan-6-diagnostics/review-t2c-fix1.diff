@@ -1,0 +1,156 @@
+# Review package: snapshot t2c-fix1-base..t2c-fix1-head
+
+## Stat
+ tests/sim/test_lookahead.py | 96 ++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++
+ 1 file changed, 96 insertions(+)
+
+## Diff
+diff --git a/tests/sim/test_lookahead.py b/tests/sim/test_lookahead.py
+index ef8e1d2..9fce316 100644
+--- a/tests/sim/test_lookahead.py
++++ b/tests/sim/test_lookahead.py
+@@ -2,37 +2,39 @@
+ 
+ A bet decided at decision_ts must not change when the candles from decision_ts on are
+ rewritten, and its entry must not change when the quotes and trades before
+ decision_ts + latency are rewritten (the fill reads only what comes after them).
+ """
+ 
+ import dataclasses
+ import itertools
+ import shutil
+ 
++import numpy as np
+ import pandas as pd
+ import pytest
+ import requests
+ from fixtures import finder_cache
+ from fixtures.synthetic_cache import (
+     ASSET,
+     DURATION,
+     LOSS_OFFSET,
+     START_TS,
+     WIN_OFFSET,
+     build_synthetic_cache,
+ )
+ 
+ from po3bt.data.polymarket import slug_for
+ from po3bt.data.store import load_prices, load_trades, save_prices, save_trades
+ from po3bt.settings import BacktestSettings
+ from po3bt.sim.backtest import run_backtest
++from po3bt.stats.features import FeatureSource, trend_rel, vol_bucket
+ 
+ SAME = [
+     "dir", "decision_ts", "minute", "kind", "mid", "strength", "first_touch", "smt_cycle",
+     "entry", "quote_ts",
+ ]  # fmt: skip
+ SIGNALS = ["mid", "smt", "confluence", "baseline"]
+ MODES = ["after_close", "intrabar"]
+ FILLS = ["next_quote", "trades"]
+ WIN_SLUG = slug_for(ASSET, DURATION, START_TS + WIN_OFFSET)
+ LOSS_SLUG = slug_for(ASSET, DURATION, START_TS + LOSS_OFFSET)
+@@ -248,10 +250,104 @@ def test_all_gates_never_change_the_entry_with_the_quotes_before_decision_plus_l
+     settings = _finder_settings(signal, "next_quote")
+ 
+     _check_gated_bets_survive(
+         tmp_path,
+         finder_clean,
+         settings,
+         lambda cache, ts: _corrupt_quotes_before(
+             cache, finder_cache.ASSET, finder_cache.DURATION, ts + settings.latency_s
+         ),
+     )
++
++
++# --- candles that would flip the trend and volatility gates -------------------------------------
++# Scaling the prices leaves the ATR/close and the 12 h change almost as they were, so a leak of
++# the candles from the decision into a gate would go unseen. These corruptions turn each surviving
++# bet (vol high, trend with) into a gated one for any feature read that includes them.
++
++REVERSE_STEP = 0.001  # of the price, per minute: 6 % an hour, far above the 12 h noise
++REVERSE_MINUTES = 360
++PROBE_S = 2 * 3600  # a feature read this long after the decision does read the corrupted candles
++
++
++def _candle_files(cache_dir):
++    return sorted((cache_dir / "binance").glob("*/*.parquet"))
++
++
++def _last_close_before(cache_dir, symbol, ts):
++    frames = [pd.read_parquet(p) for p in _candle_files(cache_dir) if p.parent.name == symbol]
++    candles = pd.concat(frames)
++    return float(candles.loc[candles["ts"] < ts].sort_values("ts")["close"].iloc[-1])
++
++
++def _calm_candles_from(cache_dir, bet):
++    for path in _candle_files(cache_dir):
++        frame = pd.read_parquet(path)
++        base = _last_close_before(cache_dir, path.parent.name, int(bet["decision_ts"]))
++        frame.loc[frame["ts"] >= bet["decision_ts"], ["open", "high", "low", "close"]] = base
++        frame.to_parquet(path, index=False)
++
++
++def _reverse_candles_from(cache_dir, bet):
++    for path in _candle_files(cache_dir):
++        frame = pd.read_parquet(path)
++        base = _last_close_before(cache_dir, path.parent.name, int(bet["decision_ts"]))
++        late = frame["ts"] >= bet["decision_ts"]
++        minutes = (frame.loc[late, "ts"] - int(bet["decision_ts"])) // 60 + 1
++        minutes = minutes.clip(upper=REVERSE_MINUTES)  # then it stays put: prices stay positive
++        close = base * (1 - int(bet["dir"]) * REVERSE_STEP * minutes)
++        opens = close.shift(1, fill_value=base)
++        frame.loc[late, "close"] = close
++        frame.loc[late, "open"] = opens
++        frame.loc[late, "high"] = np.maximum(opens, close)
++        frame.loc[late, "low"] = np.minimum(opens, close)
++        frame.to_parquet(path, index=False)
++
++
++def _candles(cache_dir, symbol=finder_cache.SYMBOL):
++    frames = [pd.read_parquet(p) for p in _candle_files(cache_dir) if p.parent.name == symbol]
++    return pd.concat(frames).sort_values("ts").reset_index(drop=True)
++
++
++def _gate_labels(candles, bet, ts):
++    source = FeatureSource(candles, finder_cache.DURATION)
++    return (
++        vol_bucket(source.vol_pct(ts)),
++        trend_rel(source.htf_trend(ts), int(bet["dir"])),
++    )
++
++
++ADVERSARIAL = {
++    "calm": (_calm_candles_from, 0, "vol_filter"),
++    "reverse": (_reverse_candles_from, 1, "trend_filter"),
++}  # name: (corruption, index into _gate_labels, the gate it flips)
++
++
++@pytest.mark.parametrize("signal,fill", FINDER_CASES, ids=str)
++@pytest.mark.parametrize("kind", ["calm", "reverse"])
++def test_candles_from_the_decision_never_flip_a_gate_on_a_bet(
++    tmp_path, finder_clean, signal, fill, kind
++):
++    corrupt, label, _ = ADVERSARIAL[kind]
++    settings = _finder_settings(signal, fill)
++    clean = _bets(settings, finder_clean)
++    assert len(clean) > 0
++    clean_candles = _candles(finder_clean)
++
++    for i, (slug, bet) in enumerate(_spread(clean.reset_index()).set_index("slug").iterrows()):
++        cache = tmp_path / f"flip_{i}"
++        shutil.copytree(finder_clean, cache)
++        corrupt(cache, bet)
++        probe = int(bet["decision_ts"]) + PROBE_S
++
++        # the corruption is strong enough: a read that includes it lands on the other side of
++        # the gate from the bet's own (clean) value at its decision
++        kept = _gate_labels(clean_candles, bet, int(bet["decision_ts"]))[label]
++        assert kept == ALL_GATES[ADVERSARIAL[kind][2]], slug
++        leaked = _gate_labels(_candles(cache), bet, probe)[label]
++        assert leaked != kept, f"{slug}: the {kind} candles do not flip the gate ({leaked})"
++        again = _bets(settings, cache)
++
++        assert slug in again.index
++        for col in SAME:
++            assert _same(again.loc[slug, col], bet[col]), f"{slug}: {col}"
++        shutil.rmtree(cache)

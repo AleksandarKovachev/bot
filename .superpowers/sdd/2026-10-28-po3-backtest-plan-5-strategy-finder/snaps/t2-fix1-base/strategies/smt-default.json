@@ -1,0 +1,61 @@
+{
+  "created": "2026-10-28T00:00:00Z",
+  "description": "Signal B (SMT) with its default settings.",
+  "name": "SMT (default)",
+  "settings": {
+    "baseline": "momentum",
+    "baseline_n": 1,
+    "confluence_k": 0,
+    "dr_width": "Auto",
+    "fill": "next_quote",
+    "fill_window_s": 10,
+    "hours": null,
+    "latency_s": 2,
+    "max_minute": null,
+    "max_wait_s": 90,
+    "mid": {
+      "close_rule": "beyond_mid",
+      "direction": "reversal",
+      "kinds": [
+        "EQ",
+        "FCL",
+        "RHRL"
+      ],
+      "touch": "mid"
+    },
+    "mode": "after_close",
+    "po3": "Auto",
+    "premium": 0.01,
+    "price_cap": 0.99,
+    "rule": "any",
+    "rule_n": 1,
+    "sessions": null,
+    "signal": "smt",
+    "smt": {
+      "cycles": [
+        "10M",
+        "30M",
+        "3M",
+        "90M",
+        "AM/PM",
+        "D",
+        "SESS",
+        "W"
+      ],
+      "min_corr": 1,
+      "state": "forming",
+      "tol_pct": 0.0
+    },
+    "smt_rule": "any",
+    "smt_rule_n": 1,
+    "smt_tfs": [
+      "5m"
+    ],
+    "stake": 10.0,
+    "tfs": [
+      "5m"
+    ],
+    "weekdays": null
+  },
+  "source": "builtin"
+}

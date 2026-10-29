@@ -1,0 +1,1011 @@
+# Review package: snapshot t10a-base..t10a-head
+
+## Stat
+ src/po3bt/settings.py | 31 ++++++++++++++++++++++++++++++-
+ 1 file changed, 30 insertions(+), 1 deletion(-)
+ /dev/null => src/po3bt/presets.py | 145 +++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++
+ 1 file changed, 145 insertions(+)
+ tests/test_settings.py | 67 +++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++
+ 1 file changed, 67 insertions(+)
+ /dev/null => tests/test_presets.py | 148 +++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++
+ 1 file changed, 148 insertions(+)
+ /dev/null => strategies/baseline-up.json | 61 +++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++
+ 1 file changed, 61 insertions(+)
+ /dev/null => strategies/baseline-down.json | 61 +++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++
+ 1 file changed, 61 insertions(+)
+ /dev/null => strategies/baseline-momentum.json | 61 +++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++
+ 1 file changed, 61 insertions(+)
+ /dev/null => strategies/baseline-mean-reversion.json | 61 +++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++
+ 1 file changed, 61 insertions(+)
+ /dev/null => strategies/baseline-drift.json | 61 +++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++
+ 1 file changed, 61 insertions(+)
+ /dev/null => strategies/mid-reaction-default.json | 61 +++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++
+ 1 file changed, 61 insertions(+)
+ /dev/null => strategies/smt-default.json | 61 +++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++
+ 1 file changed, 61 insertions(+)
+ /dev/null => strategies/confluence-default.json | 61 +++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++
+ 1 file changed, 61 insertions(+)
+
+## Diff
+diff --git a/src/po3bt/settings.py b/src/po3bt/settings.py
+index 036a663..526c962 100644
+--- a/src/po3bt/settings.py
++++ b/src/po3bt/settings.py
+@@ -1,13 +1,13 @@
+ import hashlib
+ import json
+-from dataclasses import asdict, dataclass, field
++from dataclasses import asdict, dataclass, field, fields
+ 
+ from po3bt.signals.combine import RULES
+ from po3bt.signals.mid_reaction import MidReactionCfg
+ from po3bt.signals.smt_signal import SmtCfg
+ 
+ MODES = ("after_close", "intrabar")
+ # mid is signal A (the PO3 mid reaction), smt is signal B (SMT), confluence is C (A and B agree)
+ SIGNALS = ("mid", "smt", "confluence", "baseline")
+ # the baseline signals every candidate has to beat
+ BASELINES = ("up", "down", "momentum", "mean_reversion", "drift")
+@@ -91,10 +91,39 @@ class BacktestSettings:
+         Equal settings hash equally in every process, so the hash can key caches and count
+         the distinct configurations tried on a range.
+         """
+         return hashlib.sha1(self.canonical_json().encode("utf-8")).hexdigest()
+ 
+ 
+ def _sorted_members(value: object) -> list:
+     if isinstance(value, frozenset):
+         return sorted(value)
+     raise TypeError(f"{type(value).__name__} is not JSON serializable")
++
++
++def settings_from_dict(d: dict) -> BacktestSettings:
++    """Rebuild settings from json.loads(canonical_json()); missing keys take the defaults."""
++    d = dict(d)
++    unknown = set(d) - {f.name for f in fields(BacktestSettings)}
++    if unknown:
++        raise ValueError(f"unknown settings keys {sorted(unknown)}")
++    if "mid" in d:
++        d["mid"] = _nested(MidReactionCfg, d["mid"], "kinds")
++    if "smt" in d:
++        d["smt"] = _nested(SmtCfg, d["smt"], "cycles")
++    for name in ("tfs", "smt_tfs"):
++        if name in d:
++            d[name] = tuple(d[name])
++    for name in ("sessions", "hours", "weekdays"):
++        if d.get(name) is not None:
++            d[name] = frozenset(d[name])
++    return BacktestSettings(**d)
++
++
++def _nested(cls, values: dict, set_field: str):
++    values = dict(values)
++    unknown = set(values) - {f.name for f in fields(cls)}
++    if unknown:
++        raise ValueError(f"unknown {cls.__name__} keys {sorted(unknown)}")
++    if set_field in values:
++        values[set_field] = frozenset(values[set_field])
++    return cls(**values)
+diff --git a/src/po3bt/presets.py b/src/po3bt/presets.py
+new file mode 100644
+index 0000000..c32fc99
+--- /dev/null
++++ b/src/po3bt/presets.py
+@@ -0,0 +1,145 @@
++import json
++import os
++import re
++import time
++from dataclasses import dataclass
++from datetime import datetime, timezone
++from pathlib import Path
++
++from po3bt.settings import BacktestSettings, settings_from_dict
++
++STRATEGIES_ENV = "PO3BT_STRATEGIES"
++REPO_DIR = Path(__file__).resolve().parents[2]  # src/po3bt/presets.py is in the repository
++PRESET_EXCLUDED = ("asset", "duration", "start_ts", "end_ts", "holdout_frac")
++SOURCES = ("builtin", "user", "finder")
++REPLACE_ATTEMPTS = 20
++_PROBE = BacktestSettings(asset="btc", duration="5m", start_ts=0, end_ts=1)
++_READ_ERRORS = (OSError, ValueError, KeyError, TypeError)
++
++
++@dataclass(frozen=True)
++class Preset:
++    name: str
++    description: str
++    source: str  # builtin, user or finder
++    created: str
++    settings: dict  # canonical settings JSON without PRESET_EXCLUDED
++
++
++def default_dir() -> Path:
++    return Path(os.environ.get(STRATEGIES_ENV) or REPO_DIR / "strategies")
++
++
++def preset_from_settings(
++    name: str, description: str, source: str, s: BacktestSettings, created: str | None = None
++) -> Preset:
++    values = {
++        k: v for k, v in json.loads(s.canonical_json()).items() if k not in PRESET_EXCLUDED
++    }
++    created = created or datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
++    return Preset(name, description, source, created, values)
++
++
++def apply_preset(p: Preset, base: BacktestSettings) -> BacktestSettings:
++    excluded = [key for key in PRESET_EXCLUDED if key in p.settings]
++    if excluded:
++        raise ValueError(f"preset {p.name!r} holds the excluded keys {excluded}")
++    values = json.loads(base.canonical_json())
++    values.update(p.settings)
++    return settings_from_dict(values)
++
++
++def list_presets(directory: Path) -> tuple[list[Preset], list[str]]:
++    presets: list[Preset] = []
++    warnings: list[str] = []
++    for path in sorted(Path(directory).glob("*.json")):
++        try:
++            presets.append(_read(path))
++        except _READ_ERRORS as error:
++            warnings.append(f"skipped preset file {path.name}: {error!r}")
++    presets.sort(key=lambda p: (p.source != "builtin", p.name))
++    return presets, warnings
++
++
++def save_preset(directory: Path, p: Preset) -> Path:
++    directory = Path(directory)
++    if p.source == "builtin":
++        raise ValueError("a built-in preset cannot be saved")
++    existing = _find(directory, p.name)
++    if existing is not None and existing[1].source == "builtin":
++        raise ValueError(f"{p.name!r} is a built-in preset and cannot be overwritten")
++    slug = re.sub(r"[^a-z0-9]+", "-", p.name.lower()).strip("-")
++    if not slug:
++        raise ValueError(f"preset name {p.name!r} has no letters or digits")
++    directory.mkdir(parents=True, exist_ok=True)
++    path = directory / f"{slug}.json"
++    write_preset_file(path, p)
++    if existing is not None and existing[0] != path:
++        existing[0].unlink()  # the same name was saved under another file name: keep one
++    return path
++
++
++def delete_preset(directory: Path, name: str) -> None:
++    found = _find(Path(directory), name)
++    if found is None:
++        raise FileNotFoundError(f"no preset named {name!r}")
++    if found[1].source == "builtin":
++        raise ValueError(f"{name!r} is a built-in preset and cannot be deleted")
++    found[0].unlink()
++
++
++def write_preset_file(path: Path, p: Preset) -> None:
++    text = json.dumps(
++        {
++            "name": p.name,
++            "description": p.description,
++            "source": p.source,
++            "created": p.created,
++            "settings": p.settings,
++        },
++        indent=2,
++        sort_keys=True,
++    )
++    temp = path.with_name(f"{path.name}.{os.getpid()}.tmp")
++    temp.write_text(text + "\n", encoding="utf-8")
++    for attempt in range(REPLACE_ATTEMPTS):
++        try:
++            os.replace(temp, path)
++            return
++        except PermissionError:  # Windows: a reader has the file open for a moment
++            if attempt == REPLACE_ATTEMPTS - 1:
++                temp.unlink(missing_ok=True)
++                raise
++            time.sleep(0.05)
++
++
++def _read(path: Path) -> Preset:
++    raw = json.loads(path.read_text(encoding="utf-8"))
++    if not isinstance(raw, dict):
++        raise ValueError("not a JSON object")
++    p = Preset(
++        name=raw["name"],
++        description=raw.get("description", ""),
++        source=raw["source"],
++        created=raw.get("created", ""),
++        settings=raw["settings"],
++    )
++    if not isinstance(p.name, str) or not p.name:
++        raise ValueError("missing name")
++    if p.source not in SOURCES:
++        raise ValueError(f"unknown source {p.source!r}")
++    if not isinstance(p.settings, dict):
++        raise ValueError("settings is not an object")
++    apply_preset(p, _PROBE)
++    return p
++
++
++def _find(directory: Path, name: str) -> tuple[Path, Preset] | None:
++    for path in sorted(directory.glob("*.json")):
++        try:
++            p = _read(path)
++        except _READ_ERRORS:
++            continue
++        if p.name == name:
++            return path, p
++    return None
+diff --git a/tests/test_settings.py b/tests/test_settings.py
+index 1e452f5..3148f6a 100644
+--- a/tests/test_settings.py
++++ b/tests/test_settings.py
+@@ -218,10 +218,77 @@ def test_settings_accept_every_baseline(kind):
+         ({"signal": "baseline", "mode": "intrabar"}, "after close only"),
+     ],
+ )
+ def test_settings_reject_bad_baseline_values(overrides, message):
+     with pytest.raises(ValueError, match=re.escape(message)):
+         make(**overrides)
+ 
+ 
+ def test_intrabar_is_fine_for_the_other_signals_with_a_baseline_chosen():
+     assert make(signal="mid", mode="intrabar", baseline="up").mode == "intrabar"
++
++
++def _round_trip(s):
++    import json
++
++    from po3bt.settings import settings_from_dict
++
++    return settings_from_dict(json.loads(s.canonical_json()))
++
++
++@pytest.mark.parametrize(
++    "s",
++    [
++        make(),
++        make(signal="baseline", baseline="drift", baseline_n=3),
++        make(
++            signal="smt",
++            smt=SmtCfg(cycles=frozenset({"30M"}), state="new", min_corr=2, tol_pct=0.1),
++            smt_tfs=("5m", "15m"),
++            smt_rule="all",
++        ),
++        make(
++            mode="intrabar",
++            max_minute=3,
++            tfs=("1m", "5m"),
++            mid=MidReactionCfg(kinds=frozenset({"EQ"}), touch="band"),
++            sessions=frozenset({"london"}),
++            hours=frozenset({1, 2}),
++            weekdays=frozenset({0, 4}),
++            po3=4,
++        ),
++    ],
++)
++def test_settings_from_dict_round_trips(s):
++    assert _round_trip(s) == s
++
++
++def test_settings_from_dict_rejects_unknown_keys():
++    import json
++
++    from po3bt.settings import settings_from_dict
++
++    d = json.loads(make().canonical_json())
++    d["bogus"] = 1
++
++    with pytest.raises(ValueError, match="bogus"):
++        settings_from_dict(d)
++
++
++def test_settings_from_dict_rejects_unknown_nested_keys():
++    import json
++
++    from po3bt.settings import settings_from_dict
++
++    d = json.loads(make().canonical_json())
++    d["smt"]["bogus"] = 1
++
++    with pytest.raises(ValueError, match="bogus"):
++        settings_from_dict(d)
++
++
++def test_settings_from_dict_takes_defaults_for_missing_keys():
++    from po3bt.settings import settings_from_dict
++
++    s = settings_from_dict({"asset": "btc", "duration": "5m", "start_ts": START, "end_ts": END})
++
++    assert s == make()
+diff --git a/tests/test_presets.py b/tests/test_presets.py
+new file mode 100644
+index 0000000..65752ca
+--- /dev/null
++++ b/tests/test_presets.py
+@@ -0,0 +1,148 @@
++import json
++from pathlib import Path
++
++import pytest
++
++from po3bt import presets
++from po3bt.presets import (
++    STRATEGIES_ENV,
++    Preset,
++    apply_preset,
++    default_dir,
++    delete_preset,
++    list_presets,
++    preset_from_settings,
++    save_preset,
++)
++from po3bt.settings import BacktestSettings
++
++BASE = BacktestSettings(asset="eth", duration="15m", start_ts=100, end_ts=900, holdout_frac=0.5)
++BUILTIN_DIR = Path(presets.__file__).resolve().parents[2] / "strategies"
++EXPECTED_BUILTINS = {
++    "Baseline: Always Up": ("baseline", "up"),
++    "Baseline: Always Down": ("baseline", "down"),
++    "Baseline: Momentum": ("baseline", "momentum"),
++    "Baseline: Mean reversion": ("baseline", "mean_reversion"),
++    "Baseline: Pre-start drift": ("baseline", "drift"),
++    "Mid reaction (default)": ("mid", "momentum"),
++    "SMT (default)": ("smt", "momentum"),
++    "Confluence (default)": ("confluence", "momentum"),
++}
++
++
++def user_preset(name="My Strat", **overrides):
++    s = BacktestSettings(asset="btc", duration="5m", start_ts=1, end_ts=2, **overrides)
++    return preset_from_settings(name, "desc", "user", s)
++
++
++def with_source(p, source):
++    return Preset(p.name, p.description, source, p.created, p.settings)
++
++
++def test_default_dir_honours_the_environment(monkeypatch, tmp_path):
++    monkeypatch.setenv(STRATEGIES_ENV, str(tmp_path))
++
++    assert default_dir() == tmp_path
++
++
++def test_default_dir_falls_back_to_the_repo_strategies(monkeypatch):
++    monkeypatch.delenv(STRATEGIES_ENV, raising=False)
++
++    assert default_dir() == BUILTIN_DIR
++
++
++def test_preset_drops_excluded_keys_and_apply_takes_them_from_base():
++    p = user_preset(stake=25.0, signal="smt")
++
++    assert not set(presets.PRESET_EXCLUDED) & set(p.settings)
++    applied = apply_preset(p, BASE)
++    assert (applied.asset, applied.duration, applied.start_ts, applied.end_ts) == (
++        "eth",
++        "15m",
++        100,
++        900,
++    )
++    assert applied.holdout_frac == 0.5
++    assert (applied.stake, applied.signal) == (25.0, "smt")
++
++
++def test_save_list_and_delete(tmp_path):
++    p = user_preset("My Strat: v2!")
++
++    path = save_preset(tmp_path, p)
++
++    assert path == tmp_path / "my-strat-v2.json"
++    listed, warnings = list_presets(tmp_path)
++    assert listed == [p] and warnings == []
++    delete_preset(tmp_path, "My Strat: v2!")
++    assert list_presets(tmp_path) == ([], [])
++
++
++def test_save_overwrites_a_user_preset_of_the_same_name(tmp_path):
++    save_preset(tmp_path, user_preset(stake=5.0))
++    save_preset(tmp_path, user_preset(stake=7.0))
++
++    listed, _ = list_presets(tmp_path)
++
++    assert [p.settings["stake"] for p in listed] == [7.0]
++
++
++def test_list_puts_builtins_first_then_sorts_by_name(tmp_path):
++    save_preset(tmp_path, user_preset("b"))
++    save_preset(tmp_path, user_preset("a"))
++    presets.write_preset_file(
++        tmp_path / "whatever.json", with_source(user_preset("z builtin"), "builtin")
++    )
++
++    listed, _ = list_presets(tmp_path)
++
++    assert [p.name for p in listed] == ["z builtin", "a", "b"]
++
++
++def test_builtin_refuses_overwrite_and_delete(tmp_path):
++    builtin = with_source(user_preset("Core"), "builtin")
++    presets.write_preset_file(tmp_path / "core-file.json", builtin)
++
++    with pytest.raises(ValueError):
++        save_preset(tmp_path, user_preset("Core"))
++    with pytest.raises(ValueError):
++        delete_preset(tmp_path, "Core")
++    with pytest.raises(ValueError):
++        save_preset(tmp_path, builtin)
++    assert (tmp_path / "core-file.json").exists()
++
++
++def test_delete_unknown_name_raises(tmp_path):
++    with pytest.raises(FileNotFoundError):
++        delete_preset(tmp_path, "nope")
++
++
++def test_corrupt_and_invalid_files_are_skipped_with_warnings(tmp_path):
++    save_preset(tmp_path, user_preset("ok"))
++    (tmp_path / "corrupt.json").write_text("{not json")
++    bad = user_preset("bad")
++    (tmp_path / "unknown.json").write_text(
++        json.dumps({**bad.__dict__, "settings": {**bad.settings, "bogus_key": 1}})
++    )
++    (tmp_path / "nokeys.json").write_text("{}")
++
++    listed, warnings = list_presets(tmp_path)
++
++    assert [p.name for p in listed] == ["ok"]
++    assert len(warnings) == 3
++    assert any("corrupt.json" in w for w in warnings)
++    assert any("unknown.json" in w and "bogus_key" in w for w in warnings)
++
++
++def test_the_builtin_files_load_and_apply():
++    listed, warnings = list_presets(BUILTIN_DIR)
++
++    assert warnings == []
++    assert {p.name for p in listed} == set(EXPECTED_BUILTINS)
++    assert all(p.source == "builtin" for p in listed)
++    for p in listed:
++        signal, baseline = EXPECTED_BUILTINS[p.name]
++        applied = apply_preset(p, BASE)
++        assert applied.signal == signal
++        assert applied.baseline == baseline
++        assert applied.asset == "eth"
+diff --git a/strategies/baseline-up.json b/strategies/baseline-up.json
+new file mode 100644
+index 0000000..87103cc
+--- /dev/null
++++ b/strategies/baseline-up.json
+@@ -0,0 +1,61 @@
++{
++  "created": "2026-10-28T00:00:00Z",
++  "description": "Always bets Up; the baseline every signal has to beat.",
++  "name": "Baseline: Always Up",
++  "settings": {
++    "baseline": "up",
++    "baseline_n": 1,
++    "confluence_k": 0,
++    "dr_width": "Auto",
++    "fill": "next_quote",
++    "fill_window_s": 10,
++    "hours": null,
++    "latency_s": 2,
++    "max_minute": null,
++    "max_wait_s": 90,
++    "mid": {
++      "close_rule": "beyond_mid",
++      "direction": "reversal",
++      "kinds": [
++        "EQ",
++        "FCL",
++        "RHRL"
++      ],
++      "touch": "mid"
++    },
++    "mode": "after_close",
++    "po3": "Auto",
++    "premium": 0.01,
++    "price_cap": 0.99,
++    "rule": "any",
++    "rule_n": 1,
++    "sessions": null,
++    "signal": "baseline",
++    "smt": {
++      "cycles": [
++        "10M",
++        "30M",
++        "3M",
++        "90M",
++        "AM/PM",
++        "D",
++        "SESS",
++        "W"
++      ],
++      "min_corr": 1,
++      "state": "forming",
++      "tol_pct": 0.0
++    },
++    "smt_rule": "any",
++    "smt_rule_n": 1,
++    "smt_tfs": [
++      "5m"
++    ],
++    "stake": 10.0,
++    "tfs": [
++      "5m"
++    ],
++    "weekdays": null
++  },
++  "source": "builtin"
++}
+diff --git a/strategies/baseline-down.json b/strategies/baseline-down.json
+new file mode 100644
+index 0000000..e593dbc
+--- /dev/null
++++ b/strategies/baseline-down.json
+@@ -0,0 +1,61 @@
++{
++  "created": "2026-10-28T00:00:00Z",
++  "description": "Always bets Down; the baseline every signal has to beat.",
++  "name": "Baseline: Always Down",
++  "settings": {
++    "baseline": "down",
++    "baseline_n": 1,
++    "confluence_k": 0,
++    "dr_width": "Auto",
++    "fill": "next_quote",
++    "fill_window_s": 10,
++    "hours": null,
++    "latency_s": 2,
++    "max_minute": null,
++    "max_wait_s": 90,
++    "mid": {
++      "close_rule": "beyond_mid",
++      "direction": "reversal",
++      "kinds": [
++        "EQ",
++        "FCL",
++        "RHRL"
++      ],
++      "touch": "mid"
++    },
++    "mode": "after_close",
++    "po3": "Auto",
++    "premium": 0.01,
++    "price_cap": 0.99,
++    "rule": "any",
++    "rule_n": 1,
++    "sessions": null,
++    "signal": "baseline",
++    "smt": {
++      "cycles": [
++        "10M",
++        "30M",
++        "3M",
++        "90M",
++        "AM/PM",
++        "D",
++        "SESS",
++        "W"
++      ],
++      "min_corr": 1,
++      "state": "forming",
++      "tol_pct": 0.0
++    },
++    "smt_rule": "any",
++    "smt_rule_n": 1,
++    "smt_tfs": [
++      "5m"
++    ],
++    "stake": 10.0,
++    "tfs": [
++      "5m"
++    ],
++    "weekdays": null
++  },
++  "source": "builtin"
++}
+diff --git a/strategies/baseline-momentum.json b/strategies/baseline-momentum.json
+new file mode 100644
+index 0000000..eea935b
+--- /dev/null
++++ b/strategies/baseline-momentum.json
+@@ -0,0 +1,61 @@
++{
++  "created": "2026-10-28T00:00:00Z",
++  "description": "Bets the direction of the previous market window.",
++  "name": "Baseline: Momentum",
++  "settings": {
++    "baseline": "momentum",
++    "baseline_n": 1,
++    "confluence_k": 0,
++    "dr_width": "Auto",
++    "fill": "next_quote",
++    "fill_window_s": 10,
++    "hours": null,
++    "latency_s": 2,
++    "max_minute": null,
++    "max_wait_s": 90,
++    "mid": {
++      "close_rule": "beyond_mid",
++      "direction": "reversal",
++      "kinds": [
++        "EQ",
++        "FCL",
++        "RHRL"
++      ],
++      "touch": "mid"
++    },
++    "mode": "after_close",
++    "po3": "Auto",
++    "premium": 0.01,
++    "price_cap": 0.99,
++    "rule": "any",
++    "rule_n": 1,
++    "sessions": null,
++    "signal": "baseline",
++    "smt": {
++      "cycles": [
++        "10M",
++        "30M",
++        "3M",
++        "90M",
++        "AM/PM",
++        "D",
++        "SESS",
++        "W"
++      ],
++      "min_corr": 1,
++      "state": "forming",
++      "tol_pct": 0.0
++    },
++    "smt_rule": "any",
++    "smt_rule_n": 1,
++    "smt_tfs": [
++      "5m"
++    ],
++    "stake": 10.0,
++    "tfs": [
++      "5m"
++    ],
++    "weekdays": null
++  },
++  "source": "builtin"
++}
+diff --git a/strategies/baseline-mean-reversion.json b/strategies/baseline-mean-reversion.json
+new file mode 100644
+index 0000000..a86b744
+--- /dev/null
++++ b/strategies/baseline-mean-reversion.json
+@@ -0,0 +1,61 @@
++{
++  "created": "2026-10-28T00:00:00Z",
++  "description": "Bets against the direction of the previous market window.",
++  "name": "Baseline: Mean reversion",
++  "settings": {
++    "baseline": "mean_reversion",
++    "baseline_n": 1,
++    "confluence_k": 0,
++    "dr_width": "Auto",
++    "fill": "next_quote",
++    "fill_window_s": 10,
++    "hours": null,
++    "latency_s": 2,
++    "max_minute": null,
++    "max_wait_s": 90,
++    "mid": {
++      "close_rule": "beyond_mid",
++      "direction": "reversal",
++      "kinds": [
++        "EQ",
++        "FCL",
++        "RHRL"
++      ],
++      "touch": "mid"
++    },
++    "mode": "after_close",
++    "po3": "Auto",
++    "premium": 0.01,
++    "price_cap": 0.99,
++    "rule": "any",
++    "rule_n": 1,
++    "sessions": null,
++    "signal": "baseline",
++    "smt": {
++      "cycles": [
++        "10M",
++        "30M",
++        "3M",
++        "90M",
++        "AM/PM",
++        "D",
++        "SESS",
++        "W"
++      ],
++      "min_corr": 1,
++      "state": "forming",
++      "tol_pct": 0.0
++    },
++    "smt_rule": "any",
++    "smt_rule_n": 1,
++    "smt_tfs": [
++      "5m"
++    ],
++    "stake": 10.0,
++    "tfs": [
++      "5m"
++    ],
++    "weekdays": null
++  },
++  "source": "builtin"
++}
+diff --git a/strategies/baseline-drift.json b/strategies/baseline-drift.json
+new file mode 100644
+index 0000000..91cdeb8
+--- /dev/null
++++ b/strategies/baseline-drift.json
+@@ -0,0 +1,61 @@
++{
++  "created": "2026-10-28T00:00:00Z",
++  "description": "Bets the direction the price drifted before the window start.",
++  "name": "Baseline: Pre-start drift",
++  "settings": {
++    "baseline": "drift",
++    "baseline_n": 1,
++    "confluence_k": 0,
++    "dr_width": "Auto",
++    "fill": "next_quote",
++    "fill_window_s": 10,
++    "hours": null,
++    "latency_s": 2,
++    "max_minute": null,
++    "max_wait_s": 90,
++    "mid": {
++      "close_rule": "beyond_mid",
++      "direction": "reversal",
++      "kinds": [
++        "EQ",
++        "FCL",
++        "RHRL"
++      ],
++      "touch": "mid"
++    },
++    "mode": "after_close",
++    "po3": "Auto",
++    "premium": 0.01,
++    "price_cap": 0.99,
++    "rule": "any",
++    "rule_n": 1,
++    "sessions": null,
++    "signal": "baseline",
++    "smt": {
++      "cycles": [
++        "10M",
++        "30M",
++        "3M",
++        "90M",
++        "AM/PM",
++        "D",
++        "SESS",
++        "W"
++      ],
++      "min_corr": 1,
++      "state": "forming",
++      "tol_pct": 0.0
++    },
++    "smt_rule": "any",
++    "smt_rule_n": 1,
++    "smt_tfs": [
++      "5m"
++    ],
++    "stake": 10.0,
++    "tfs": [
++      "5m"
++    ],
++    "weekdays": null
++  },
++  "source": "builtin"
++}
+diff --git a/strategies/mid-reaction-default.json b/strategies/mid-reaction-default.json
+new file mode 100644
+index 0000000..9f3cd34
+--- /dev/null
++++ b/strategies/mid-reaction-default.json
+@@ -0,0 +1,61 @@
++{
++  "created": "2026-10-28T00:00:00Z",
++  "description": "Signal A with its default settings.",
++  "name": "Mid reaction (default)",
++  "settings": {
++    "baseline": "momentum",
++    "baseline_n": 1,
++    "confluence_k": 0,
++    "dr_width": "Auto",
++    "fill": "next_quote",
++    "fill_window_s": 10,
++    "hours": null,
++    "latency_s": 2,
++    "max_minute": null,
++    "max_wait_s": 90,
++    "mid": {
++      "close_rule": "beyond_mid",
++      "direction": "reversal",
++      "kinds": [
++        "EQ",
++        "FCL",
++        "RHRL"
++      ],
++      "touch": "mid"
++    },
++    "mode": "after_close",
++    "po3": "Auto",
++    "premium": 0.01,
++    "price_cap": 0.99,
++    "rule": "any",
++    "rule_n": 1,
++    "sessions": null,
++    "signal": "mid",
++    "smt": {
++      "cycles": [
++        "10M",
++        "30M",
++        "3M",
++        "90M",
++        "AM/PM",
++        "D",
++        "SESS",
++        "W"
++      ],
++      "min_corr": 1,
++      "state": "forming",
++      "tol_pct": 0.0
++    },
++    "smt_rule": "any",
++    "smt_rule_n": 1,
++    "smt_tfs": [
++      "5m"
++    ],
++    "stake": 10.0,
++    "tfs": [
++      "5m"
++    ],
++    "weekdays": null
++  },
++  "source": "builtin"
++}
+diff --git a/strategies/smt-default.json b/strategies/smt-default.json
+new file mode 100644
+index 0000000..1789e75
+--- /dev/null
++++ b/strategies/smt-default.json
+@@ -0,0 +1,61 @@
++{
++  "created": "2026-10-28T00:00:00Z",
++  "description": "Signal B (SMT) with its default settings.",
++  "name": "SMT (default)",
++  "settings": {
++    "baseline": "momentum",
++    "baseline_n": 1,
++    "confluence_k": 0,
++    "dr_width": "Auto",
++    "fill": "next_quote",
++    "fill_window_s": 10,
++    "hours": null,
++    "latency_s": 2,
++    "max_minute": null,
++    "max_wait_s": 90,
++    "mid": {
++      "close_rule": "beyond_mid",
++      "direction": "reversal",
++      "kinds": [
++        "EQ",
++        "FCL",
++        "RHRL"
++      ],
++      "touch": "mid"
++    },
++    "mode": "after_close",
++    "po3": "Auto",
++    "premium": 0.01,
++    "price_cap": 0.99,
++    "rule": "any",
++    "rule_n": 1,
++    "sessions": null,
++    "signal": "smt",
++    "smt": {
++      "cycles": [
++        "10M",
++        "30M",
++        "3M",
++        "90M",
++        "AM/PM",
++        "D",
++        "SESS",
++        "W"
++      ],
++      "min_corr": 1,
++      "state": "forming",
++      "tol_pct": 0.0
++    },
++    "smt_rule": "any",
++    "smt_rule_n": 1,
++    "smt_tfs": [
++      "5m"
++    ],
++    "stake": 10.0,
++    "tfs": [
++      "5m"
++    ],
++    "weekdays": null
++  },
++  "source": "builtin"
++}
+diff --git a/strategies/confluence-default.json b/strategies/confluence-default.json
+new file mode 100644
+index 0000000..7b3433b
+--- /dev/null
++++ b/strategies/confluence-default.json
+@@ -0,0 +1,61 @@
++{
++  "created": "2026-10-28T00:00:00Z",
++  "description": "Signals A and B agreeing, with default settings.",
++  "name": "Confluence (default)",
++  "settings": {
++    "baseline": "momentum",
++    "baseline_n": 1,
++    "confluence_k": 0,
++    "dr_width": "Auto",
++    "fill": "next_quote",
++    "fill_window_s": 10,
++    "hours": null,
++    "latency_s": 2,
++    "max_minute": null,
++    "max_wait_s": 90,
++    "mid": {
++      "close_rule": "beyond_mid",
++      "direction": "reversal",
++      "kinds": [
++        "EQ",
++        "FCL",
++        "RHRL"
++      ],
++      "touch": "mid"
++    },
++    "mode": "after_close",
++    "po3": "Auto",
++    "premium": 0.01,
++    "price_cap": 0.99,
++    "rule": "any",
++    "rule_n": 1,
++    "sessions": null,
++    "signal": "confluence",
++    "smt": {
++      "cycles": [
++        "10M",
++        "30M",
++        "3M",
++        "90M",
++        "AM/PM",
++        "D",
++        "SESS",
++        "W"
++      ],
++      "min_corr": 1,
++      "state": "forming",
++      "tol_pct": 0.0
++    },
++    "smt_rule": "any",
++    "smt_rule_n": 1,
++    "smt_tfs": [
++      "5m"
++    ],
++    "stake": 10.0,
++    "tfs": [
++      "5m"
++    ],
++    "weekdays": null
++  },
++  "source": "builtin"
++}

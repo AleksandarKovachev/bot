@@ -1,0 +1,164 @@
+# Review package: snapshot t6a-head..t6a-fix1
+
+## Stat
+ src/po3bt/jobs.py | 37 +++++++++++++++++++++++++------------
+ 1 file changed, 25 insertions(+), 12 deletions(-)
+ tests/test_jobs.py | 36 ++++++++++++++++++++++++++++++++++++
+ 1 file changed, 36 insertions(+)
+
+## Diff
+diff --git a/src/po3bt/jobs.py b/src/po3bt/jobs.py
+index 1098b19..1a5b092 100644
+--- a/src/po3bt/jobs.py
++++ b/src/po3bt/jobs.py
+@@ -10,20 +10,21 @@ from dataclasses import asdict, dataclass, fields
+ from datetime import datetime, timezone
+ from pathlib import Path
+ 
+ JOBS_ENV = "PO3BT_JOBS"
+ REPO_DIR = Path(__file__).resolve().parents[2]  # src/po3bt/jobs.py is in the repository
+ RUNNING, DONE, FAILED, STOPPED = "running", "done", "failed", "stopped"
+ WINDOWS = sys.platform == "win32"
+ STILL_ACTIVE = 259
+ PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+ REPLACE_ATTEMPTS = 20
++START_GRACE_S = 30  # a running job without a pid yet is starting, not dead, for this long
+ 
+ 
+ @dataclass
+ class JobState:
+     id: str
+     kind: str
+     argv: list[str]
+     state: str  # running, done, failed or stopped
+     done: int
+     total: int
+@@ -95,25 +96,36 @@ def _windows_pid_alive(pid: int) -> bool:
+ 
+ def read_job(path: Path) -> JobState:
+     try:
+         values = json.loads(path.read_text())
+         state = JobState(**{field.name: values[field.name] for field in fields(JobState)})
+     except (OSError, ValueError, KeyError, TypeError):
+         return JobState(
+             id=path.stem, kind="", argv=[], state=FAILED, done=0, total=0, message="",
+             pid=0, started="", finished=None, error="unreadable job file", lock=None,
+         )  # fmt: skip
+-    if state.state == RUNNING and not pid_alive(state.pid):
++    if state.state == RUNNING and not pid_alive(state.pid) and not _starting(state):
+         state.state = STOPPED
+     return state
+ 
+ 
++def _starting(state: JobState) -> bool:
++    if state.pid != 0:
++        return False
++    try:
++        started = datetime.strptime(state.started, "%Y-%m-%dT%H:%M:%SZ")
++    except ValueError:
++        return False
++    age = (datetime.now(timezone.utc) - started.replace(tzinfo=timezone.utc)).total_seconds()
++    return age < START_GRACE_S
++
++
+ def list_jobs(jobs_dir: Path) -> list[JobState]:
+     """The jobs in jobs_dir, newest first (ids start with their UTC start time)."""
+     paths = sorted(jobs_dir.glob("*.json"), key=lambda path: path.stem, reverse=True)
+     return [read_job(path) for path in paths]
+ 
+ 
+ def start_job(
+     kind: str, argv: Sequence[str], jobs_dir: Path, lock: str | None = None
+ ) -> JobState:
+     """Spawn `python *argv --job-file <job file>` detached and return its state.
+@@ -172,27 +184,28 @@ class JobReporter:
+     def finish(self, message: str = "") -> None:
+         changes = {"state": DONE, "finished": _now()}
+         if message:
+             changes["message"] = message
+         self._update(**changes)
+ 
+     def fail(self, error: str) -> None:
+         self._update(state=FAILED, finished=_now(), error=error)
+ 
+ 
++def _kill_tree(pid: int) -> None:
++    if WINDOWS:
++        subprocess.run(["taskkill", "/PID", str(pid), "/T", "/F"], capture_output=True, check=False)
++        return
++    try:
++        os.killpg(pid, signal.SIGTERM)
++    except (ProcessLookupError, PermissionError):
++        pass
++
++
+ def stop_job(state: JobState, jobs_dir: Path) -> None:
+     """Kill the job's process tree and mark it stopped."""
+-    if WINDOWS:
+-        subprocess.run(
+-            ["taskkill", "/PID", str(state.pid), "/T", "/F"],
+-            capture_output=True,
+-            check=False,
+-        )
+-    else:
+-        try:
+-            os.killpg(state.pid, signal.SIGTERM)
+-        except ProcessLookupError:
+-            pass
++    if state.pid > 0:  # pid 0 would signal the caller's own process group
++        _kill_tree(state.pid)
+     path = jobs_dir / f"{state.id}.json"
+     values = json.loads(path.read_text())
+     values.update(state=STOPPED, finished=_now())
+     _write(path, values)
+diff --git a/tests/test_jobs.py b/tests/test_jobs.py
+index fc4179a..8dfac4d 100644
+--- a/tests/test_jobs.py
++++ b/tests/test_jobs.py
+@@ -152,10 +152,46 @@ def test_pid_alive_for_self_and_an_exited_process():
+     assert not pid_alive(exited_pid())
+ 
+ 
+ def test_job_state_is_a_dataclass_of_the_documented_fields():
+     fields = list(JobState.__dataclass_fields__)
+ 
+     assert fields == [
+         "id", "kind", "argv", "state", "done", "total", "message", "pid",
+         "started", "finished", "error", "lock",
+     ]  # fmt: skip
++
++
++def test_starting_job_without_a_pid_holds_its_lock_and_reads_running(tmp_path):
++    path = write_job(tmp_path, pid=0, lock="L", started=jobs._now())
++
++    assert read_job(path).state == "running"
++    with pytest.raises(JobBusy):
++        start_job("t", ["-c", "pass"], tmp_path, lock="L")
++
++
++def test_job_without_a_pid_for_longer_than_the_grace_reads_stopped(tmp_path):
++    old = jobs.datetime.fromtimestamp(time.time() - 60, tz=jobs.timezone.utc)
++    path = write_job(tmp_path, pid=0, started=old.strftime("%Y-%m-%dT%H:%M:%SZ"))
++
++    assert read_job(path).state == "stopped"
++
++
++def test_stop_job_with_pid_zero_sends_no_signal_and_marks_stopped(tmp_path, monkeypatch):
++    calls = []
++    monkeypatch.setattr(jobs, "_kill_tree", lambda pid: calls.append(pid))
++    path = write_job(tmp_path, pid=0)
++
++    stop_job(read_job(path), tmp_path)
++
++    assert calls == []
++    assert json.loads(path.read_text())["state"] == "stopped"
++
++
++def test_kill_tree_ignores_missing_and_foreign_processes(monkeypatch):
++    def refuse(pid, sig):
++        raise PermissionError
++
++    monkeypatch.setattr(jobs, "WINDOWS", False)
++    monkeypatch.setattr(jobs.os, "killpg", refuse, raising=False)
++
++    jobs._kill_tree(12345)

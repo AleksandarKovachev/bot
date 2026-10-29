@@ -1,0 +1,874 @@
+# Review package: snapshot t1a-base..t1a-head
+
+## Stat
+ /dev/null => src/po3bt/stats/features.py | 109 +++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++
+ 1 file changed, 109 insertions(+)
+ src/po3bt/signals/mid_reaction.py | 8 ++++++++
+ 1 file changed, 8 insertions(+)
+ src/po3bt/signals/intrabar.py | 16 ++++++++++------
+ 1 file changed, 10 insertions(+), 6 deletions(-)
+ /dev/null => tests/stats/test_features.py | 232 +++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++
+ 1 file changed, 232 insertions(+)
+ tests/signals/test_mid_reaction.py | 28 +++++++++++++++++++++++++---
+ 1 file changed, 25 insertions(+), 3 deletions(-)
+ tests/signals/test_intrabar.py | 7 ++++---
+ 1 file changed, 4 insertions(+), 3 deletions(-)
+ tests/sim/test_intrabar_mode.py | 86 ++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++--
+ 1 file changed, 84 insertions(+), 2 deletions(-)
+
+## Diff
+diff --git a/src/po3bt/stats/features.py b/src/po3bt/stats/features.py
+new file mode 100644
+index 0000000..36720a8
+--- /dev/null
++++ b/src/po3bt/stats/features.py
+@@ -0,0 +1,109 @@
++"""Causal features of a bet, read from 1m candles strictly before its decision."""
++
++from pathlib import Path
++
++import numpy as np
++import pandas as pd
++
++from po3bt.data.bars import resample
++from po3bt.data.binance import load_1m
++from po3bt.data.polymarket import WINDOW_S
++from po3bt.indicator.po3 import atr_series
++from po3bt.settings import BacktestSettings
++
++VOL_LOOKBACK = 2016
++VOL_MIN_HISTORY = 504
++ATR_LENGTH = 14
++TREND_BARS = 12  # 1h bars
++TOUCH_WINDOWS = 3
++HOUR_S = 3600
++FEATURE_COLUMNS = ["vol_pct", "vol_bucket", "htf_trend", "trend_rel"]
++
++
++class FeatureSource:
++    """vol_pct and htf_trend at any decision_ts, from the bars closed by then.
++
++    The series are computed once over the whole candle frame; a bar's value depends only on
++    that bar and the ones before it, and a bar closed by decision_ts holds only candles with
++    ts < decision_ts, so a lookup reads nothing from the decision on.
++    """
++
++    def __init__(self, candles_1m: pd.DataFrame, duration: str):
++        bars = resample(candles_1m, duration)
++        self._close_ts = bars["close_ts"].to_numpy(dtype="int64")
++        self._vol_pct = _vol_percentiles(bars)
++        hourly = resample(candles_1m, "1h")
++        self._hour_close_ts = hourly["close_ts"].to_numpy(dtype="int64")
++        self._hour_closes = hourly["close"].to_numpy(dtype="float64")
++
++    def vol_pct(self, decision_ts: int) -> float:
++        last = int(self._close_ts.searchsorted(decision_ts, side="right")) - 1
++        return float(self._vol_pct[last]) if last >= 0 else float("nan")
++
++    def htf_trend(self, decision_ts: int) -> int:
++        last = int(self._hour_close_ts.searchsorted(decision_ts, side="right")) - 1
++        if last < TREND_BARS:
++            return 0
++        return int(np.sign(self._hour_closes[last] - self._hour_closes[last - TREND_BARS]))
++
++
++def _vol_percentiles(bars: pd.DataFrame) -> np.ndarray:
++    high = bars["high"].to_numpy(dtype="float64")
++    low = bars["low"].to_numpy(dtype="float64")
++    close = bars["close"].to_numpy(dtype="float64")
++    relative = atr_series(high, low, close, ATR_LENGTH) / close
++    out = np.full(len(relative), np.nan)
++    for i in range(len(relative)):
++        if np.isnan(relative[i]):
++            continue
++        previous = relative[max(0, i - VOL_LOOKBACK) : i]
++        previous = previous[~np.isnan(previous)]
++        if len(previous) >= VOL_MIN_HISTORY:
++            out[i] = np.count_nonzero(previous <= relative[i]) / len(previous)
++    return out
++
++
++def vol_bucket(p: float) -> str:
++    if np.isnan(p):
++        return "unknown"
++    if p < 1 / 3:
++        return "low"
++    if p < 2 / 3:
++        return "mid"
++    return "high"
++
++
++def trend_rel(trend: int, direction: int) -> str:
++    if trend == 0:
++        return "flat"
++    return "with" if trend == direction else "against"
++
++
++def warmup_s(duration: str) -> int:
++    return max((VOL_LOOKBACK + ATR_LENGTH + 1) * WINDOW_S[duration], (TREND_BARS + 1) * HOUR_S)
++
++
++def add_features(bets: pd.DataFrame, s: BacktestSettings, cache_dir: Path) -> pd.DataFrame:
++    """A copy of bets plus vol_pct, vol_bucket, htf_trend and trend_rel."""
++    out = bets.copy()
++    if bets.empty:
++        out["vol_pct"] = pd.Series(dtype="float64")
++        out["vol_bucket"] = pd.Series(dtype="object")
++        out["htf_trend"] = pd.Series(dtype="int64")
++        out["trend_rel"] = pd.Series(dtype="object")
++        return out
++
++    # imported here because backtest itself reads TOUCH_WINDOWS from this module
++    from po3bt.sim.backtest import SYMBOLS
++
++    decisions = bets["decision_ts"].to_numpy(dtype="int64")
++    start_ts = int(decisions.min()) - warmup_s(s.duration)
++    candles = load_1m(SYMBOLS[s.asset], start_ts, int(decisions.max()), cache_dir)
++    source = FeatureSource(candles, s.duration)
++    out["vol_pct"] = [source.vol_pct(int(ts)) for ts in decisions]
++    out["vol_bucket"] = [vol_bucket(p) for p in out["vol_pct"]]
++    out["htf_trend"] = np.array([source.htf_trend(int(ts)) for ts in decisions], dtype="int64")
++    out["trend_rel"] = [
++        trend_rel(int(t), int(d)) for t, d in zip(out["htf_trend"], bets["dir"])
++    ]
++    return out
+diff --git a/src/po3bt/signals/mid_reaction.py b/src/po3bt/signals/mid_reaction.py
+index 40621fe..e89c857 100644
+--- a/src/po3bt/signals/mid_reaction.py
++++ b/src/po3bt/signals/mid_reaction.py
+@@ -57,20 +57,25 @@ def _reacts_from_below(o: float, h: float, c: float, band: Band, cfg: MidReactio
+         return False
+     if cfg.close_rule == "beyond_mid":
+         return c < band.mid
+     if cfg.close_rule == "outside_band":
+         return c < band.lo
+     if cfg.close_rule == "inside_band":
+         return band.lo <= c <= band.hi
+     return True
+ 
+ 
++def reaction_strength(c: float, band: Band) -> float:
++    """How far the close is past the band mid, in half-band widths (1.0 at the band edge)."""
++    return abs(c - band.mid) / (band.hi - band.mid)
++
++
+ def mid_reaction(
+     o: float, h: float, l: float, c: float, bands: list[Band], cfg: MidReactionCfg
+ ) -> tuple[int, Band | None, str]:
+     """Judge one closed bar against the bands: (dir, band, reason).
+ 
+     A bar reacts to a band when it opens on one side of the touch level, trades through it
+     and closes back by the close rule. A reaction from above (a bounce up) is +1 for a
+     reversal and -1 for a continuation; from below it is the opposite. Reactions on both
+     sides at once are a conflict, and with several on one side the band whose mid is
+     nearest the touching extreme wins.
+@@ -128,30 +133,33 @@ def mid_reaction_series(
+     n = len(bars)
+     po3_values = po3_series(bars, tf_secs, po3, dr_width).tolist()
+     opens = bars["open"].to_numpy(dtype=float).tolist()
+     highs = bars["high"].to_numpy(dtype=float).tolist()
+     lows = bars["low"].to_numpy(dtype=float).tolist()
+     closes = bars["close"].to_numpy(dtype=float).tolist()
+ 
+     directions = np.zeros(n, dtype="int64")
+     kinds: list[str | None] = [None] * n
+     mids = np.full(n, np.nan)
++    strengths = np.full(n, np.nan)
+     reasons = ["none"] * n
+     for i in range(1, n):
+         direction, band, reason = mid_reaction_on_prior_grid(
+             closes[i - 1], po3_values[i - 1], opens[i], highs[i], lows[i], closes[i], cfg
+         )
+         directions[i] = direction
+         reasons[i] = reason
+         if band is not None:
+             kinds[i] = band.kind
+             mids[i] = band.mid
++            strengths[i] = reaction_strength(closes[i], band)
+ 
+     return pd.DataFrame(
+         {
+             "close_ts": bars["close_ts"].to_numpy(dtype="int64"),
+             "dir": directions,
+             "kind": pd.Series(kinds, dtype=object),
+             "mid": mids,
++            "strength": strengths,
+             "reason": reasons,
+         }
+     )
+diff --git a/src/po3bt/signals/intrabar.py b/src/po3bt/signals/intrabar.py
+index b71a90c..afd0757 100644
+--- a/src/po3bt/signals/intrabar.py
++++ b/src/po3bt/signals/intrabar.py
+@@ -4,21 +4,21 @@ import math
+ from collections.abc import Sequence
+ from dataclasses import dataclass
+ from typing import Protocol
+ 
+ import pandas as pd
+ 
+ from po3bt.data.bars import TF_SECONDS
+ from po3bt.indicator.po3 import po3_series
+ from po3bt.indicator.smt import SmtEngine, SmtStep, align_correlates
+ from po3bt.signals.combine import CONFLICT_DIR
+-from po3bt.signals.mid_reaction import MidReactionCfg, mid_reaction_on_prior_grid
++from po3bt.signals.mid_reaction import MidReactionCfg, mid_reaction_on_prior_grid, reaction_strength
+ from po3bt.signals.smt_signal import SmtCfg, smt_dir
+ from po3bt.sim.forming import MinuteArrays, forming_bar
+ 
+ 
+ @dataclass(frozen=True)
+ class TfReading:
+     dir: int  # +1 or -1 fired, 0 silent, CONFLICT_DIR when the bar fired both ways
+     detail: dict[str, object]
+ 
+ 
+@@ -34,21 +34,22 @@ class IntrabarSource(Protocol):
+         """
+         ...
+ 
+ 
+ class MidReactionIntrabar:
+     """Signal A (the PO3 band-mid reaction) read on the forming bar of one timeframe.
+ 
+     The forming bar is judged on the grid of the last closed bar before it, exactly as
+     mid_reaction_series judges a closed bar, so a partial bar that has just completed gives
+     that bar's series row. A bar reacting both ways reads CONFLICT_DIR, the dir prepare gives
+-    such a series row. The detail is {"kind": band kind or None, "mid": band mid or nan}.
++    such a series row. The detail is {"kind": band kind or None, "mid": band mid or nan,
++    "strength": the close's distance past the mid in half-band widths or nan}.
+     """
+ 
+     def __init__(
+         self,
+         tf: str,
+         bars: pd.DataFrame,
+         minutes: MinuteArrays,
+         cfg: MidReactionCfg,
+         po3: str | int = "Auto",
+         dr_width: str = "Auto",
+@@ -70,35 +71,38 @@ class MidReactionIntrabar:
+             raise ValueError(
+                 f"decision_ts went backwards: {decision_ts} after {self._last_decision_ts}"
+             )
+         partial = forming_bar(self._minutes, self._tf_secs, decision_ts)
+         self._last_decision_ts = decision_ts
+         if partial is None:
+             return None
+ 
+         previous = int(self._bar_ts.searchsorted(partial.ts, side="left")) - 1
+         if previous < 0:
+-            return TfReading(0, {"kind": None, "mid": math.nan})
++            return TfReading(0, {"kind": None, "mid": math.nan, "strength": math.nan})
+         direction, band, reason = mid_reaction_on_prior_grid(
+             self._closes[previous],
+             self._po3[previous],
+             partial.open,
+             partial.high,
+             partial.low,
+             partial.close,
+             self._cfg,
+         )
+         if reason == "conflict":
+-            return TfReading(CONFLICT_DIR, {"kind": None, "mid": math.nan})
++            return TfReading(CONFLICT_DIR, {"kind": None, "mid": math.nan, "strength": math.nan})
+         if band is None:
+-            return TfReading(direction, {"kind": None, "mid": math.nan})
+-        return TfReading(direction, {"kind": band.kind, "mid": band.mid})
++            return TfReading(direction, {"kind": None, "mid": math.nan, "strength": math.nan})
++        strength = reaction_strength(partial.close, band)
++        return TfReading(
++            direction, {"kind": band.kind, "mid": band.mid, "strength": strength}
++        )
+ 
+ 
+ class SmtIntrabar:
+     """Signal B (the SMT against the correlates) read on the forming bar of one timeframe.
+ 
+     The engine steps every chart bar that closed before the forming one, with the correlate
+     values align_correlates pairs it with, exactly as smt_series does, so a partial bar that
+     has just completed gives that bar's smt_signal_series row. A bar still forming is peeked
+     at, with each correlate's bar forming then, from its 1m candles before decision_ts. A
+     correlate without a minute in it yet keeps its last value, its latest bar before the
+diff --git a/tests/stats/test_features.py b/tests/stats/test_features.py
+new file mode 100644
+index 0000000..c53db29
+--- /dev/null
++++ b/tests/stats/test_features.py
+@@ -0,0 +1,232 @@
++import dataclasses
++from pathlib import Path
++
++import numpy as np
++import pandas as pd
++import pytest
++
++from po3bt.sim import backtest
++from po3bt.stats import features
++from po3bt.stats.features import (
++    ATR_LENGTH,
++    TREND_BARS,
++    VOL_LOOKBACK,
++    VOL_MIN_HISTORY,
++    FeatureSource,
++    add_features,
++    trend_rel,
++    vol_bucket,
++    warmup_s,
++)
++
++BASE = 1_800_000_000 // 3600 * 3600
++BAR_S = 300
++
++
++@dataclasses.dataclass(frozen=True)
++class Settings:
++    asset: str = "btc"
++    duration: str = "5m"
++
++
++def candles_with_spreads(per_bar, bar_minutes=5, price=1000.0):
++    spreads = np.repeat(np.asarray(per_bar, dtype=float), bar_minutes)
++    return pd.DataFrame(
++        {
++            "ts": BASE + 60 * np.arange(len(spreads), dtype="int64"),
++            "open": price,
++            "high": price + spreads,
++            "low": price - spreads,
++            "close": price,
++            "volume": 1.0,
++        }
++    )
++
++
++def hourly_candles(hour_closes):
++    closes = np.repeat(np.asarray(hour_closes, dtype=float), 60)
++    return pd.DataFrame(
++        {
++            "ts": BASE + 60 * np.arange(len(closes), dtype="int64"),
++            "open": closes,
++            "high": closes + 0.5,
++            "low": closes - 0.5,
++            "close": closes,
++            "volume": 1.0,
++        }
++    )
++
++
++def source_of(per_bar):
++    return FeatureSource(candles_with_spreads(per_bar), "5m")
++
++
++def test_vol_pct_is_nan_below_the_minimum_history():
++    n_bars = ATR_LENGTH + VOL_MIN_HISTORY - 1  # the last bar has 503 previous values
++    source = source_of(np.ones(n_bars))
++
++    assert np.isnan(source.vol_pct(BASE + BAR_S * n_bars))
++
++
++def test_vol_pct_is_defined_from_the_minimum_history():
++    n_bars = ATR_LENGTH + VOL_MIN_HISTORY  # 504 previous values
++    source = source_of(np.ones(n_bars))
++
++    assert source.vol_pct(BASE + BAR_S * n_bars) == 1.0  # all equal: the share <= is 1
++
++
++def test_vol_pct_is_one_for_a_new_maximum_atr():
++    n_bars = ATR_LENGTH + VOL_MIN_HISTORY + 20
++    per_bar = np.ones(n_bars)
++    per_bar[-1] = 50.0
++
++    result = source_of(per_bar).vol_pct(BASE + BAR_S * n_bars)
++
++    assert result == 1.0
++
++
++def test_vol_pct_is_zero_for_a_new_minimum_atr():
++    n_bars = ATR_LENGTH + VOL_MIN_HISTORY + 20
++    per_bar = np.full(n_bars, 50.0)
++    per_bar[-1] = 0.0
++
++    result = source_of(per_bar).vol_pct(BASE + BAR_S * n_bars)
++
++    assert result == 0.0
++
++
++def test_vol_pct_ignores_the_candle_at_the_decision_ts():
++    n_bars = ATR_LENGTH + VOL_MIN_HISTORY + 20
++    decision_ts = BASE + BAR_S * n_bars
++    per_bar = np.ones(n_bars + 1)
++    clean = source_of(per_bar).vol_pct(decision_ts)
++    per_bar[-1] = 1e6  # the bar opening at decision_ts
++
++    spiked = source_of(per_bar).vol_pct(decision_ts)
++
++    assert spiked == clean
++
++
++def test_vol_pct_ignores_the_candle_of_a_bar_still_forming():
++    n_bars = ATR_LENGTH + VOL_MIN_HISTORY + 20
++    decision_ts = BASE + BAR_S * n_bars - 60  # inside the last bar, which is not closed yet
++    per_bar = np.ones(n_bars)
++    clean = source_of(per_bar).vol_pct(decision_ts)
++    per_bar[-1] = 1e6
++
++    spiked = source_of(per_bar).vol_pct(decision_ts)
++
++    assert spiked == clean
++
++
++def test_vol_pct_before_any_closed_bar_is_nan():
++    source = source_of(np.ones(20))
++
++    assert np.isnan(source.vol_pct(BASE))
++
++
++def test_vol_pct_looks_back_only_vol_lookback_values():
++    n_bars = VOL_LOOKBACK + ATR_LENGTH + 200
++    per_bar = np.ones(n_bars)
++    per_bar[:20] = 100.0  # old, big values fall out of the lookback
++    per_bar[-1] = 2.0
++
++    result = source_of(per_bar).vol_pct(BASE + BAR_S * n_bars)
++
++    assert result == 1.0
++
++
++def test_htf_trend_is_the_sign_of_the_close_change_over_trend_bars():
++    up = FeatureSource(hourly_candles([100.0] * 13 + [110.0]), "5m")
++    down = FeatureSource(hourly_candles([100.0] * 2 + [90.0] * 12), "5m")
++
++    assert up.htf_trend(BASE + 3600 * 14) == 1
++    assert down.htf_trend(BASE + 3600 * 14) == -1
++
++
++def test_htf_trend_is_zero_for_an_unchanged_close_and_without_history():
++    source = FeatureSource(hourly_candles([100.0] * 14), "5m")
++
++    assert source.htf_trend(BASE + 3600 * 14) == 0
++    assert source.htf_trend(BASE + 3600 * TREND_BARS) == 0  # only 12 bars closed
++
++
++def test_htf_trend_compares_with_the_bar_trend_bars_before_the_last_closed():
++    source = FeatureSource(hourly_candles([100.0, 200.0] + [150.0] * 12), "5m")
++
++    assert source.htf_trend(BASE + 3600 * 14) == -1  # bar 13 vs bar 1
++    assert source.htf_trend(BASE + 3600 * 13) == 1  # bar 12 vs bar 0
++
++
++def test_htf_trend_ignores_the_candle_at_the_decision_ts():
++    decision_ts = BASE + 3600 * 14
++    source = FeatureSource(hourly_candles([100.0] * 14 + [1.0]), "5m")
++
++    assert source.htf_trend(decision_ts) == 0
++    assert source.htf_trend(decision_ts + 60) == 0  # the open bar is not closed either
++
++
++@pytest.mark.parametrize(
++    "p, bucket",
++    [
++        (float("nan"), "unknown"),
++        (0.0, "low"),
++        (1 / 3 - 1e-9, "low"),
++        (1 / 3, "mid"),
++        (2 / 3 - 1e-9, "mid"),
++        (2 / 3, "high"),
++        (1.0, "high"),
++    ],
++)
++def test_vol_bucket_edges(p, bucket):
++    assert vol_bucket(p) == bucket
++
++
++@pytest.mark.parametrize(
++    "trend, direction, expected",
++    [(0, 1, "flat"), (0, -1, "flat"), (1, 1, "with"), (-1, -1, "with"), (1, -1, "against")],
++)
++def test_trend_rel(trend, direction, expected):
++    assert trend_rel(trend, direction) == expected
++
++
++def test_warmup_covers_the_vol_lookback_and_the_trend_bars():
++    assert warmup_s("5m") == (VOL_LOOKBACK + ATR_LENGTH + 1) * 300
++    assert warmup_s("1h") == (VOL_LOOKBACK + ATR_LENGTH + 1) * 3600
++
++
++def test_add_features_on_empty_bets_returns_the_columns(tmp_path):
++    bets = pd.DataFrame({"decision_ts": pd.Series(dtype="int64"), "dir": pd.Series(dtype="int64")})
++
++    out = add_features(bets, Settings(), tmp_path)
++
++    assert list(out.columns) == ["decision_ts", "dir", *features.FEATURE_COLUMNS]
++    assert out.empty
++
++
++def test_add_features_loads_the_warmup_and_adds_the_columns(monkeypatch, tmp_path):
++    candles = hourly_candles(100.0 + np.arange(40))
++    seen = {}
++
++    def fake_load(symbol, start_ts, end_ts, cache_dir):
++        seen.update(symbol=symbol, start_ts=start_ts, end_ts=end_ts, cache_dir=cache_dir)
++        return candles
++
++    monkeypatch.setattr(features, "load_1m", fake_load)
++    decisions = [BASE + 3600 * 20, BASE + 3600 * 30]
++    bets = pd.DataFrame({"decision_ts": decisions, "dir": [1, -1], "pnl": [0.1, -0.2]})
++
++    out = add_features(bets, Settings(), tmp_path)
++
++    assert seen == {
++        "symbol": backtest.SYMBOLS["btc"],
++        "start_ts": decisions[0] - warmup_s("5m"),
++        "end_ts": decisions[1],
++        "cache_dir": tmp_path,
++    }
++    assert list(out.columns) == ["decision_ts", "dir", "pnl", *features.FEATURE_COLUMNS]
++    assert out["htf_trend"].tolist() == [1, 1]
++    assert out["trend_rel"].tolist() == ["with", "against"]
++    assert out["vol_bucket"].tolist() == ["unknown", "unknown"]
++    assert out["vol_pct"].isna().all()
++    assert "vol_pct" not in bets.columns
+diff --git a/tests/signals/test_mid_reaction.py b/tests/signals/test_mid_reaction.py
+index f93ae1b..4eccf5c 100644
+--- a/tests/signals/test_mid_reaction.py
++++ b/tests/signals/test_mid_reaction.py
+@@ -1,17 +1,22 @@
+ import math
+ 
+ import pandas as pd
+ import pytest
+ 
+ from po3bt.indicator.po3 import Band, bands_in, po3_series
+-from po3bt.signals.mid_reaction import MidReactionCfg, mid_reaction, mid_reaction_series
++from po3bt.signals.mid_reaction import (
++    MidReactionCfg,
++    mid_reaction,
++    mid_reaction_series,
++    reaction_strength,
++)
+ 
+ # The D=81 grid with dr_low=4131 used by the brief's examples:
+ # RHRL 4131 [4122, 4140], FCL 4158 [4155, 4161], EQ 4171.5, FCL 4185, RHRL 4212 [4203, 4221].
+ D = 81.0
+ DR_LOW = 4131.0
+ 
+ RL = Band("RHRL", 4131.0, 4122.0, 4140.0)
+ RH = Band("RHRL", 4212.0, 4203.0, 4221.0)
+ FCL = Band("FCL", 4158.0, 4155.0, 4161.0)
+ 
+@@ -230,21 +235,21 @@ def test_series_marks_the_grid_in_force_from_the_previous_bar():
+     assert out.loc[2, "kind"] == "FCL"
+     assert out.loc[2, "mid"] == pytest.approx(9351.0)
+     assert out.loc[2, "reason"] == "signal"
+ 
+ 
+ def test_series_has_one_row_per_bar_with_close_ts_and_typed_columns():
+     bars = make_series_bars(SERIES_ROWS)
+ 
+     out = mid_reaction_series(bars, 900, MidReactionCfg())
+ 
+-    assert list(out.columns) == ["close_ts", "dir", "kind", "mid", "reason"]
++    assert list(out.columns) == ["close_ts", "dir", "kind", "mid", "strength", "reason"]
+     assert len(out) == len(bars)
+     assert out["close_ts"].tolist() == bars["close_ts"].tolist()
+     assert out["close_ts"].dtype == "int64"
+     assert out["dir"].dtype == "int64"
+     assert out["mid"].dtype == "float64"
+ 
+ 
+ def test_series_first_bar_and_untouched_bars_are_none():
+     bars = make_series_bars(SERIES_ROWS)
+ 
+@@ -286,12 +291,29 @@ def test_series_scales_sub_dollar_prices_with_the_previous_close_multiplier():
+     assert out.loc[1, "dir"] == 1
+     assert out.loc[1, "kind"] == "RHRL"
+     assert out.loc[1, "mid"] == pytest.approx(0.486)
+ 
+ 
+ def test_series_of_no_bars_is_empty_with_the_columns():
+     bars = make_series_bars([])
+ 
+     out = mid_reaction_series(bars, 900, MidReactionCfg())
+ 
+-    assert list(out.columns) == ["close_ts", "dir", "kind", "mid", "reason"]
++    assert list(out.columns) == ["close_ts", "dir", "kind", "mid", "strength", "reason"]
+     assert len(out) == 0
++
++
++def test_strength_is_the_close_distance_past_the_mid_in_half_band_widths():
++    band = Band("RHRL", 4131.0, 4117.5, 4144.5)
++
++    result = reaction_strength(4140.0, band)
++
++    assert result == pytest.approx(9 / 13.5)
++
++
++def test_series_strength_is_nan_without_a_signal_and_the_ratio_with_one():
++    bars = make_series_bars([(4135, 4136, 4134, 4135), FIRST_BAR])
++
++    out = mid_reaction_series(bars, 900, MidReactionCfg(), po3=81)
++
++    assert math.isnan(out.loc[0, "strength"])
++    assert out.loc[1, "strength"] == pytest.approx((4135 - 4131) / (4140 - 4131))
+diff --git a/tests/signals/test_intrabar.py b/tests/signals/test_intrabar.py
+index 017584e..914b3bf 100644
+--- a/tests/signals/test_intrabar.py
++++ b/tests/signals/test_intrabar.py
+@@ -93,20 +93,21 @@ def test_closed_partial_equals_mid_reaction_series(tf):
+     for minute in range(1, MINUTES_2D + 1):
+         decision_ts = BASE + 60 * minute
+         reading = source.at(decision_ts)
+ 
+         assert reading is not None
+         if decision_ts in rows.index:
+             row = rows.loc[decision_ts]
+             assert reading.dir == combined_dirs[decision_ts]
+             assert reading.detail["kind"] == row["kind"]
+             assert reading.detail["mid"] == pytest.approx(row["mid"], nan_ok=True)
++            assert reading.detail["strength"] == pytest.approx(row["strength"], nan_ok=True)
+             compared += 1
+             fired += reading.dir not in (0, CONFLICT_DIR)
+             conflicts += reading.dir == CONFLICT_DIR
+ 
+     assert compared == len(bars)
+     assert fired > 0
+     assert conflicts > 0
+ 
+ 
+ def test_forming_bar_reacting_both_ways_reads_the_conflict_sentinel():
+@@ -124,21 +125,21 @@ def test_forming_bar_reacting_both_ways_reads_the_conflict_sentinel():
+ 
+ 
+ def test_forming_reaction_fires_before_close():
+     frame = make_candles([*PREVIOUS_BAR, *FORMING_BAR])
+     source = source_for(frame, "5m", po3=81)
+     bar_ts = BASE + 300
+ 
+     readings = {minute: source.at(bar_ts + 60 * minute) for minute in range(1, 6)}
+ 
+     assert readings[2].dir == 0
+-    assert readings[3] == TfReading(1, {"kind": "RHRL", "mid": 4131.0})
++    assert readings[3] == TfReading(1, {"kind": "RHRL", "mid": 4131.0, "strength": pytest.approx(4 / 9)})
+     assert readings[4].dir == 0
+     assert readings[5].dir == 0 and readings[5].detail["kind"] is None
+     closed_row = mid_reaction_series(resample(frame, "5m"), 300, MidReactionCfg(), po3=81).iloc[1]
+     assert closed_row["dir"] == readings[5].dir
+ 
+ 
+ def test_missing_minutes_give_none():
+     frame = pd.concat(
+         [make_candles(PREVIOUS_BAR), make_candles(PREVIOUS_BAR, first_minute=10)],
+         ignore_index=True,
+@@ -170,21 +171,21 @@ def test_bar_after_a_gap_is_judged_on_the_last_closed_bar_before_it():
+             ),
+         ],
+         ignore_index=True,
+     )
+     series = mid_reaction_series(resample(gapped, "5m"), 300, MidReactionCfg(), po3=81)
+     source = source_for(gapped, "5m", po3=81)
+ 
+     reading = source.at(BASE + 60 * 15)
+ 
+     assert series.iloc[1]["dir"] == 1
+-    assert reading == TfReading(1, {"kind": "RHRL", "mid": 4131.0})
++    assert reading == TfReading(1, {"kind": "RHRL", "mid": 4131.0, "strength": 1.0})
+ 
+ 
+ def test_first_bar_has_no_previous_bar_to_judge_on():
+     frame = make_candles(PREVIOUS_BAR)
+     source = source_for(frame, "5m", po3=81)
+ 
+     reading = source.at(BASE + 180)
+ 
+     assert reading.dir == 0
+     assert reading.detail["kind"] is None
+@@ -199,21 +200,21 @@ def test_going_backwards_raises():
+         source.at(BASE + 60 * 19)
+ 
+ 
+ def test_repeating_a_decision_ts_is_allowed():
+     frame = make_candles([*PREVIOUS_BAR, *FORMING_BAR])
+     source = source_for(frame, "5m", po3=81)
+     first = source.at(BASE + 60 * 8)
+ 
+     second = source.at(BASE + 60 * 8)
+ 
+-    assert first == second == TfReading(1, {"kind": "RHRL", "mid": 4131.0})
++    assert first == second == TfReading(1, {"kind": "RHRL", "mid": 4131.0, "strength": pytest.approx(4 / 9)})
+ 
+ 
+ def test_decision_ts_must_be_a_minute():
+     source = source_for(random_walk_1m(60), "5m")
+ 
+     with pytest.raises(ValueError, match="decision_ts"):
+         source.at(BASE + 90)
+ 
+ 
+ def test_unsupported_timeframe_is_rejected():
+diff --git a/tests/sim/test_intrabar_mode.py b/tests/sim/test_intrabar_mode.py
+index d7fecbc..b30715e 100644
+--- a/tests/sim/test_intrabar_mode.py
++++ b/tests/sim/test_intrabar_mode.py
+@@ -29,20 +29,23 @@ from fixtures.synthetic_cache import (
+ from po3bt.data.bars import resample
+ from po3bt.data.binance import load_1m
+ from po3bt.data.polymarket import slug_for, window_starts
+ from po3bt.data.store import (
+     load_markets,
+     load_prices,
+     markets_frame,
+     prices_frame,
+     save_markets,
+     save_prices,
++    save_trade_slugs,
++    save_trades,
++    trades_frame,
+ )
+ from po3bt.indicator.smt import SmtLine
+ from po3bt.settings import BacktestSettings
+ from po3bt.signals.combine import CONFLICT_DIR
+ from po3bt.signals.intrabar import TfReading
+ from po3bt.signals.mid_reaction import MidReactionCfg, mid_reaction_series
+ from po3bt.signals.smt_signal import SmtCfg
+ from po3bt.sim import backtest
+ from po3bt.sim.backtest import WARMUP_BARS, run_backtest
+ from po3bt.sim.fees import bet_result, fee_per_share
+@@ -462,20 +465,99 @@ def test_intrabar_trades_fill_walks_the_buys_after_the_minute(tmp_path):
+     win, loss = result.bets.to_dict("records")
+     assert win["start_ts"] == WIN_T0
+     assert win["entry"] == pytest.approx(10 / (10 + 4 / 0.62))
+     assert (win["entry_delay_s"], win["quote_ts"]) == (5, WIN_DECISION_TS + 5)
+     assert loss["start_ts"] == LOSS_T0
+     assert loss["entry"] == pytest.approx(0.30)
+     assert (loss["entry_delay_s"], loss["minute"]) == (4, SIGNAL_MINUTE)
+     assert result.counts == counts_of(windows=4, signals=3, bets=2, no_fill=1, unresolved=1)
+ 
+ 
++LATE_MINUTE = 4  # the last decision minute of a 5m window, 60 s before it ends
++
++
++class LateSource:
++    # reads Up at minute 4 of every window and nothing before it
++    tf = "5m"
++
++    def at(self, decision_ts):
++        direction = 1 if decision_ts % BAR_S == 60 * LATE_MINUTE else 0
++        return TfReading(direction, {"kind": "RHRL", "mid": 4131.0})
++
++
++def decide_late(monkeypatch, settings, **overrides):
++    # every resolved window of the fixture is bet Up at t0 + 240
++    monkeypatch.setattr(backtest, "mid_reaction_sources", lambda s, candles: [LateSource()])
++    return dataclasses.replace(settings, max_minute=LATE_MINUTE, **overrides)
++
++
++# WIN's only quote: decided at t0 + 240, next_quote waits until t0 + 332, past the end at
++# t0 + 300, where the price has all but settled
++@pytest.mark.parametrize(
++    ("quote_offset", "filled"),
++    [(BAR_S - 1, True), (BAR_S, False), (BAR_S + 30, False)],
++    ids=["a_second_before_the_end", "at_the_end", "after_the_end"],
++)
++def test_intrabar_next_quote_never_fills_at_or_after_the_window_end(
++    tmp_path, settings, monkeypatch, quote_offset, filled
++):
++    s = decide_late(monkeypatch, settings, fill="next_quote")
++    quote = (slug_for(ASSET, DURATION, WIN_T0), WIN_T0 + quote_offset, 0.50)
++    save_prices(tmp_path, ASSET, DURATION, prices_frame([quote]))  # NO_PRICE and LOSS have none
++
++    result = run_backtest(s, tmp_path)
++
++    if filled:
++        bet = result.bets.iloc[0]
++        assert list(result.bets["start_ts"]) == [WIN_T0]
++        assert (bet["decision_ts"], bet["minute"]) == (WIN_T0 + 240, LATE_MINUTE)
++        assert (bet["entry"], bet["quote_ts"]) == (pytest.approx(0.51), WIN_T0 + quote_offset)
++    else:
++        assert result.bets.empty
++    assert result.counts == counts_of(
++        windows=4, signals=3, bets=int(filled), no_price=3 - int(filled), unresolved=1
++    )
++
++
++# WIN's Up buys, as (seconds from the open, price, size), with a 60 s window from t0 + 242
++@pytest.mark.parametrize(
++    ("trades", "fill"),
++    [
++        ([(250, 0.60, 10.0), (299, 0.62, 20.0)], (10 / (10 + 4 / 0.62), 299)),
++        ([(250, 0.60, 10.0), (300, 0.62, 20.0)], None),  # the stake needs the trade at the end
++        ([(250, 0.60, 100.0), (300, 0.62, 20.0)], (0.60, 250)),  # the one at the end is not
++    ],
++    ids=["completes_before_the_end", "needs_a_trade_at_the_end", "done_before_the_end"],
++)
++def test_intrabar_trades_fill_needing_a_trade_at_or_after_the_window_end_is_no_fill(
++    tmp_path, settings, monkeypatch, trades, fill
++):
++    s = decide_late(monkeypatch, settings, fill="trades", fill_window_s=60)
++    slug = slug_for(ASSET, DURATION, WIN_T0)
++    rows = [(slug, WIN_T0 + offset, 1, "BUY", price, size) for offset, price, size in trades]
++    save_trades(tmp_path, ASSET, DURATION, trades_frame(rows))
++    save_trade_slugs(tmp_path, ASSET, DURATION, {slug})  # NO_PRICE and LOSS are not synced
++
++    result = run_backtest(s, tmp_path)
++
++    if fill is None:
++        assert result.bets.empty
++    else:
++        bet = result.bets.iloc[0]
++        assert list(result.bets["start_ts"]) == [WIN_T0]
++        assert (bet["entry"], bet["quote_ts"]) == (pytest.approx(fill[0]), WIN_T0 + fill[1])
++    filled = fill is not None
++    assert result.counts == counts_of(
++        windows=4, signals=3, bets=int(filled), no_fill=1 - int(filled), no_trades=2, unresolved=1
++    )
++
++
+ def test_intrabar_bets_have_the_mode_1_columns_and_dtypes(tmp_path, settings):
+     after_close = build_synthetic_cache(tmp_path / "after_close")
+     expected = run_backtest(after_close, tmp_path / "after_close").bets
+ 
+     bets = run_backtest(settings, tmp_path).bets
+ 
+     assert list(bets.columns) == list(expected.columns)
+     assert bets.dtypes.to_dict() == expected.dtypes.to_dict()
+ 
+ 
+@@ -612,36 +694,36 @@ def write_gap_window(cache_dir, t0):
+     rows = pd.DataFrame(
+         [(t0 + offset, *candle, 1.0) for offset, candle in GAP_CANDLES.items()],
+         columns=["ts", "open", "high", "low", "close", "volume"],
+     )
+     pd.concat([frame, rows]).sort_values("ts").to_parquet(path, index=False)
+ 
+ 
+ @pytest.mark.parametrize(
+     ("rule", "expected"),
+     [
+-        ("any", IntrabarDecision(GAP_MINUTE, 1, ["5m"], {"5m": TfReading(1, {"kind": "RHRL", "mid": 4131.0})}, "signal")),
++        ("any", IntrabarDecision(GAP_MINUTE, 1, ["5m"], {"5m": TfReading(1, {"kind": "RHRL", "mid": 4131.0, "strength": pytest.approx(19 / 9)})}, "signal")),
+         ("all", IntrabarDecision(0, 0, [], {}, "conflict")),
+     ],
+ )  # fmt: skip
+ def test_intrabar_minute_missing_from_1m_lets_5m_decide_alone(tmp_path, settings, rule, expected):
+     write_gap_window(tmp_path, WIN_T0)
+     s = dataclasses.replace(settings, tfs=("1m", "5m"), rule=rule, max_minute=4)
+     candles = load_1m(SYMBOL, s.start_ts - WARMUP_BARS * 300, s.end_ts, tmp_path)
+     readers = mid_reaction_sources(s, candles)  # stateful: one set per sweep of decision times
+ 
+     at_gap = [reader.at(WIN_T0 + 60 * GAP_MINUTE) for reader in readers]
+     decision = first_signal(mid_reaction_sources(s, candles), WIN_T0, 4, rule, 1)
+     result = run_backtest(s, tmp_path)
+ 
+     assert at_gap == [
+-        None, TfReading(1, {"kind": "RHRL", "mid": 4131.0})
++        None, TfReading(1, {"kind": "RHRL", "mid": 4131.0, "strength": pytest.approx(19 / 9)})
+     ]  # fmt: skip
+     assert decision == expected
+     assert_partition(result.counts)
+     if rule == "any":
+         win = result.bets.iloc[0]
+         assert (win["start_ts"], win["decision_ts"]) == (WIN_T0, WIN_T0 + 60 * GAP_MINUTE)
+         assert (win["minute"], win["dir"], win["tfs"]) == (GAP_MINUTE, 1, "5m")
+         assert (win["entry"], win["entry_delay_s"]) == (pytest.approx(0.91), -30)  # the 0.90
+         assert result.counts == counts_of(windows=4, signals=3, bets=2, no_price=1, unresolved=1)
+     else:

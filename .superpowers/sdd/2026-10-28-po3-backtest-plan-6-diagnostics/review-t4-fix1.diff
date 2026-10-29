@@ -1,0 +1,187 @@
+# Review package: snapshot t4-fix1-base..t4-fix1-head
+
+## Stat
+ src/po3bt/stats/health.py | 13 ++++++-------
+ 1 file changed, 6 insertions(+), 7 deletions(-)
+ tests/stats/test_health.py | 15 +++++++++++++--
+ 1 file changed, 13 insertions(+), 2 deletions(-)
+
+## Diff
+diff --git a/src/po3bt/stats/health.py b/src/po3bt/stats/health.py
+index 37daa68..818df14 100644
+--- a/src/po3bt/stats/health.py
++++ b/src/po3bt/stats/health.py
+@@ -1,21 +1,21 @@
+ """Ranked list of errors, warnings and notes about a backtest run, so silent problems are visible."""
+ 
+ import math
+ from dataclasses import dataclass
+ 
+ import pandas as pd
+ 
++from po3bt.data.coverage import COVERAGE_MIN, range_share
+ from po3bt.settings import BacktestSettings
+ from po3bt.ui_model import fmt_p, fmt_pct
+ 
+-MIN_RANGE_SHARE = 0.95
+ MIN_MONTH_SHARE = 0.80
+ SLOW_FILL_S = 60
+ MAX_SLOW_FILLS = 0.20
+ MAX_LOST_SIGNALS = 0.10
+ TOP_BETS = 10
+ MAX_CLUSTERED = 0.20
+ MIN_BETS = 200
+ MIN_HOLDOUT = 50
+ SIGNIFICANT = 0.05
+ LEVELS = ("error", "warning", "info")
+@@ -36,56 +36,55 @@ def health_checks(
+     split: dict,
+     flagged_groups: int = 0,
+ ) -> list[Check]:
+     """Return the checks that fire, errors first, then warnings, then notes, each in table order."""
+     n = len(bets)
+     checks: list[Check] = []
+ 
+     def add(level: str, code: str, message: str) -> None:
+         checks.append(Check(level, code, message))
+ 
+-    expected = coverage["expected"].sum()
+-    share = coverage["stored"].sum() / expected if expected else 0.0
+-    if share < MIN_RANGE_SHARE:
++    share = range_share(coverage)
++    if share < COVERAGE_MIN:
+         add("error", "coverage", f"Only {fmt_pct(share)} of the range's windows are synced (minimum 95%).")
+     for month, month_share in zip(coverage["month"], coverage["share"]):
+         if month_share < MIN_MONTH_SHARE:
+             add("warning", "coverage_month", f"{month}: only {fmt_pct(month_share)} of its windows are synced.")
+ 
+     if s.fill == "last_quote":
+         add(
+             "error",
+             "last_quote",
+             "Prices come from quotes before the decision (last_quote): "
+             "not tradable in TWAP regimes or intrabar.",
+         )
+ 
+     if n:
+         slow = float((bets["entry_delay_s"] > SLOW_FILL_S).mean())
+         if slow > MAX_SLOW_FILLS:
+             add("warning", "fill_delay", f"{fmt_pct(slow)} of bets were filled more than 60 s after the decision.")
+ 
+     signals = counts.get("signals", 0)
+     if signals:
+-        lost = (counts.get("no_price", 0) + counts.get("no_fill", 0)) / signals
++        lost = (counts.get("no_price", 0) + counts.get("no_fill", 0) + counts.get("no_trades", 0)) / signals
+         if lost > MAX_LOST_SIGNALS:
+             add("warning", "lost_signals", f"{fmt_pct(lost)} of signals got no price or fill.")
+ 
+     if n:
+         total = float(bets["pnl"].sum())
+         without_best = total - float(bets["pnl"].nlargest(TOP_BETS).sum())
+-        if total > 0 and without_best < 0:
++        if total > 0 and without_best <= 0:
+             add("warning", "few_big_wins", "Without its 10 best bets the run loses money.")
+ 
+     has_first_touch = n > 0 and "first_touch" in bets
+     if has_first_touch:
+-        first = bets["first_touch"].astype(bool)
++        first = bets["first_touch"].fillna(True).astype(bool)
+         repeated = float((~first).mean())
+         if repeated > MAX_CLUSTERED:
+             add("info", "clustered", f"{fmt_pct(repeated)} of bets repeat a level and side within 3 windows.")
+         all_edge = _edge(bets)
+         first_edge = _edge(bets[first])
+         if all_edge * first_edge < 0:
+             add("warning", "cluster_flip", "The first bet per level has the opposite edge to all bets.")
+ 
+     if n:
+         regimes = sorted(bets["regime"].dropna().unique())
+diff --git a/tests/stats/test_health.py b/tests/stats/test_health.py
+index 83945f0..051773f 100644
+--- a/tests/stats/test_health.py
++++ b/tests/stats/test_health.py
+@@ -119,20 +119,24 @@ def test_fill_delay_edge_is_fine():
+ 
+     assert "fill_delay" not in codes(run(bets=make_bets(entry_delay_s=delays)))
+ 
+ 
+ def test_lost_signals_over_10_percent_warns():
+     checks = run(counts={"signals": 100, "no_price": 6, "no_fill": 5})
+ 
+     assert health.Check("warning", "lost_signals", "11.0% of signals got no price or fill.") in checks
+ 
+ 
++def test_lost_signals_counts_no_trades():
++    assert "lost_signals" in codes(run(counts={"signals": 100, "no_trades": 11}))
++
++
+ def test_lost_signals_edge_is_fine():
+     assert "lost_signals" not in codes(run(counts={"signals": 100, "no_price": 5, "no_fill": 5}))
+ 
+ 
+ def test_lost_signals_without_signals_is_fine():
+     assert "lost_signals" not in codes(run(counts={}))
+ 
+ 
+ def test_few_big_wins_triggers():
+     pnl = [5.0] * 10 + [-0.5] * 100 + [0.1] * 190
+@@ -145,22 +149,26 @@ def test_few_big_wins_triggers():
+ 
+ 
+ def test_few_big_wins_broad_profit_is_fine():
+     assert "few_big_wins" not in codes(run(bets=make_bets(pnl=[1.0] * 300)))
+ 
+ 
+ def test_few_big_wins_skipped_when_run_loses():
+     assert "few_big_wins" not in codes(run(bets=make_bets(pnl=[5.0] * 10 + [-5.0] * 290)))
+ 
+ 
+-def test_few_big_wins_edge_exactly_zero_is_fine():
+-    assert "few_big_wins" not in codes(run(bets=make_bets(pnl=[5.0] * 10 + [0.0] * 290)))
++def test_few_big_wins_exactly_zero_without_best_warns():
++    assert "few_big_wins" in codes(run(bets=make_bets(pnl=[5.0] * 10 + [0.0] * 290)))
++
++
++def test_few_big_wins_just_above_zero_is_fine():
++    assert "few_big_wins" not in codes(run(bets=make_bets(pnl=[5.0] * 10 + [0.01] * 290)))
+ 
+ 
+ def test_clustered_over_20_percent_is_info():
+     checks = run(bets=make_bets(first_touch=[True] * 230 + [False] * 70))
+ 
+     assert health.Check(
+         "info", "clustered", "23.3% of bets repeat a level and side within 3 windows."
+     ) in checks
+ 
+ 
+@@ -263,27 +271,30 @@ def test_unresolved():
+ 
+ 
+ def test_worth_a_gate():
+     checks = run(flagged=3)
+ 
+     assert health.Check("info", "worth_a_gate", "3 condition groups stand out in Diagnostics.") in checks
+     assert "worth_a_gate" not in codes(run(flagged=0))
+ 
+ 
+ def test_order_is_error_warning_info_then_table_order():
++    s = BacktestSettings(asset="btc", duration="5m", start_ts=START, end_ts=END, fill="last_quote")
+     checks = run(
++        s=s,
+         bets=make_bets(first_touch=[True] * 200 + [False] * 100),
+         counts={"signals": 300, "fee_unknown": 1, "unresolved": 1},
+         coverage=cov(0.5),
+         split={**SPLIT, "holdout": {"n": 10}},
+         flagged=1,
+     )
+ 
+     assert codes(checks) == [
+         "coverage",
++        "last_quote",
+         "coverage_month",
+         "small_holdout",
+         "fee_unknown",
+         "clustered",
+         "unresolved",
+         "worth_a_gate",
+     ]

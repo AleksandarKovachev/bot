@@ -1,0 +1,617 @@
+# Review package: snapshot t6b-base..t6b-head
+
+## Stat
+ app/streamlit_app.py | 95 +++++++++++++++++++++++++++++++++++++++++++++++++++++------------------------------------------
+ 1 file changed, 53 insertions(+), 42 deletions(-)
+ src/po3bt/ui_model.py | 21 +++++++++++++++++++++
+ 1 file changed, 21 insertions(+)
+ tests/test_app.py | 152 +++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++------------------------------------------------------------------
+ 1 file changed, 86 insertions(+), 66 deletions(-)
+ tests/test_ui_model.py | 38 ++++++++++++++++++++++++++++++++++++++
+ 1 file changed, 38 insertions(+)
+
+## Diff
+diff --git a/app/streamlit_app.py b/app/streamlit_app.py
+index f97e83d..cf22cc7 100644
+--- a/app/streamlit_app.py
++++ b/app/streamlit_app.py
+@@ -1,25 +1,24 @@
+ """Backtest PO3 and SMT signals on Polymarket Up/Down markets: settings left, results right."""
+ 
+-from dataclasses import asdict
+ from datetime import datetime, timezone
+ from pathlib import Path
+ 
+ import pandas as pd
+ import requests
+ import streamlit as st
+ 
++from po3bt import jobs
+ from po3bt.data import sync as data_sync
+ from po3bt.data.bars import TF_SECONDS
+ from po3bt.data.binance import load_1m
+ from po3bt.data.coverage import coverage_by_month, range_share
+-from po3bt.data.polymarket import FetchError, PolymarketClient
+ from po3bt.data.store import load_markets, markets_path, prices_path
+ from po3bt.indicator.cycles import CYCLES
+ from po3bt.indicator.po3 import DR_WIDTH
+ from po3bt.indicator.smt import CORRELATES
+ from po3bt.settings import BacktestSettings
+ from po3bt.sim.backtest import SYMBOLS, WARMUP_BARS, run_backtest
+ from po3bt.stats import runlog
+ from po3bt.stats.metrics import breakdown, split_summary
+ from po3bt.stats.proxy import proxy_disagreement
+ from po3bt.ui_model import (
+@@ -52,35 +51,37 @@ from po3bt.ui_model import (
+     default_form,
+     default_max_minute,
+     describe_settings,
+     drilldown_timeframes,
+     empty_breakdown_note,
+     equity_figure,
+     fmt_pct,
+     grid_at,
+     independent_split,
+     independent_tiles,
++    job_fraction,
++    job_line,
++    ordered_jobs,
+     ordered_trades,
+     overlap_note,
+     partial_data_banner,
+     proxy_view,
+     settings_from_form,
+     skip_table,
+     smt_cycles_note,
+     smt_line_of,
+     summary_note,
+     summary_tiles,
+     trade_figure,
+     trade_labels,
+     trades_csv,
+     trades_view,
+-    utc_midnight,
+     window_minutes,
+ )
+ 
+ HOLDOUT_NOTE = (
+     "Profitable only if win rate is above break-even in the HOLDOUT column; "
+     "tune on in-sample only."
+ )
+ CONTEXT_S = 3600
+ MAX_BANDS_DRAWN = 80
+ SAMPLES = ("In-sample", "Holdout", "All")
+@@ -487,58 +488,66 @@ def sidebar_form(defaults: dict) -> dict:
+     return form
+ 
+ 
+ def try_settings(form: dict) -> tuple[BacktestSettings | None, str | None]:
+     try:
+         return settings_from_form(form), None
+     except ValueError as error:
+         return None, str(error)
+ 
+ 
+-def run_sync(form: dict, cache_dir: Path) -> bool:
+-    start_ts, end_ts = utc_midnight(form["start_date"]), utc_midnight(form["end_date"])
+-    notice = st.empty()
+-    notice.warning(
+-        "Syncing. A first sync of a long range can take tens of minutes. "
+-        "If it stops, press Sync data again and it resumes."
+-    )
+-    bar = st.progress(0.0, text="Syncing Polymarket markets and prices...")
+-
+-    def show_progress(done: int, total: int) -> None:
+-        share = done / total if total else 1.0  # nothing left to fetch
+-        bar.progress(share, text=f"Polymarket: fetched {done:,}/{total:,} slugs")
+-
++def run_sync(form: dict, cache_dir: Path) -> None:
++    asset, duration = form["asset"], form["duration"]
++    argv = [
++        "-m", "po3bt.data.sync",
++        "--asset", asset,
++        "--duration", duration,
++        "--start", form["start_date"].isoformat(),
++        "--end", form["end_date"].isoformat(),
++        "--cache-dir", str(cache_dir),
++    ]  # fmt: skip
+     try:
+-        report = data_sync.sync_polymarket(
+-            form["asset"],
+-            form["duration"],
+-            start_ts,
+-            end_ts,
+-            cache_dir,
+-            PolymarketClient(),
+-            progress=show_progress,
+-        )
+-        with st.spinner("Syncing Binance 1m candles..."):
+-            rows = data_sync.sync_binance(form["asset"], start_ts, end_ts, cache_dir)
+-    except (FetchError, requests.RequestException) as error:
+-        notice.empty()
+-        st.error(f"Sync stopped: {error}. Press Sync data again to resume.")
+-        return False
+-    notice.empty()
+-    st.success("Sync finished.")
+-    st.table(pd.DataFrame([asdict(report)]))
+-    warning = data_sync.sync_warning(report)
+-    if warning:
+-        st.warning(warning)
+-    candles = ", ".join(f"{symbol} {count:,}" for symbol, count in rows.items())
+-    st.caption(f"Binance 1m rows: {candles}")
+-    return True
++        jobs.start_job("sync", argv, jobs.default_jobs_dir(), lock=f"sync-{asset}-{duration}")
++    except jobs.JobBusy:
++        st.warning("A sync of this market is already running.")
++        return
++    st.info("Sync started in the background. Follow it under Jobs in the sidebar.")
++
++
++def clear_after_finished_syncs(all_jobs: list[jobs.JobState]) -> bool:
++    """Drop last_run once per finished sync job; True when something was dropped."""
++    handled = st.session_state.get("handled_jobs")
++    if handled is None:  # first look: jobs that finished earlier changed nothing in this session
++        handled = {job.id for job in all_jobs if job.state != jobs.RUNNING}
++        st.session_state["handled_jobs"] = handled
++    cleared = False
++    for job in all_jobs:
++        if job.kind == "sync" and job.state != jobs.RUNNING and job.id not in handled:
++            handled.add(job.id)
++            cleared = st.session_state.pop("last_run", None) is not None or cleared
++    return cleared
++
++
++@st.fragment(run_every=2)
++def jobs_panel() -> None:
++    jobs_dir = jobs.default_jobs_dir()
++    all_jobs = jobs.list_jobs(jobs_dir) if jobs_dir.exists() else []
++    if clear_after_finished_syncs(all_jobs):
++        st.rerun()  # the results on the page predate the synced data
++    if not all_jobs:
++        st.caption("No jobs yet.")
++    for job in ordered_jobs(all_jobs):
++        st.caption(job_line(job))
++        if job.state == jobs.RUNNING:
++            st.progress(job_fraction(job))
++            if st.button("Stop", key=f"stop_{job.id}"):
++                jobs.stop_job(job, jobs_dir)  # the next poll shows it as stopped
+ 
+ 
+ def execute_run(settings: BacktestSettings, cache_dir: Path) -> dict | None:
+     try:
+         stamp = data_stamp(cache_dir, settings.asset, settings.duration)
+         with st.spinner("Running the backtest..."):
+             result = cached_run(settings.settings_hash(), str(cache_dir), stamp, settings)
+             proxy = cached_proxy(
+                 settings.asset,
+                 settings.duration,
+@@ -780,23 +789,25 @@ with st.sidebar:
+     st.caption(
+         "Sync downloads the Polymarket markets and Binance 1m candles of the range into the "
+         "cache. A first sync of a long range can take tens of minutes."
+     )
+     sync_clicked = st.button(
+         "Sync data", key="sync", disabled=form["end_date"] <= form["start_date"]
+     )
+     allow_partial = st.checkbox("Run anyway on partial data", key="allow_partial")
+     run_clicked = st.button("Run", key="run", type="primary", disabled=settings is None)
+     st.caption(f"Cache: {cache_dir.resolve()}")
++    with st.expander("Jobs"):
++        jobs_panel()
+ 
+-if sync_clicked and run_sync(form, cache_dir):
+-    st.session_state.pop("last_run", None)  # its results predate the synced data
++if sync_clicked:
++    run_sync(form, cache_dir)
+ if run_clicked and settings is not None:
+     months = coverage_by_month(
+         cache_dir, settings.asset, settings.duration, settings.start_ts, settings.end_ts
+     )
+     block = coverage_block_message(range_share(months))
+     if block and not allow_partial:
+         st.session_state.pop("last_run", None)  # an old run must not stand under the error
+         st.error(block)
+     else:
+         run = execute_run(settings, cache_dir)
+diff --git a/src/po3bt/ui_model.py b/src/po3bt/ui_model.py
+index 2c8b4c2..f647acb 100644
+--- a/src/po3bt/ui_model.py
++++ b/src/po3bt/ui_model.py
+@@ -5,20 +5,21 @@ from dataclasses import dataclass
+ from datetime import date, datetime, timedelta, timezone
+ 
+ import pandas as pd
+ import plotly.graph_objects as go
+ 
+ from po3bt.data.bars import TF_SECONDS, resample
+ from po3bt.data.coverage import COVERAGE_MIN
+ from po3bt.data.polymarket import WINDOW_S
+ from po3bt.indicator.cycles import CYCLES, runs_on
+ from po3bt.indicator.po3 import Band, auto_mult, bands_in, dr_low_for, po3_series
++from po3bt.jobs import RUNNING, JobState
+ from po3bt.settings import BacktestSettings
+ from po3bt.signals.mid_reaction import MidReactionCfg
+ from po3bt.signals.smt_signal import SmtCfg
+ from po3bt.sim.backtest import SYMBOLS
+ from po3bt.sim.forming import MINUTE_SECS
+ from po3bt.sim.intrabar import max_minute_for
+ from po3bt.stats.metrics import equity_curve, split_summary
+ from po3bt.timeutil import DEFAULT_SESSIONS
+ 
+ ASSETS = tuple(SYMBOLS)
+@@ -835,10 +836,30 @@ def _band(figure: go.Figure, band: Band, highlighted: bool) -> None:
+     )  # fmt: skip
+ 
+ 
+ def _is_touched(bet: pd.Series, band: Band) -> bool:
+     return bet["kind"] == band.kind and math.isclose(bet["mid"], band.mid, rel_tol=0, abs_tol=1e-9)
+ 
+ 
+ def _price_at(candles: pd.DataFrame, decision_ts: int) -> float:
+     before = candles[candles["ts"] < decision_ts]
+     return float(before["close"].iloc[-1]) if len(before) else float(candles["open"].iloc[0])
++
++
++def ordered_jobs(jobs: list[JobState]) -> list[JobState]:
++    """Running jobs first; each group keeps its order (list_jobs gives newest first)."""
++    return sorted(jobs, key=lambda job: job.state != RUNNING)
++
++
++def job_fraction(job: JobState) -> float:
++    if job.total <= 0:
++        return 0.0
++    return min(max(job.done / job.total, 0.0), 1.0)
++
++
++def job_line(job: JobState) -> str:
++    parts = [f"{job.kind or 'job'} {job.id}", job.state]
++    if job.message:
++        parts.append(job.message)
++    if job.error:
++        parts.append(job.error)
++    return " - ".join(parts)
+diff --git a/tests/test_app.py b/tests/test_app.py
+index 131d4dc..456d665 100644
+--- a/tests/test_app.py
++++ b/tests/test_app.py
+@@ -1,42 +1,43 @@
+ import json
+-from dataclasses import replace
++import os
++from dataclasses import asdict, replace
+ from datetime import date, datetime, timedelta, timezone
+ from pathlib import Path
+ 
+ import pandas as pd
+ import pytest
+ import requests
+ import streamlit as st
+ from fixtures.synthetic_cache import (
+     LOSS_OFFSET,
+     SMT_LINE,
+     START_TS,
+     WIN_OFFSET,
+     build_synthetic_cache,
+     one_minute_path,
+     synthetic_market,
+ )
+ from streamlit.testing.v1 import AppTest
+ 
+ from po3bt.data.bars import TF_SECONDS
+ from po3bt.data.binance import load_1m
+-from po3bt.data.polymarket import FetchError, slug_for
++from po3bt.data.polymarket import slug_for
+ from po3bt.data.store import (
+     load_markets,
+     load_prices,
+     markets_frame,
+     prices_frame,
+     save_markets,
+     save_prices,
+ )
+-from po3bt.data.sync import SyncReport
++from po3bt.jobs import JobBusy, JobState
+ from po3bt.settings import BacktestSettings
+ from po3bt.signals.mid_reaction import MidReactionCfg
+ from po3bt.signals.smt_signal import SmtCfg
+ from po3bt.sim.backtest import run_backtest
+ from po3bt.stats import runlog
+ from po3bt.stats.metrics import split_summary
+ from po3bt.stats.proxy import proxy_disagreement
+ from po3bt.ui_model import default_form, settings_from_form
+ 
+ APP = str(Path(__file__).resolve().parent.parent / "app" / "streamlit_app.py")
+@@ -1599,116 +1600,135 @@ def test_app_run_is_disabled_for_an_empty_date_range(monkeypatch, tmp_path):
+ def test_app_run_is_disabled_without_a_timeframe(monkeypatch, tmp_path):
+     at = open_app(monkeypatch, tmp_path)
+ 
+     widget(at.sidebar.multiselect, "Timeframes").set_value([])
+     at.run()
+ 
+     assert run_button(at).disabled is True
+     assert any("at least one timeframe" in text.lower() for text in texts(at.sidebar.error))
+ 
+ 
+-def test_app_sync_runs_both_syncs_for_the_range_and_shows_the_report(monkeypatch, tmp_path):
+-    calls = []
++def job_state(job_id: str, state: str = "running", kind: str = "sync", **changes) -> JobState:
++    values = dict(
++        id=job_id, kind=kind, argv=[], state=state, done=3, total=12, message="btc 5m: 3/12 slugs",
++        pid=os.getpid(), started="2026-10-28T10:00:00Z", finished=None, error=None, lock=None,
++    )  # fmt: skip
++    return JobState(**{**values, **changes})
+ 
+-    def fake_polymarket(asset, duration, start_ts, end_ts, cache_dir, client, progress):
+-        calls.append(("polymarket", asset, duration, start_ts, end_ts, cache_dir))
+-        progress(4, 8)
+-        progress(8, 8)
+-        return SyncReport(fetched=7, skipped_existing=2, missing=1, unresolved=3)
+ 
+-    def fake_binance(asset, start_ts, end_ts, cache_dir):
+-        calls.append(("binance", asset, start_ts, end_ts, cache_dir))
+-        return {"BTCUSDT": 1440, "ETHUSDT": 1440}
++def write_job(jobs_dir: Path, job: JobState) -> None:
++    jobs_dir.mkdir(parents=True, exist_ok=True)
++    (jobs_dir / f"{job.id}.json").write_text(json.dumps(asdict(job)))
+ 
+-    monkeypatch.setattr("po3bt.data.sync.sync_polymarket", fake_polymarket)
+-    monkeypatch.setattr("po3bt.data.sync.sync_binance", fake_binance)
+-    at = open_app(monkeypatch, tmp_path)
++
++def open_job_app(monkeypatch, tmp_path: Path) -> tuple[AppTest, Path]:
++    jobs_dir = tmp_path / "jobs"
++    monkeypatch.setenv("PO3BT_JOBS", str(jobs_dir))
++    return open_app(monkeypatch, tmp_path), jobs_dir
++
++
++def test_app_sync_starts_a_background_job_for_the_range(monkeypatch, tmp_path):
++    started = []
++
++    def fake_start_job(kind, argv, jobs_dir, lock=None):
++        started.append((kind, list(argv), jobs_dir, lock))
++        return job_state("20261028-100000-abc123")
++
++    monkeypatch.setattr("po3bt.jobs.start_job", fake_start_job)
++    at, jobs_dir = open_job_app(monkeypatch, tmp_path)
+     set_fixture_range(at)
+     assert any("tens of minutes" in text for text in texts(at.sidebar.caption))
+ 
+     at.sidebar.button(key="sync").click().run()
+ 
+-    start, end = utc_ts(FIXTURE_DAY), utc_ts(FIXTURE_DAY + timedelta(days=1))
++    day = FIXTURE_DAY.isoformat()
+     assert not at.exception
+-    assert calls == [
+-        ("polymarket", "btc", "5m", start, end, tmp_path),
+-        ("binance", "btc", start, end, tmp_path),
+-    ]
+-    report = at.table[0].value.iloc[0]
+-    assert (report["fetched"], report["skipped_existing"], report["missing"]) == (7, 2, 1)
+-    assert report["unresolved"] == 3
+-    assert (report["failed"], report["fee_unknown"], report["fee_suspect"]) == (0, 0, 0)
+-    assert any("BTCUSDT 1,440" in text for text in texts(at.caption))
+-    assert [(bar.value, bar.text) for bar in at.progress] == [
+-        (100, "Polymarket: fetched 8/8 slugs")
+-    ]
++    assert started == [
++        (
++            "sync",
++            ["-m", "po3bt.data.sync", "--asset", "btc", "--duration", "5m", "--start", day,
++             "--end", (FIXTURE_DAY + timedelta(days=1)).isoformat(), "--cache-dir", str(tmp_path)],
++            jobs_dir,
++            "sync-btc-5m",
++        )
++    ]  # fmt: skip
+     assert not at.warning
+ 
+ 
+-def test_app_sync_fills_the_bar_when_nothing_is_left_to_fetch(monkeypatch, tmp_path):
+-    def fake_polymarket(asset, duration, start_ts, end_ts, cache_dir, client, progress):
+-        progress(0, 0)
+-        return SyncReport(fetched=0, skipped_existing=288, missing=0, unresolved=0)
++def test_app_sync_says_so_when_the_market_is_already_syncing(monkeypatch, tmp_path):
++    def busy(*args, **kwargs):
++        raise JobBusy("sync-btc-5m")
+ 
+-    monkeypatch.setattr("po3bt.data.sync.sync_polymarket", fake_polymarket)
+-    monkeypatch.setattr("po3bt.data.sync.sync_binance", lambda *args: {"BTCUSDT": 1440})
+-    at = open_app(monkeypatch, tmp_path)
++    monkeypatch.setattr("po3bt.jobs.start_job", busy)
++    at, _ = open_job_app(monkeypatch, tmp_path)
+ 
+     at.sidebar.button(key="sync").click().run()
+ 
+     assert not at.exception
+-    assert [(bar.value, bar.text) for bar in at.progress] == [
+-        (100, "Polymarket: fetched 0/0 slugs")
+-    ]
++    assert texts(at.warning) == ["A sync of this market is already running."]
+ 
+ 
+-def fake_syncs(monkeypatch, report):
+-    monkeypatch.setattr("po3bt.data.sync.sync_polymarket", lambda *args, **kwargs: report)
+-    monkeypatch.setattr("po3bt.data.sync.sync_binance", lambda *args: {"BTCUSDT": 1440})
++def test_app_jobs_panel_lists_running_jobs_first_with_progress_and_stop(monkeypatch, tmp_path):
++    jobs_dir = tmp_path / "jobs"
++    write_job(jobs_dir, job_state("20261028-100000-aaaaaa", state="running"))
++    write_job(jobs_dir, job_state("20261028-110000-bbbbbb", state="done", message="all synced"))
++    at, _ = open_job_app(monkeypatch, tmp_path)
+ 
++    lines = texts(at.sidebar.caption)
+ 
+-def test_app_sync_warns_when_fees_are_unknown_or_suspect(monkeypatch, tmp_path):
+-    fake_syncs(
+-        monkeypatch,
+-        SyncReport(fetched=9, skipped_existing=0, missing=0, unresolved=0, fee_unknown=2,
+-                   fee_suspect=1),
+-    )  # fmt: skip
+-    at = open_app(monkeypatch, tmp_path)
++    assert not at.exception
++    running = next(i for i, t in enumerate(lines) if "20261028-100000-aaaaaa" in t)
++    finished = next(i for i, t in enumerate(lines) if "20261028-110000-bbbbbb" in t)
++    assert running < finished
++    assert "btc 5m: 3/12 slugs" in lines[running]
++    assert "all synced" in lines[finished]
++    assert [bar.value for bar in at.sidebar.progress] == [25]
++    assert [button.key for button in at.sidebar.button if button.key.startswith("stop_")] == [
++        "stop_20261028-100000-aaaaaa"
++    ]
+ 
+-    at.sidebar.button(key="sync").click().run()
++
++def test_app_jobs_panel_stop_button_stops_the_job(monkeypatch, tmp_path):
++    jobs_dir = tmp_path / "jobs"
++    write_job(jobs_dir, job_state("20261028-100000-aaaaaa"))
++    stopped = []
++    monkeypatch.setattr("po3bt.jobs.stop_job", lambda job, directory: stopped.append(job.id))
++    at, _ = open_job_app(monkeypatch, tmp_path)
++
++    at.sidebar.button(key="stop_20261028-100000-aaaaaa").click().run()
+ 
+     assert not at.exception
+-    [warning] = texts(at.warning)
+-    assert "2 markets charge fees but have no usable feeSchedule" in warning
+-    assert "1 markets are marked fee-free" in warning
++    assert stopped == ["20261028-100000-aaaaaa"]
+ 
+ 
+-def test_app_sync_clears_the_results_of_the_last_run(monkeypatch, tmp_path):
++def test_app_finished_sync_job_clears_the_last_run_once(monkeypatch, tmp_path):
+     build_synthetic_cache(tmp_path)
+-    fake_syncs(monkeypatch, SyncReport(fetched=4, skipped_existing=0, missing=0, unresolved=0))
+-    at = open_app(monkeypatch, tmp_path)
++    jobs_dir = tmp_path / "jobs"
++    write_job(jobs_dir, job_state("20261028-100000-aaaaaa", state="running"))
++    at, _ = open_job_app(monkeypatch, tmp_path)
+     set_fixture_range(at)
+     run_button(at).click().run()
+     assert metrics(at)["In-sample n"] == "3"
+ 
+-    at.sidebar.button(key="sync").click().run()
++    write_job(jobs_dir, job_state("20261028-100000-aaaaaa", state="done"))
++    at.run()
+ 
+     assert not at.exception
+     assert not at.metric
+     assert any("press Run" in text for text in texts(at.info))
+ 
++    run_button(at).click().run()
++    assert metrics(at)["In-sample n"] == "3"
++    at.run()  # the same finished job must not clear the new results again
++    assert metrics(at)["In-sample n"] == "3"
+ 
+-def test_app_sync_failure_is_reported_and_keeps_the_app_alive(monkeypatch, tmp_path):
+-    def failing_polymarket(*args, **kwargs):
+-        raise FetchError("429 Too Many Requests")
+ 
+-    monkeypatch.setattr("po3bt.data.sync.sync_polymarket", failing_polymarket)
++def test_app_sync_job_that_finished_before_the_session_keeps_the_last_run(monkeypatch, tmp_path):
+     build_synthetic_cache(tmp_path)
+-    at = open_app(monkeypatch, tmp_path)
++    write_job(tmp_path / "jobs", job_state("20261028-100000-aaaaaa", state="done"))
++    at, _ = open_job_app(monkeypatch, tmp_path)
+     set_fixture_range(at)
+-    run_button(at).click().run()
+ 
+-    at.sidebar.button(key="sync").click().run()
++    run_button(at).click().run()
+ 
+     assert not at.exception
+-    assert any("429 Too Many Requests" in text for text in texts(at.error))
+-    assert metrics(at)["In-sample n"] == "3"  # a failed sync keeps the last results
++    assert metrics(at)["In-sample n"] == "3"
+diff --git a/tests/test_ui_model.py b/tests/test_ui_model.py
+index a8bf6dd..d974c5c 100644
+--- a/tests/test_ui_model.py
++++ b/tests/test_ui_model.py
+@@ -7,20 +7,21 @@ import pytest
+ from fixtures.synthetic_cache import (
+     LOSS_OFFSET,
+     SMT_LINE,
+     START_TS,
+     SYMBOL,
+     WIN_OFFSET,
+     build_synthetic_cache,
+ )
+ 
+ from po3bt.data.binance import load_1m
++from po3bt.jobs import JobState
+ from po3bt.settings import BASELINES, MODES, SIGNALS, BacktestSettings
+ from po3bt.signals.combine import RULES
+ from po3bt.signals.mid_reaction import BAND_KINDS, CLOSE_RULES, DIRECTIONS, TOUCHES
+ from po3bt.signals.smt_signal import SMT_STATES, SmtCfg
+ from po3bt.sim.backtest import COUNT_KEYS, SYMBOLS, run_backtest
+ from po3bt.stats.metrics import BREAKDOWN_BY, breakdown, split_summary, summary
+ from po3bt.ui_model import (
+     APPROX_WARN_ABOVE,
+     ASSETS,
+     BASELINE_LABELS,
+@@ -45,20 +46,23 @@ from po3bt.ui_model import (
+     drilldown_timeframes,
+     empty_breakdown_note,
+     equity_figure,
+     fmt_money,
+     fmt_p,
+     fmt_pct,
+     grid_at,
+     holdout_from,
+     independent_split,
+     independent_tiles,
++    job_fraction,
++    job_line,
++    ordered_jobs,
+     ordered_trades,
+     overlap_note,
+     partial_data_banner,
+     proxy_view,
+     skip_table,
+     smt_cycles_note,
+     stale_quote_share,
+     summary_note,
+     summary_tiles,
+     trade_figure,
+@@ -973,10 +977,44 @@ def test_trade_figure_without_a_grid_still_shows_the_candles(synthetic):
+ def test_coverage_block_message_is_none_at_or_above_the_minimum():
+     assert coverage_block_message(0.95) is None
+     assert coverage_block_message(1.0) is None
+ 
+ 
+ def test_coverage_block_message_names_the_share_below_the_minimum():
+     assert coverage_block_message(0.5) == (
+         "Only 50.0% of the range's windows are synced (minimum 95%). "
+         "Press Sync data, or tick 'Run anyway on partial data'."
+     )
++
++
++# --- jobs ------------------------------------------------------------------------------------
++
++
++def a_job(job_id: str, state: str = "running", **changes) -> JobState:
++    values = dict(
++        id=job_id, kind="sync", argv=[], state=state, done=0, total=0, message="", pid=1,
++        started="", finished=None, error=None, lock=None,
++    )  # fmt: skip
++    return JobState(**{**values, **changes})
++
++
++def test_ordered_jobs_puts_running_first_and_keeps_each_groups_order():
++    jobs = [a_job("c", "done"), a_job("b", "running"), a_job("a", "failed"), a_job("z", "running")]
++
++    assert [job.id for job in ordered_jobs(jobs)] == ["b", "z", "c", "a"]
++
++
++@pytest.mark.parametrize(
++    ("done", "total", "fraction"), [(0, 0, 0.0), (3, 12, 0.25), (12, 12, 1.0), (15, 12, 1.0)]
++)
++def test_job_fraction_is_the_clamped_share_done(done, total, fraction):
++    assert job_fraction(a_job("a", done=done, total=total)) == fraction
++
++
++def test_job_line_names_the_job_state_message_and_error():
++    job = a_job("20261028-100000-abc123", "failed", message="btc 5m: 3/12 slugs", error="429")
++
++    assert job_line(job) == "sync 20261028-100000-abc123 - failed - btc 5m: 3/12 slugs - 429"
++
++
++def test_job_line_skips_an_empty_message_and_names_a_kindless_job():
++    assert job_line(a_job("x", kind="")) == "job x - running"

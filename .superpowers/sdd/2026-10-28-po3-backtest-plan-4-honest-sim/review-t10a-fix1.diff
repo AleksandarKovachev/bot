@@ -1,0 +1,358 @@
+# Review package: snapshot t10a-fix1-base..t10a-fix1-head
+
+## Stat
+ src/po3bt/presets.py | 48 ++++++++++++++++++++++++++++++++++++------------
+ 1 file changed, 36 insertions(+), 12 deletions(-)
+ tests/test_presets.py | 94 ++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++
+ 1 file changed, 94 insertions(+)
+ tests/test_settings.py | 31 ++++++++++++++++---------------
+ 1 file changed, 16 insertions(+), 15 deletions(-)
+
+## Diff
+diff --git a/src/po3bt/presets.py b/src/po3bt/presets.py
+index c32fc99..cf28fba 100644
+--- a/src/po3bt/presets.py
++++ b/src/po3bt/presets.py
+@@ -43,59 +43,61 @@ def preset_from_settings(
+ def apply_preset(p: Preset, base: BacktestSettings) -> BacktestSettings:
+     excluded = [key for key in PRESET_EXCLUDED if key in p.settings]
+     if excluded:
+         raise ValueError(f"preset {p.name!r} holds the excluded keys {excluded}")
+     values = json.loads(base.canonical_json())
+     values.update(p.settings)
+     return settings_from_dict(values)
+ 
+ 
+ def list_presets(directory: Path) -> tuple[list[Preset], list[str]]:
+-    presets: list[Preset] = []
+-    warnings: list[str] = []
+-    for path in sorted(Path(directory).glob("*.json")):
+-        try:
+-            presets.append(_read(path))
+-        except _READ_ERRORS as error:
+-            warnings.append(f"skipped preset file {path.name}: {error!r}")
+-    presets.sort(key=lambda p: (p.source != "builtin", p.name))
++    found, warnings = _scan(Path(directory))
++    presets = sorted((p for _, p in found), key=lambda p: (p.source != "builtin", p.name))
+     return presets, warnings
+ 
+ 
+ def save_preset(directory: Path, p: Preset) -> Path:
+     directory = Path(directory)
+     if p.source == "builtin":
+         raise ValueError("a built-in preset cannot be saved")
+     existing = _find(directory, p.name)
+     if existing is not None and existing[1].source == "builtin":
+         raise ValueError(f"{p.name!r} is a built-in preset and cannot be overwritten")
+     slug = re.sub(r"[^a-z0-9]+", "-", p.name.lower()).strip("-")
+     if not slug:
+         raise ValueError(f"preset name {p.name!r} has no letters or digits")
+     directory.mkdir(parents=True, exist_ok=True)
+     path = directory / f"{slug}.json"
++    if path.exists():
++        try:
++            other = _read(path).name
++        except _READ_ERRORS:
++            other = "an unreadable file"
++        if other != p.name:
++            raise ValueError(f"{path.name} already holds preset {other!r}")
+     write_preset_file(path, p)
+     if existing is not None and existing[0] != path:
+         existing[0].unlink()  # the same name was saved under another file name: keep one
+     return path
+ 
+ 
+ def delete_preset(directory: Path, name: str) -> None:
+     found = _find(Path(directory), name)
+     if found is None:
+         raise FileNotFoundError(f"no preset named {name!r}")
+     if found[1].source == "builtin":
+         raise ValueError(f"{name!r} is a built-in preset and cannot be deleted")
+     found[0].unlink()
+ 
+ 
+ def write_preset_file(path: Path, p: Preset) -> None:
++    # public: the shared atomic writer, used by the app and the strategy finder
+     text = json.dumps(
+         {
+             "name": p.name,
+             "description": p.description,
+             "source": p.source,
+             "created": p.created,
+             "settings": p.settings,
+         },
+         indent=2,
+         sort_keys=True,
+@@ -119,27 +121,49 @@ def _read(path: Path) -> Preset:
+         raise ValueError("not a JSON object")
+     p = Preset(
+         name=raw["name"],
+         description=raw.get("description", ""),
+         source=raw["source"],
+         created=raw.get("created", ""),
+         settings=raw["settings"],
+     )
+     if not isinstance(p.name, str) or not p.name:
+         raise ValueError("missing name")
++    if not isinstance(p.description, str) or not isinstance(p.created, str):
++        raise ValueError("description and created must be strings")
+     if p.source not in SOURCES:
+         raise ValueError(f"unknown source {p.source!r}")
+     if not isinstance(p.settings, dict):
+         raise ValueError("settings is not an object")
+     apply_preset(p, _PROBE)
+     return p
+ 
+ 
+-def _find(directory: Path, name: str) -> tuple[Path, Preset] | None:
++def _scan(directory: Path) -> tuple[list[tuple[Path, Preset]], list[str]]:
++    """Read every file; on a duplicate name the built-in wins, else the first file by name."""
++    readable: list[tuple[Path, Preset]] = []
++    warnings: list[str] = []
+     for path in sorted(directory.glob("*.json")):
+         try:
+-            p = _read(path)
+-        except _READ_ERRORS:
+-            continue
++            readable.append((path, _read(path)))
++        except _READ_ERRORS as error:
++            warnings.append(f"skipped preset file {path.name}: {error!r}")
++    winners: dict[str, tuple[Path, Preset]] = {}
++    for pair in readable:
++        held = winners.get(pair[1].name)
++        if held is None or (pair[1].source == "builtin" and held[1].source != "builtin"):
++            winners[pair[1].name] = pair
++    kept = [pair for pair in readable if winners[pair[1].name] is pair]
++    for path, p in readable:
++        if winners[p.name][0] != path:
++            warnings.append(
++                f"skipped preset file {path.name}: name {p.name!r} is already used by "
++                f"{winners[p.name][0].name}"
++            )
++    return kept, warnings
++
++
++def _find(directory: Path, name: str) -> tuple[Path, Preset] | None:
++    for path, p in _scan(directory)[0]:
+         if p.name == name:
+             return path, p
+     return None
+diff --git a/tests/test_presets.py b/tests/test_presets.py
+index 65752ca..96e611a 100644
+--- a/tests/test_presets.py
++++ b/tests/test_presets.py
+@@ -139,10 +139,104 @@ def test_the_builtin_files_load_and_apply():
+ 
+     assert warnings == []
+     assert {p.name for p in listed} == set(EXPECTED_BUILTINS)
+     assert all(p.source == "builtin" for p in listed)
+     for p in listed:
+         signal, baseline = EXPECTED_BUILTINS[p.name]
+         applied = apply_preset(p, BASE)
+         assert applied.signal == signal
+         assert applied.baseline == baseline
+         assert applied.asset == "eth"
++
++
++def test_save_refuses_a_different_preset_with_the_same_slug(tmp_path):
++    save_preset(tmp_path, user_preset("My test"))
++
++    with pytest.raises(ValueError, match="my-test.json already holds preset 'My test'"):
++        save_preset(tmp_path, user_preset("my-test"))
++    assert [p.name for p in list_presets(tmp_path)[0]] == ["My test"]
++
++
++def test_save_refuses_a_slug_that_holds_an_unreadable_file(tmp_path):
++    (tmp_path / "my-test.json").write_text("{not json")
++
++    with pytest.raises(ValueError, match="already holds"):
++        save_preset(tmp_path, user_preset("My test"))
++
++
++def test_save_never_touches_a_builtin_through_a_matching_slug(tmp_path):
++    builtin = with_source(user_preset("Baseline: Always Up"), "builtin")
++    presets.write_preset_file(tmp_path / "baseline-up.json", builtin)
++    before = (tmp_path / "baseline-up.json").read_text()
++
++    with pytest.raises(ValueError):
++        save_preset(tmp_path, user_preset("Baseline Up"))
++    assert (tmp_path / "baseline-up.json").read_text() == before
++
++
++def test_resaving_the_same_user_name_updates_it(tmp_path):
++    save_preset(tmp_path, user_preset("My test", stake=5.0))
++
++    path = save_preset(tmp_path, user_preset("My test", stake=9.0))
++
++    assert path.name == "my-test.json"
++    assert [p.settings["stake"] for p in list_presets(tmp_path)[0]] == [9.0]
++
++
++def test_a_user_file_named_like_a_builtin_loses_to_the_builtin(tmp_path):
++    presets.write_preset_file(
++        tmp_path / "a-user.json", user_preset("Core", stake=1.0)
++    )
++    presets.write_preset_file(
++        tmp_path / "z-builtin.json", with_source(user_preset("Core", stake=2.0), "builtin")
++    )
++
++    listed, warnings = list_presets(tmp_path)
++
++    assert [(p.source, p.settings["stake"]) for p in listed] == [("builtin", 2.0)]
++    assert len(warnings) == 1 and "a-user.json" in warnings[0]
++    with pytest.raises(ValueError):
++        delete_preset(tmp_path, "Core")
++
++
++def test_among_user_files_with_one_name_the_first_by_file_name_wins(tmp_path):
++    presets.write_preset_file(tmp_path / "b.json", user_preset("Dup", stake=2.0))
++    presets.write_preset_file(tmp_path / "a.json", user_preset("Dup", stake=1.0))
++
++    listed, warnings = list_presets(tmp_path)
++
++    assert [p.settings["stake"] for p in listed] == [1.0]
++    assert len(warnings) == 1 and "b.json" in warnings[0]
++
++
++def write_raw(path, **changes):
++    values = {
++        "name": "x",
++        "description": "d",
++        "source": "user",
++        "created": "c",
++        "settings": user_preset().settings,
++    }
++    values.update(changes)
++    values = {k: v for k, v in values.items() if v is not ...}
++    path.write_text(json.dumps(values))
++
++
++@pytest.mark.parametrize(
++    "changes",
++    [
++        {"settings": {**user_preset().settings, "asset": "btc"}},
++        {"source": "bogus"},
++        {"settings": ...},
++        {"settings": []},
++        {"description": 5},
++        {"created": 5},
++        {"source": ["user"]},
++    ],
++)
++def test_invalid_preset_files_are_skipped_with_a_warning(tmp_path, changes):
++    write_raw(tmp_path / "bad.json", **changes)
++
++    listed, warnings = list_presets(tmp_path)
++
++    assert listed == []
++    assert len(warnings) == 1 and "bad.json" in warnings[0]
+diff --git a/tests/test_settings.py b/tests/test_settings.py
+index 3148f6a..2be3d01 100644
+--- a/tests/test_settings.py
++++ b/tests/test_settings.py
+@@ -1,16 +1,17 @@
+ import dataclasses
++import json
+ import re
+ 
+ import pytest
+ 
+-from po3bt.settings import BASELINES, BacktestSettings
++from po3bt.settings import BASELINES, BacktestSettings, settings_from_dict
+ from po3bt.signals.mid_reaction import MidReactionCfg
+ from po3bt.signals.smt_signal import SmtCfg
+ 
+ START = 1735914600
+ END = START + 3600
+ 
+ 
+ def make(**overrides):
+     return BacktestSettings(asset="btc", duration="5m", start_ts=START, end_ts=END, **overrides)
+ 
+@@ -221,32 +222,29 @@ def test_settings_accept_every_baseline(kind):
+ def test_settings_reject_bad_baseline_values(overrides, message):
+     with pytest.raises(ValueError, match=re.escape(message)):
+         make(**overrides)
+ 
+ 
+ def test_intrabar_is_fine_for_the_other_signals_with_a_baseline_chosen():
+     assert make(signal="mid", mode="intrabar", baseline="up").mode == "intrabar"
+ 
+ 
+ def _round_trip(s):
+-    import json
+-
+-    from po3bt.settings import settings_from_dict
+-
+     return settings_from_dict(json.loads(s.canonical_json()))
+ 
+ 
+ @pytest.mark.parametrize(
+     "s",
+     [
+         make(),
+         make(signal="baseline", baseline="drift", baseline_n=3),
++        make(fill="trades", latency_s=5, fill_window_s=20, max_wait_s=30),
+         make(
+             signal="smt",
+             smt=SmtCfg(cycles=frozenset({"30M"}), state="new", min_corr=2, tol_pct=0.1),
+             smt_tfs=("5m", "15m"),
+             smt_rule="all",
+         ),
+         make(
+             mode="intrabar",
+             max_minute=3,
+             tfs=("1m", "5m"),
+@@ -256,39 +254,42 @@ def _round_trip(s):
+             weekdays=frozenset({0, 4}),
+             po3=4,
+         ),
+     ],
+ )
+ def test_settings_from_dict_round_trips(s):
+     assert _round_trip(s) == s
+ 
+ 
+ def test_settings_from_dict_rejects_unknown_keys():
+-    import json
+-
+-    from po3bt.settings import settings_from_dict
+-
+     d = json.loads(make().canonical_json())
+     d["bogus"] = 1
+ 
+     with pytest.raises(ValueError, match="bogus"):
+         settings_from_dict(d)
+ 
+ 
+ def test_settings_from_dict_rejects_unknown_nested_keys():
+-    import json
+-
+-    from po3bt.settings import settings_from_dict
+-
+     d = json.loads(make().canonical_json())
+     d["smt"]["bogus"] = 1
+ 
+     with pytest.raises(ValueError, match="bogus"):
+         settings_from_dict(d)
+ 
+ 
+ def test_settings_from_dict_takes_defaults_for_missing_keys():
+-    from po3bt.settings import settings_from_dict
+-
+     s = settings_from_dict({"asset": "btc", "duration": "5m", "start_ts": START, "end_ts": END})
+ 
+     assert s == make()
++
++
++def test_settings_from_dict_rejects_unknown_mid_keys():
++    d = json.loads(make().canonical_json())
++    d["mid"]["bogus"] = 1
++
++    with pytest.raises(ValueError, match="bogus"):
++        settings_from_dict(d)
++
++
++def test_settings_from_dict_still_validates_values():
++    with pytest.raises(ValueError, match="fill"):
++        settings_from_dict({"asset": "btc", "duration": "5m", "start_ts": START, "end_ts": END, "fill": "bogus"})

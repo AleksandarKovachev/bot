@@ -1,0 +1,427 @@
+# Review package: snapshot t3-fix1-base..t3-fix1-head
+
+## Stat
+ src/po3bt/sim/backtest.py | 37 +++++++++++++++++++++++++++----------
+ 1 file changed, 27 insertions(+), 10 deletions(-)
+ tests/sim/test_backtest.py | 26 ++++++++++++++++----------
+ 1 file changed, 16 insertions(+), 10 deletions(-)
+ tests/sim/test_intrabar_mode.py | 86 ++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++--
+ 1 file changed, 84 insertions(+), 2 deletions(-)
+ tests/test_app.py | 1 +
+ 1 file changed, 1 insertion(+)
+
+## Diff
+diff --git a/src/po3bt/sim/backtest.py b/src/po3bt/sim/backtest.py
+index 851f4f9..dcb1f81 100644
+--- a/src/po3bt/sim/backtest.py
++++ b/src/po3bt/sim/backtest.py
+@@ -1,15 +1,16 @@
+ import math
+ from collections import defaultdict
+ from collections.abc import Callable, Collection, Sequence
+ from dataclasses import dataclass
+ from pathlib import Path
++from typing import Literal
+ 
+ import pandas as pd
+ 
+ from po3bt.data.bars import TF_SECONDS, resample
+ from po3bt.data.binance import load_1m
+ from po3bt.data.polymarket import WINDOW_S, slug_for, window_starts
+ from po3bt.data.store import (
+     TRADE_COLUMNS,
+     load_markets,
+     load_prices,
+@@ -165,21 +166,23 @@ def run_backtest(s: BacktestSettings, cache_dir: Path) -> BacktestResult:
+     as smt_cycle and its SMT line as smt_x1, smt_y1, smt_x2, smt_y2 ("" and NaN without B),
+     as they stood at the decision. tfs joins the fired timeframes with "+", and for
+     confluence reads "A:<A's tfs>|B:<B's tfs>".
+ 
+     windows counts the stored markets of the range, and each ends in exactly one of the counts:
+     unresolved, fee_unknown, no_signal, conflict, no_data, filtered, no_price, no_fill,
+     no_trades, above_cap or bets. signals counts the windows that had a signal, so it equals
+     bets + filtered + no_price + no_fill + no_trades + above_cap. A quote fill without a
+     quote in time is no_price; under "trades" a window whose trades were never synced is
+     no_trades, and one whose buys fall short of the stake no_fill; a fill above s.price_cap
+-    is above_cap. expected counts the range's market slugs (the repeated 1h slug of
++    is above_cap. A fill at or after the market's end_ts, on a price that has all but
++    settled, is none: no_price for a quote fill, no_fill for trades (whose stake needed a
++    trade from end_ts on). expected counts the range's market slugs (the repeated 1h slug of
+     the DST fall-back day once), and missing = expected - windows are the ones not stored.
+     A decision is a conflict when its timeframes disagree, or when one timeframe's own bar
+     fired both ways (A reacting to bands on both sides, B with a bull and a bear SMT). An
+     intrabar window without a signal is a conflict if any of its minutes conflicted, else
+     no_data if none of them had data, else no_signal.
+ 
+     overlap counts the bets, a subset of bets and not an outcome, whose SMT line (B's
+     largest fired timeframe, the longest fired cycle, the line's id and the bet's direction,
+     since a bull and a bear line created on one bar share an id) already triggered an
+     earlier bet of the run; such a bet is flagged overlap. This goes by the line in every
+@@ -220,21 +223,21 @@ def run_backtest(s: BacktestSettings, cache_dir: Path) -> BacktestResult:
+             counts["signals"] += 1
+ 
+             session = session_of(t0) or "none"
+             hour = ny_hour(t0)
+             weekday = ny_weekday(t0)
+             if not _allowed(s, session, hour, weekday):
+                 counts["filtered"] += 1
+                 continue
+ 
+             decision_ts = t0 + MINUTE_SECS * decision.minute
+-            fill = price(window["slug"], decision_ts, decision.dir)
++            fill = price(window["slug"], decision_ts, decision.dir, window["end_ts"])
+             if not isinstance(fill, Fill):
+                 counts[fill] += 1
+                 continue
+             entry = fill.price
+             if entry > s.price_cap:
+                 counts["above_cap"] += 1
+                 continue
+ 
+             counts["bets"] += 1
+             overlap = _overlaps(decision.line_key, triggered)
+@@ -463,75 +466,89 @@ def _confluence_intrabar(
+ # the intrabar decision of each signal
+ _INTRABAR_SIGNALS = {
+     "mid": _mid_intrabar,
+     "smt": _smt_intrabar,
+     "confluence": _confluence_intrabar,
+ }
+ 
+ # each mode builds, once per run, the decision of a window from its open t0
+ DECIDERS = {"after_close": _after_close, "intrabar": _intrabar}
+ 
+-# The price of a bet, from (slug, decision_ts, dir): its Fill, or the count a window without
+-# one ends in.
+-Pricer = Callable[[str, int, int], Fill | str]
++# The count a signal ends in when its window gives no fill.
++NoFill = Literal["no_price", "no_fill", "no_trades"]
++# The price of a bet, from (slug, decision_ts, dir, the market's end_ts): its Fill, or the
++# count of a window without one. A fill at or after end_ts, on a price that has all but
++# settled, is none.
++Pricer = Callable[[str, int, int, int], Fill | NoFill]
+ 
+ 
+ def _next_quote(s: BacktestSettings, cache_dir: Path, slugs: Collection[str]) -> Pricer:
+-    # the first quote from decision_ts + s.latency_s on, at most s.max_wait_s after that
++    # the first quote from decision_ts + s.latency_s on, at most s.max_wait_s after that and
++    # before the window ends
+     points = _points_by_slug(load_prices(cache_dir, s.asset, s.duration), slugs)
+ 
+-    def price(slug: str, decision_ts: int, direction: int) -> Fill | str:
++    def price(slug: str, decision_ts: int, direction: int, end_ts: int) -> Fill | NoFill:
+         fill = next_quote_fill(
+             points.get(slug, []),
+             decision_ts,
+             direction,
+             s.premium,
+             QUOTE_CAP,
+             s.latency_s,
+             s.max_wait_s,
+         )
++        fill = _before_end(fill, end_ts)
+         return "no_price" if fill is None else fill
+ 
+     return price
+ 
+ 
+ def _last_quote(s: BacktestSettings, cache_dir: Path, slugs: Collection[str]) -> Pricer:
+     # the last quote at or before decision_ts, at most MAX_QUOTE_AGE_S old: a price from
+     # before the decision, so it is optimistic
+     points = _points_by_slug(load_prices(cache_dir, s.asset, s.duration), slugs)
+ 
+-    def price(slug: str, decision_ts: int, direction: int) -> Fill | str:
++    def price(slug: str, decision_ts: int, direction: int, end_ts: int) -> Fill | NoFill:
+         fill = last_quote_fill(
+             points.get(slug, []), decision_ts, direction, s.premium, QUOTE_CAP, MAX_QUOTE_AGE_S
+         )
++        fill = _before_end(fill, end_ts)
+         return "no_price" if fill is None else fill
+ 
+     return price
+ 
+ 
+ def _trades(s: BacktestSettings, cache_dir: Path, slugs: Collection[str]) -> Pricer:
+     # the window's real buys from decision_ts + s.latency_s on, for s.fill_window_s, until
+-    # s.stake is spent; only a window whose trades were synced has trades to read
++    # s.stake is spent, all before the window ends; only a window whose trades were synced
++    # has trades to read
+     synced = load_trade_slugs(cache_dir, s.asset, s.duration)
+     trades = _trades_by_slug(load_trades(cache_dir, s.asset, s.duration), slugs)
+ 
+-    def price(slug: str, decision_ts: int, direction: int) -> Fill | str:
++    def price(slug: str, decision_ts: int, direction: int, end_ts: int) -> Fill | NoFill:
+         if slug not in synced:
+             return "no_trades"
+         fill = trades_fill(
+             trades.get(slug, []), decision_ts, direction, s.stake, s.latency_s, s.fill_window_s
+         )
++        fill = _before_end(fill, end_ts)
+         return "no_fill" if fill is None else fill
+ 
+     return price
+ 
+ 
++def _before_end(fill: Fill | None, end_ts: int) -> Fill | None:
++    # The fill, or None when it comes at or after the window's end. Its quote_ts is the time
++    # of the quote, or of the last trade the stake needed: trades are taken in time order.
++    return fill if fill is not None and fill.quote_ts < end_ts else None
++
++
+ # each fill model builds, once per run, the price of a bet on one of the windows in slugs
+ PRICERS = {"next_quote": _next_quote, "trades": _trades, "last_quote": _last_quote}
+ 
+ 
+ def _check_supported(s: BacktestSettings) -> None:
+     if s.asset not in SYMBOLS:
+         raise ValueError(f"unsupported asset {s.asset!r}, expected one of {list(SYMBOLS)}")
+     if s.duration not in WINDOW_S:
+         raise ValueError(f"unsupported duration {s.duration!r}, expected one of {list(WINDOW_S)}")
+     _check_timeframes(s.tfs, "")
+diff --git a/tests/sim/test_backtest.py b/tests/sim/test_backtest.py
+index b10e4cd..b6ad256 100644
+--- a/tests/sim/test_backtest.py
++++ b/tests/sim/test_backtest.py
+@@ -641,33 +641,39 @@ def test_window_without_synced_trades_counts_no_trades(tmp_path):
+ 
+ def test_trades_fill_without_any_synced_trades_counts_every_signal_no_trades(tmp_path, settings):
+     s = dataclasses.replace(settings, fill="trades")  # the cache has no trades
+ 
+     result = run_backtest(s, tmp_path)
+ 
+     assert result.bets.empty
+     assert result.counts == counts_of(windows=4, signals=3, no_trades=3, unresolved=1)
+ 
+ 
++# LOSS (10:20 in New York) is filtered out in every case, before it is priced
+ @pytest.mark.parametrize(
+-    ("fill", "unsynced", "expected"),
++    ("fill", "unsynced", "price_cap", "expected"),
+     [
+-        # LOSS (10:20 in New York) is filtered out; WIN's 0.91 is above the 0.90 cap
+-        ("next_quote", (), {"bets": 1, "above_cap": 1}),
+-        ("last_quote", (), {"bets": 1, "no_price": 1}),
+-        ("trades", (), {"bets": 1, "no_fill": 1}),
+-        ("trades", (NO_PRICE_T0,), {"bets": 1, "no_trades": 1}),
+-        ("trades", (WIN_T0, NO_PRICE_T0), {"no_trades": 2}),
++        ("next_quote", (), 0.90, {"bets": 1, "above_cap": 1}),  # WIN's 0.91 is above the cap
++        ("last_quote", (), 0.90, {"bets": 1, "no_price": 1}),
++        ("trades", (), 0.90, {"bets": 1, "no_fill": 1}),
++        ("trades", (), 0.55, {"above_cap": 1, "no_fill": 1}),  # WIN's 0.61 is above it
++        ("trades", (NO_PRICE_T0,), 0.90, {"bets": 1, "no_trades": 1}),
++        ("trades", (LOSS_T0,), 0.90, {"bets": 1, "no_fill": 1}),  # filtered, not no_trades
++        ("trades", (WIN_T0, NO_PRICE_T0), 0.90, {"no_trades": 2}),
+     ],
+-)
+-def test_signal_outcomes_sum_to_the_signals(tmp_path, fill, unsynced, expected):
+-    s = trades_settings(tmp_path, fill=fill, price_cap=0.90, hours=frozenset({9}))
++    ids=[
++        "next_quote", "last_quote", "trades", "trades_above_cap", "trades_unsynced",
++        "trades_unsynced_and_filtered", "trades_two_unsynced",
++    ],
++)  # fmt: skip
++def test_signal_outcomes_sum_to_the_signals(tmp_path, fill, unsynced, price_cap, expected):
++    s = trades_settings(tmp_path, fill=fill, price_cap=price_cap, hours=frozenset({9}))
+     unsync_trades(tmp_path, *unsynced)
+ 
+     result = run_backtest(s, tmp_path)
+ 
+     counts = result.counts
+     assert counts == counts_of(windows=4, signals=3, filtered=1, unresolved=1, **expected)
+     assert counts["signals"] == sum(counts[outcome] for outcome in SIGNAL_OUTCOMES)
+     assert sum(counts[outcome] for outcome in OUTCOMES) == counts["windows"]
+     assert len(result.bets) == counts["bets"]
+ 
+diff --git a/tests/sim/test_intrabar_mode.py b/tests/sim/test_intrabar_mode.py
+index d7fecbc..b30715e 100644
+--- a/tests/sim/test_intrabar_mode.py
++++ b/tests/sim/test_intrabar_mode.py
+@@ -29,20 +29,23 @@ from fixtures.synthetic_cache import (
+ from po3bt.data.bars import resample
+ from po3bt.data.binance import load_1m
+ from po3bt.data.polymarket import slug_for, window_starts
+ from po3bt.data.store import (
+     load_markets,
+     load_prices,
+     markets_frame,
+     prices_frame,
+     save_markets,
+     save_prices,
++    save_trade_slugs,
++    save_trades,
++    trades_frame,
+ )
+ from po3bt.indicator.smt import SmtLine
+ from po3bt.settings import BacktestSettings
+ from po3bt.signals.combine import CONFLICT_DIR
+ from po3bt.signals.intrabar import TfReading
+ from po3bt.signals.mid_reaction import MidReactionCfg, mid_reaction_series
+ from po3bt.signals.smt_signal import SmtCfg
+ from po3bt.sim import backtest
+ from po3bt.sim.backtest import WARMUP_BARS, run_backtest
+ from po3bt.sim.fees import bet_result, fee_per_share
+@@ -462,20 +465,99 @@ def test_intrabar_trades_fill_walks_the_buys_after_the_minute(tmp_path):
+     win, loss = result.bets.to_dict("records")
+     assert win["start_ts"] == WIN_T0
+     assert win["entry"] == pytest.approx(10 / (10 + 4 / 0.62))
+     assert (win["entry_delay_s"], win["quote_ts"]) == (5, WIN_DECISION_TS + 5)
+     assert loss["start_ts"] == LOSS_T0
+     assert loss["entry"] == pytest.approx(0.30)
+     assert (loss["entry_delay_s"], loss["minute"]) == (4, SIGNAL_MINUTE)
+     assert result.counts == counts_of(windows=4, signals=3, bets=2, no_fill=1, unresolved=1)
+ 
+ 
++LATE_MINUTE = 4  # the last decision minute of a 5m window, 60 s before it ends
++
++
++class LateSource:
++    # reads Up at minute 4 of every window and nothing before it
++    tf = "5m"
++
++    def at(self, decision_ts):
++        direction = 1 if decision_ts % BAR_S == 60 * LATE_MINUTE else 0
++        return TfReading(direction, {"kind": "RHRL", "mid": 4131.0})
++
++
++def decide_late(monkeypatch, settings, **overrides):
++    # every resolved window of the fixture is bet Up at t0 + 240
++    monkeypatch.setattr(backtest, "mid_reaction_sources", lambda s, candles: [LateSource()])
++    return dataclasses.replace(settings, max_minute=LATE_MINUTE, **overrides)
++
++
++# WIN's only quote: decided at t0 + 240, next_quote waits until t0 + 332, past the end at
++# t0 + 300, where the price has all but settled
++@pytest.mark.parametrize(
++    ("quote_offset", "filled"),
++    [(BAR_S - 1, True), (BAR_S, False), (BAR_S + 30, False)],
++    ids=["a_second_before_the_end", "at_the_end", "after_the_end"],
++)
++def test_intrabar_next_quote_never_fills_at_or_after_the_window_end(
++    tmp_path, settings, monkeypatch, quote_offset, filled
++):
++    s = decide_late(monkeypatch, settings, fill="next_quote")
++    quote = (slug_for(ASSET, DURATION, WIN_T0), WIN_T0 + quote_offset, 0.50)
++    save_prices(tmp_path, ASSET, DURATION, prices_frame([quote]))  # NO_PRICE and LOSS have none
++
++    result = run_backtest(s, tmp_path)
++
++    if filled:
++        bet = result.bets.iloc[0]
++        assert list(result.bets["start_ts"]) == [WIN_T0]
++        assert (bet["decision_ts"], bet["minute"]) == (WIN_T0 + 240, LATE_MINUTE)
++        assert (bet["entry"], bet["quote_ts"]) == (pytest.approx(0.51), WIN_T0 + quote_offset)
++    else:
++        assert result.bets.empty
++    assert result.counts == counts_of(
++        windows=4, signals=3, bets=int(filled), no_price=3 - int(filled), unresolved=1
++    )
++
++
++# WIN's Up buys, as (seconds from the open, price, size), with a 60 s window from t0 + 242
++@pytest.mark.parametrize(
++    ("trades", "fill"),
++    [
++        ([(250, 0.60, 10.0), (299, 0.62, 20.0)], (10 / (10 + 4 / 0.62), 299)),
++        ([(250, 0.60, 10.0), (300, 0.62, 20.0)], None),  # the stake needs the trade at the end
++        ([(250, 0.60, 100.0), (300, 0.62, 20.0)], (0.60, 250)),  # the one at the end is not
++    ],
++    ids=["completes_before_the_end", "needs_a_trade_at_the_end", "done_before_the_end"],
++)
++def test_intrabar_trades_fill_needing_a_trade_at_or_after_the_window_end_is_no_fill(
++    tmp_path, settings, monkeypatch, trades, fill
++):
++    s = decide_late(monkeypatch, settings, fill="trades", fill_window_s=60)
++    slug = slug_for(ASSET, DURATION, WIN_T0)
++    rows = [(slug, WIN_T0 + offset, 1, "BUY", price, size) for offset, price, size in trades]
++    save_trades(tmp_path, ASSET, DURATION, trades_frame(rows))
++    save_trade_slugs(tmp_path, ASSET, DURATION, {slug})  # NO_PRICE and LOSS are not synced
++
++    result = run_backtest(s, tmp_path)
++
++    if fill is None:
++        assert result.bets.empty
++    else:
++        bet = result.bets.iloc[0]
++        assert list(result.bets["start_ts"]) == [WIN_T0]
++        assert (bet["entry"], bet["quote_ts"]) == (pytest.approx(fill[0]), WIN_T0 + fill[1])
++    filled = fill is not None
++    assert result.counts == counts_of(
++        windows=4, signals=3, bets=int(filled), no_fill=1 - int(filled), no_trades=2, unresolved=1
++    )
++
++
+ def test_intrabar_bets_have_the_mode_1_columns_and_dtypes(tmp_path, settings):
+     after_close = build_synthetic_cache(tmp_path / "after_close")
+     expected = run_backtest(after_close, tmp_path / "after_close").bets
+ 
+     bets = run_backtest(settings, tmp_path).bets
+ 
+     assert list(bets.columns) == list(expected.columns)
+     assert bets.dtypes.to_dict() == expected.dtypes.to_dict()
+ 
+ 
+@@ -612,36 +694,36 @@ def write_gap_window(cache_dir, t0):
+     rows = pd.DataFrame(
+         [(t0 + offset, *candle, 1.0) for offset, candle in GAP_CANDLES.items()],
+         columns=["ts", "open", "high", "low", "close", "volume"],
+     )
+     pd.concat([frame, rows]).sort_values("ts").to_parquet(path, index=False)
+ 
+ 
+ @pytest.mark.parametrize(
+     ("rule", "expected"),
+     [
+-        ("any", IntrabarDecision(GAP_MINUTE, 1, ["5m"], {"5m": TfReading(1, {"kind": "RHRL", "mid": 4131.0})}, "signal")),
++        ("any", IntrabarDecision(GAP_MINUTE, 1, ["5m"], {"5m": TfReading(1, {"kind": "RHRL", "mid": 4131.0, "strength": pytest.approx(19 / 9)})}, "signal")),
+         ("all", IntrabarDecision(0, 0, [], {}, "conflict")),
+     ],
+ )  # fmt: skip
+ def test_intrabar_minute_missing_from_1m_lets_5m_decide_alone(tmp_path, settings, rule, expected):
+     write_gap_window(tmp_path, WIN_T0)
+     s = dataclasses.replace(settings, tfs=("1m", "5m"), rule=rule, max_minute=4)
+     candles = load_1m(SYMBOL, s.start_ts - WARMUP_BARS * 300, s.end_ts, tmp_path)
+     readers = mid_reaction_sources(s, candles)  # stateful: one set per sweep of decision times
+ 
+     at_gap = [reader.at(WIN_T0 + 60 * GAP_MINUTE) for reader in readers]
+     decision = first_signal(mid_reaction_sources(s, candles), WIN_T0, 4, rule, 1)
+     result = run_backtest(s, tmp_path)
+ 
+     assert at_gap == [
+-        None, TfReading(1, {"kind": "RHRL", "mid": 4131.0})
++        None, TfReading(1, {"kind": "RHRL", "mid": 4131.0, "strength": pytest.approx(19 / 9)})
+     ]  # fmt: skip
+     assert decision == expected
+     assert_partition(result.counts)
+     if rule == "any":
+         win = result.bets.iloc[0]
+         assert (win["start_ts"], win["decision_ts"]) == (WIN_T0, WIN_T0 + 60 * GAP_MINUTE)
+         assert (win["minute"], win["dir"], win["tfs"]) == (GAP_MINUTE, 1, "5m")
+         assert (win["entry"], win["entry_delay_s"]) == (pytest.approx(0.91), -30)  # the 0.90
+         assert result.counts == counts_of(windows=4, signals=3, bets=2, no_price=1, unresolved=1)
+     else:
+diff --git a/tests/test_app.py b/tests/test_app.py
+index 15bd30a..2cc56e4 100644
+--- a/tests/test_app.py
++++ b/tests/test_app.py
+@@ -854,20 +854,21 @@ def test_app_intrabar_run_bets_at_the_decision_minute_on_the_next_quote_after_it
+     table = trades_table(at)
+     assert table["Minute"].tolist() == [2, 2, 2]
+     assert table["Fill delay (s)"].tolist() == [30, 10, 10]
+     assert table["Entry"].tolist() == pytest.approx([0.91, 0.51, 0.91])
+     assert any("intrabar" in text for text in texts(at.caption))
+ 
+ 
+ def test_app_intrabar_next_quote_run_uses_no_stale_quote(monkeypatch, tmp_path):
+     at = run_intrabar_fixture(monkeypatch, tmp_path)
+ 
++    assert not at.exception
+     # the quotes come after the decision, so none is stale: no approximation note
+     assert not any(text.startswith("Entry prices are approximate") for text in texts(at.info))
+ 
+ 
+ def test_app_intrabar_drilldown_draws_a_vertical_line_at_the_decision_minute(
+     monkeypatch, tmp_path
+ ):
+     at = run_intrabar_fixture(monkeypatch, tmp_path)
+ 
+     assert not at.exception

@@ -1,0 +1,569 @@
+# Review package: snapshot t8a-base..t8a-head
+
+## Stat
+ /dev/null => src/po3bt/signals/baseline.py | 65 +++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++
+ 1 file changed, 65 insertions(+)
+ src/po3bt/settings.py | 14 +++++++++++++-
+ 1 file changed, 13 insertions(+), 1 deletion(-)
+ src/po3bt/sim/backtest.py | 27 +++++++++++++++++++++++++--
+ 1 file changed, 25 insertions(+), 2 deletions(-)
+ /dev/null => tests/signals/test_baseline.py | 102 ++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++
+ 1 file changed, 102 insertions(+)
+ tests/test_settings.py | 37 +++++++++++++++++++++++++++++++++++--
+ 1 file changed, 35 insertions(+), 2 deletions(-)
+ tests/sim/test_backtest.py | 46 ++++++++++++++++++++++++++++++++++++++++++++++
+ 1 file changed, 46 insertions(+)
+
+## Diff
+diff --git a/src/po3bt/signals/baseline.py b/src/po3bt/signals/baseline.py
+new file mode 100644
+index 0000000..4166a48
+--- /dev/null
++++ b/src/po3bt/signals/baseline.py
+@@ -0,0 +1,65 @@
++"""Baseline signals: the simple rules a candidate strategy has to beat, priced the same way."""
++
++import numpy as np
++
++PRE_START_S = 60  # the drift baseline reads the one-minute candle just before the open
++
++
++def baseline_dir(
++    ts: np.ndarray,
++    open_: np.ndarray,
++    high: np.ndarray,
++    low: np.ndarray,
++    close: np.ndarray,
++    t0: int,
++    window_s: int,
++    kind: str,
++    n: int,
++) -> tuple[int, str]:
++    """The (dir, reason) of baseline `kind` for the window opening at t0.
++
++    The arrays are 1m candles sorted by ts and only rows with ts < t0 are read. The reason is
++    "signal", "none" (a flat reading) or "no_data" (the candles it needs are missing).
++    """
++    if kind == "up":
++        return 1, "signal"
++    if kind == "down":
++        return -1, "signal"
++    if kind == "drift":
++        return _drift(ts, open_, high, low, close, t0)
++    if kind in ("momentum", "mean_reversion"):
++        direction, reason = _momentum(ts, open_, close, t0, n * window_s)
++        return (-direction if kind == "mean_reversion" else direction), reason
++    raise ValueError(f"unknown baseline {kind!r}")
++
++
++def _momentum(
++    ts: np.ndarray, open_: np.ndarray, close: np.ndarray, t0: int, span_s: int
++) -> tuple[int, str]:
++    first = int(np.searchsorted(ts, t0 - span_s, side="left"))
++    last = int(np.searchsorted(ts, t0, side="left")) - 1
++    if first > last:
++        return 0, "no_data"
++    return _signed(close[last] - open_[first])
++
++
++def _drift(
++    ts: np.ndarray,
++    open_: np.ndarray,
++    high: np.ndarray,
++    low: np.ndarray,
++    close: np.ndarray,
++    t0: int,
++) -> tuple[int, str]:
++    i = int(np.searchsorted(ts, t0 - PRE_START_S, side="left"))
++    if i >= len(ts) or ts[i] != t0 - PRE_START_S:
++        return 0, "no_data"
++    return _signed(close[i] - (open_[i] + high[i] + low[i] + close[i]) / 4)
++
++
++def _signed(value: float) -> tuple[int, str]:
++    if value > 0:
++        return 1, "signal"
++    if value < 0:
++        return -1, "signal"
++    return 0, "none"
+diff --git a/src/po3bt/settings.py b/src/po3bt/settings.py
+index 783a274..036a663 100644
+--- a/src/po3bt/settings.py
++++ b/src/po3bt/settings.py
+@@ -1,21 +1,23 @@
+ import hashlib
+ import json
+ from dataclasses import asdict, dataclass, field
+ 
+ from po3bt.signals.combine import RULES
+ from po3bt.signals.mid_reaction import MidReactionCfg
+ from po3bt.signals.smt_signal import SmtCfg
+ 
+ MODES = ("after_close", "intrabar")
+ # mid is signal A (the PO3 mid reaction), smt is signal B (SMT), confluence is C (A and B agree)
+-SIGNALS = ("mid", "smt", "confluence")
++SIGNALS = ("mid", "smt", "confluence", "baseline")
++# the baseline signals every candidate has to beat
++BASELINES = ("up", "down", "momentum", "mean_reversion", "drift")
+ FILLS = ("next_quote", "trades", "last_quote")
+ 
+ 
+ @dataclass(frozen=True)
+ class BacktestSettings:
+     asset: str
+     duration: str
+     start_ts: int
+     end_ts: int
+     tfs: tuple[str, ...] = ("5m",)
+@@ -36,20 +38,22 @@ class BacktestSettings:
+     signal: str = "mid"
+     smt: SmtCfg = field(default_factory=SmtCfg)
+     smt_tfs: tuple[str, ...] = ("5m",)  # B's timeframes; tfs, rule and rule_n are A's
+     smt_rule: str = "any"
+     smt_rule_n: int = 1
+     confluence_k: int = 0  # confluence: B agrees at A's window or up to k windows before it
+     fill: str = "next_quote"  # how a bet is priced: see po3bt.sim.fees
+     latency_s: int = 2  # seconds between the decision and the earliest fill
+     max_wait_s: int = 90  # next_quote: how long after the latency a quote may come
+     fill_window_s: int = 10  # trades: how long after the latency the buys are walked
++    baseline: str = "momentum"  # signal "baseline": which rule
++    baseline_n: int = 1  # momentum and mean_reversion: the look-back in market windows
+ 
+     def __post_init__(self):
+         if self.mode not in MODES:
+             raise ValueError(f"unknown mode {self.mode!r}, expected one of {list(MODES)}")
+         if self.max_minute is not None and self.max_minute < 1:
+             raise ValueError(f"max_minute must be at least 1, got {self.max_minute}")
+         if self.signal not in SIGNALS:
+             raise ValueError(f"unknown signal {self.signal!r}, expected one of {list(SIGNALS)}")
+         if self.smt_rule not in RULES:
+             raise ValueError(
+@@ -60,20 +64,28 @@ class BacktestSettings:
+         if self.confluence_k < 0:
+             raise ValueError(f"confluence_k must be at least 0, got {self.confluence_k}")
+         if self.fill not in FILLS:
+             raise ValueError(f"unknown fill {self.fill!r}, expected one of {list(FILLS)}")
+         if self.latency_s < 0:
+             raise ValueError(f"latency_s must be at least 0, got {self.latency_s}")
+         if self.max_wait_s < 1:
+             raise ValueError(f"max_wait_s must be at least 1, got {self.max_wait_s}")
+         if self.fill_window_s < 1:
+             raise ValueError(f"fill_window_s must be at least 1, got {self.fill_window_s}")
++        if self.baseline not in BASELINES:
++            raise ValueError(
++                f"unknown baseline {self.baseline!r}, expected one of {list(BASELINES)}"
++            )
++        if self.baseline_n < 1:
++            raise ValueError(f"baseline_n must be at least 1, got {self.baseline_n}")
++        if self.signal == "baseline" and self.mode == "intrabar":
++            raise ValueError("the baseline signal is decided after close only, not intrabar")
+ 
+     def canonical_json(self) -> str:
+         return json.dumps(
+             asdict(self), sort_keys=True, separators=(",", ":"), default=_sorted_members
+         )
+ 
+     def settings_hash(self) -> str:
+         """SHA-1 of the settings as canonical JSON: sorted keys, frozensets as sorted lists.
+ 
+         Equal settings hash equally in every process, so the hash can key caches and count
+diff --git a/src/po3bt/sim/backtest.py b/src/po3bt/sim/backtest.py
+index 527f686..2813de8 100644
+--- a/src/po3bt/sim/backtest.py
++++ b/src/po3bt/sim/backtest.py
+@@ -13,20 +13,21 @@ from po3bt.data.polymarket import WINDOW_S, slug_for, window_starts
+ from po3bt.data.store import (
+     TRADE_COLUMNS,
+     load_markets,
+     load_prices,
+     load_trade_slugs,
+     load_trades,
+ )
+ from po3bt.indicator.cycles import CYCLE_SPAN_S
+ from po3bt.indicator.smt import CORRELATES, smt_series
+ from po3bt.settings import BacktestSettings
++from po3bt.signals.baseline import baseline_dir
+ from po3bt.signals.combine import decide_arrays, prepare
+ from po3bt.signals.confluence import confluence_decide
+ from po3bt.signals.intrabar import TfReading
+ from po3bt.signals.mid_reaction import mid_reaction_series
+ from po3bt.signals.smt_signal import smt_signal_series
+ from po3bt.sim.fees import (
+     Fill,
+     bet_result,
+     fee_per_share,
+     last_quote_fill,
+@@ -370,25 +371,44 @@ def _confluence_after_close(
+         )
+         if reason != "signal":
+             return _Decision(direction, a_fired, reason)
+         kind, mid = a.detail(a_fired[-1], t0)
+         smt = _smt_bar(b, b_fired[-1], b_ts)  # B's bar where it agreed, up to k windows back
+         return _Decision(direction, a_fired, reason, kind=kind, mid=mid, b_fired=b_fired, smt=smt)
+ 
+     return decide
+ 
+ 
++def _baseline_after_close(
++    s: BacktestSettings, candles: pd.DataFrame, correlates: Sequence[pd.DataFrame]
++) -> Callable[[int], _Decision]:
++    # the chart's 1m candles as arrays; baseline_dir reads only those before t0
++    ts, open_, high, low, close = (
++        candles[column].to_numpy() for column in ("ts", "open", "high", "low", "close")
++    )
++    window_secs = WINDOW_S[s.duration]
++
++    def decide(t0: int) -> _Decision:
++        direction, reason = baseline_dir(
++            ts, open_, high, low, close, t0, window_secs, s.baseline, s.baseline_n
++        )
++        return _Decision(direction, [f"baseline:{s.baseline}"], reason)
++
++    return decide
++
++
+ # the after-close decision of each signal
+ _AFTER_CLOSE_SIGNALS = {
+     "mid": _mid_after_close,
+     "smt": _smt_after_close,
+     "confluence": _confluence_after_close,
++    "baseline": _baseline_after_close,
+ }
+ 
+ 
+ def _intrabar(
+     s: BacktestSettings, candles: pd.DataFrame, correlates: Sequence[pd.DataFrame]
+ ) -> Callable[[int], _Decision]:
+     # One set of sources per run: they only read forward, and the windows come in order.
+     return _INTRABAR_SIGNALS[s.signal](s, candles, correlates)
+ 
+ 
+@@ -553,21 +573,21 @@ PRICERS = {"next_quote": _next_quote, "trades": _trades, "last_quote": _last_quo
+ 
+ 
+ def _check_supported(s: BacktestSettings) -> None:
+     if s.asset not in SYMBOLS:
+         raise ValueError(f"unsupported asset {s.asset!r}, expected one of {list(SYMBOLS)}")
+     if s.duration not in WINDOW_S:
+         raise ValueError(f"unsupported duration {s.duration!r}, expected one of {list(WINDOW_S)}")
+     _check_timeframes(s.tfs, "")
+     _check_timeframes(s.smt_tfs, "SMT ")
+     correlates = CORRELATES[s.asset]
+-    if s.signal != "mid" and s.smt.min_corr > len(correlates):
++    if s.signal in _SMT_SIGNALS and s.smt.min_corr > len(correlates):
+         raise ValueError(
+             f"min_corr {s.smt.min_corr} is more than the {len(correlates)} correlates of "
+             f"{s.asset} ({', '.join(correlates)})"
+         )
+ 
+ 
+ def _check_timeframes(tfs: tuple[str, ...], label: str) -> None:
+     if not tfs:
+         raise ValueError(f"at least one {label}timeframe is required")
+     unknown = [tf for tf in tfs if tf not in TF_SECONDS]
+@@ -586,22 +606,25 @@ def _load_candles(
+     window_secs = WINDOW_S[s.duration]
+     # through the close of the last window, whose own minutes the intrabar mode reads; that
+     # is end_ts itself whenever end_ts is on the window grid
+     end_ts = -(-s.end_ts // window_secs) * window_secs
+     symbols = (SYMBOLS[s.asset], *(CORRELATES[s.asset] if s.signal in _SMT_SIGNALS else ()))
+     chart, *correlates = (load_1m(symbol, start_ts, end_ts, cache_dir) for symbol in symbols)
+     return chart, correlates
+ 
+ 
+ def _warmup_s(s: BacktestSettings) -> int:
+-    # WARMUP_BARS of the longest timeframe the signal reads. B also needs the window of its
++    # WARMUP_BARS of the longest timeframe the signal reads; a baseline reads its look-back of
++    # baseline_n windows. B also needs the window of its
+     # longest cycle and the one before it, plus a day.
++    if s.signal == "baseline":
++        return s.baseline_n * WINDOW_S[s.duration]
+     tfs = {"mid": s.tfs, "smt": s.smt_tfs, "confluence": (*s.tfs, *s.smt_tfs)}[s.signal]
+     warmup_s = WARMUP_BARS * max(TF_SECONDS[tf] for tf in tfs)
+     if s.signal not in _SMT_SIGNALS:
+         return warmup_s
+     longest = max((CYCLE_SPAN_S[cycle] for cycle in s.smt.cycles), default=0)
+     return max(warmup_s, 2 * longest + DAY_S)
+ 
+ 
+ def _signal_frames(s: BacktestSettings, candles: pd.DataFrame) -> dict[str, pd.DataFrame]:
+     """Per-timeframe reactions of every bar, computed once over the whole loaded range.
+diff --git a/tests/signals/test_baseline.py b/tests/signals/test_baseline.py
+new file mode 100644
+index 0000000..e031290
+--- /dev/null
++++ b/tests/signals/test_baseline.py
+@@ -0,0 +1,102 @@
++import numpy as np
++import pytest
++
++from po3bt.signals.baseline import baseline_dir
++
++T0 = 1200
++WINDOW_S = 300
++
++
++def candles(rows):
++    """rows are (ts, open, high, low, close); returns the five arrays baseline_dir takes."""
++    ts, open_, high, low, close = (np.array(column, dtype="float64") for column in zip(*rows))
++    return ts.astype("int64"), open_, high, low, close
++
++
++def run(rows, kind, n=1, t0=T0):
++    return baseline_dir(*candles(rows), t0, WINDOW_S, kind, n)
++
++
++STAMPS = [T0 - WINDOW_S + 60 * i for i in range(5)]  # the five minutes before T0
++RISING = [(ts, 100 + i, 101 + i, 100 + i, 101 + i) for i, ts in enumerate(STAMPS)]
++FALLING = [(ts, 100 - i, 100 - i, 99 - i, 99 - i) for i, ts in enumerate(STAMPS)]
++FLAT = [(ts, 100, 100, 100, 100) for ts in STAMPS]
++
++
++@pytest.mark.parametrize(("kind", "expected"), [("up", 1), ("down", -1)])
++def test_constant_kinds_ignore_the_candles(kind, expected):
++    assert run(FALLING, kind) == (expected, "signal")
++    assert run([(0, 1, 1, 1, 1)], kind, t0=10**9) == (expected, "signal")
++
++
++def test_momentum_follows_the_last_close_against_the_first_open():
++    assert run(RISING, "momentum") == (1, "signal")
++    assert run(FALLING, "momentum") == (-1, "signal")
++
++
++def test_mean_reversion_is_the_negated_momentum():
++    assert run(RISING, "mean_reversion") == (-1, "signal")
++    assert run(FALLING, "mean_reversion") == (1, "signal")
++
++
++@pytest.mark.parametrize("kind", ["momentum", "mean_reversion"])
++def test_flat_momentum_is_none(kind):
++    assert run(FLAT, kind) == (0, "none")
++
++
++@pytest.mark.parametrize("kind", ["momentum", "mean_reversion"])
++def test_momentum_without_a_candle_in_the_lookback_is_no_data(kind):
++    assert run(RISING, kind, t0=T0 + 10 * WINDOW_S) == (0, "no_data")
++    assert run(RISING, kind, t0=RISING[0][0]) == (0, "no_data")
++
++
++def test_momentum_uses_the_first_candle_at_or_after_the_lookback_start():
++    late = RISING[2:]  # starts at t0 - 180, so its open is 102
++
++    assert run(late, "momentum") == (1, "signal")
++    assert run([(T0 - 180, 200, 200, 200, 200), (T0 - 60, 150, 150, 150, 150)], "momentum") == (
++        -1,
++        "signal",
++    )
++
++
++def test_momentum_look_back_is_n_windows():
++    older = [(T0 - 2 * WINDOW_S, 90, 90, 90, 90), *RISING]
++
++    assert run(older, "momentum", n=1) == (1, "signal")
++    assert run([(T0 - 2 * WINDOW_S, 500, 500, 500, 500), *FLAT], "momentum", n=2) == (
++        -1,
++        "signal",
++    )
++    assert run(RISING, "momentum", n=2) == (1, "signal")
++
++
++def test_drift_reads_the_close_against_the_candle_mean():
++    up = [(T0 - 60, 100, 110, 99, 109)]  # mean 104.5, close above
++    down = [(T0 - 60, 100, 101, 90, 91)]  # mean 95.5, close below
++
++    assert run(up, "drift") == (1, "signal")
++    assert run(down, "drift") == (-1, "signal")
++
++
++def test_drift_with_close_at_the_mean_is_none():
++    assert run([(T0 - 60, 100, 104, 96, 100)], "drift") == (0, "none")
++
++
++def test_drift_needs_the_candle_just_before_the_open():
++    assert run([(T0 - 120, 100, 110, 99, 109)], "drift") == (0, "no_data")
++    assert run([(T0 - 120, 100, 110, 99, 109), (T0, 1, 1, 1, 1)], "drift") == (0, "no_data")
++
++
++@pytest.mark.parametrize("kind", ["momentum", "mean_reversion", "drift"])
++def test_only_candles_before_t0_are_read(kind):
++    extreme = [(T0, 100, 10**6, -(10**6), 10**6), (T0 + 60, 1, 1, 1, -(10**6))]
++
++    for base in (RISING, FALLING, FLAT):
++        assert run([*base, *extreme], kind) == run(base, kind)
++    assert run(extreme, kind) == (0, "no_data")
++
++
++def test_unknown_kind_raises():
++    with pytest.raises(ValueError, match="unknown baseline"):
++        run(RISING, "nope")
+diff --git a/tests/test_settings.py b/tests/test_settings.py
+index 34e48fe..df49a65 100644
+--- a/tests/test_settings.py
++++ b/tests/test_settings.py
+@@ -1,16 +1,16 @@
+ import dataclasses
+ import re
+ 
+ import pytest
+ 
+-from po3bt.settings import BacktestSettings
++from po3bt.settings import BASELINES, BacktestSettings
+ from po3bt.signals.mid_reaction import MidReactionCfg
+ from po3bt.signals.smt_signal import SmtCfg
+ 
+ START = 1735914600
+ END = START + 3600
+ 
+ 
+ def make(**overrides):
+     return BacktestSettings(asset="btc", duration="5m", start_ts=START, end_ts=END, **overrides)
+ 
+@@ -72,20 +72,23 @@ def test_equal_settings_have_equal_hashes():
+         {"smt_tfs": ("1m",)},
+         {"smt_tfs": ("1m", "5m")},
+         {"smt_rule": "all"},
+         {"smt_rule_n": 2},
+         {"confluence_k": 1},
+         {"fill": "trades"},
+         {"fill": "last_quote"},
+         {"latency_s": 3},
+         {"max_wait_s": 60},
+         {"fill_window_s": 5},
++        {"signal": "baseline"},
++        {"baseline": "up"},
++        {"baseline_n": 2},
+         {"asset": "eth"},
+         {"duration": "15m"},
+         {"start_ts": START + 300},
+         {"end_ts": END + 300},
+     ],
+ )
+ def test_every_field_changes_the_hash(overrides):
+     assert dataclasses.replace(make(), **overrides).settings_hash() != make().settings_hash()
+ 
+ 
+@@ -112,21 +115,21 @@ def test_settings_accept_both_modes_and_any_positive_minute(mode, max_minute):
+     assert (s.mode, s.max_minute) == (mode, max_minute)
+ 
+ 
+ def test_settings_keep_max_minute_as_given_without_clamping():
+     assert make(max_minute=30).max_minute == 30  # a 5m window: max_minute_for clamps it to 4
+ 
+ 
+ @pytest.mark.parametrize(
+     ("overrides", "message"),
+     [
+-        ({"signal": "SMT"}, "unknown signal 'SMT', expected one of ['mid', 'smt', 'confluence']"),
++        ({"signal": "SMT"}, "unknown signal 'SMT', expected one of ['mid', 'smt', 'confluence', 'baseline']"),
+         ({"signal": "both"}, "unknown signal 'both'"),
+         (
+             {"smt_rule": "most"},
+             "unknown smt_rule 'most', expected one of ['all', 'any', 'atleast']",
+         ),
+         ({"smt_rule_n": 0}, "smt_rule_n must be at least 1, got 0"),
+         ({"confluence_k": -1}, "confluence_k must be at least 0, got -1"),
+     ],
+ )
+ def test_settings_validate_signal_and_smt_fields(overrides, message):
+@@ -182,10 +185,40 @@ def test_fill_settings_defaults():
+         {"fill_window_s": 0},
+     ],
+ )
+ def test_settings_reject_bad_fill_values(overrides):
+     with pytest.raises(ValueError):
+         make(**overrides)
+ 
+ 
+ def test_fill_is_part_of_the_hash():
+     assert make(fill="trades").settings_hash() != make().settings_hash()
++
++
++def test_baseline_defaults():
++    s = make()
++
++    assert (s.baseline, s.baseline_n) == ("momentum", 1)
++
++
++@pytest.mark.parametrize("kind", BASELINES)
++def test_settings_accept_every_baseline(kind):
++    s = make(signal="baseline", baseline=kind, baseline_n=3)
++
++    assert (s.signal, s.baseline, s.baseline_n) == ("baseline", kind, 3)
++
++
++@pytest.mark.parametrize(
++    ("overrides", "message"),
++    [
++        ({"baseline": "Up"}, "unknown baseline 'Up'"),
++        ({"baseline_n": 0}, "baseline_n must be at least 1, got 0"),
++        ({"signal": "baseline", "mode": "intrabar"}, "after close only"),
++    ],
++)
++def test_settings_reject_bad_baseline_values(overrides, message):
++    with pytest.raises(ValueError, match=re.escape(message)):
++        make(**overrides)
++
++
++def test_intrabar_is_fine_for_the_other_signals_with_a_baseline_chosen():
++    assert make(signal="mid", mode="intrabar", baseline="up").mode == "intrabar"
+diff --git a/tests/sim/test_backtest.py b/tests/sim/test_backtest.py
+index 4177dac..5667128 100644
+--- a/tests/sim/test_backtest.py
++++ b/tests/sim/test_backtest.py
+@@ -1421,10 +1421,56 @@ def spy_on_load_1m(monkeypatch):
+         calls.append((symbol, start_ts, end_ts, cache_dir))
+         return pd.DataFrame(
+             {
+                 "ts": pd.Series(dtype="int64"),
+                 **{name: pd.Series(dtype="float64") for name in ("open", "high", "low", "close", "volume")},
+             }
+         )
+ 
+     monkeypatch.setattr(backtest, "load_1m", fake_load_1m)
+     return calls
++
++
++def test_baseline_up_bets_up_on_every_resolved_window_with_a_price(tmp_path, settings):
++    s = dataclasses.replace(settings, signal="baseline", baseline="up")
++
++    result = run_backtest(s, tmp_path)
++
++    bets = result.bets
++    assert bets["start_ts"].tolist() == [WIN_T0, LOSS_T0]
++    assert bets["won"].tolist() == (bets["outcome"] == 1).tolist()
++    assert (bets["dir"] == 1).all()
++    assert (bets["tfs"] == "baseline:up").all()
++    assert (bets["signal"] == "baseline").all()
++    assert bets["kind"].isna().all()
++    assert bets["mid"].isna().all()
++    assert (bets["cycles"].fillna("") == "").all()
++    assert bets[["smt_x1", "smt_y1", "smt_x2", "smt_y2"]].isna().all().all()
++
++
++@pytest.mark.parametrize(
++    ("kind", "dir_", "reason"),
++    [("up", 1, "signal"), ("down", -1, "signal")],
++)
++def test_baseline_outcome_counts_sum_to_the_signals(tmp_path, settings, kind, dir_, reason):
++    s = dataclasses.replace(settings, signal="baseline", baseline=kind)
++
++    result = run_backtest(s, tmp_path)
++
++    counts = result.counts
++    assert counts == counts_of(windows=4, signals=3, bets=2, no_price=1, unresolved=1)
++    assert counts["signals"] == sum(counts[outcome] for outcome in SIGNAL_OUTCOMES)
++    assert sum(counts[outcome] for outcome in OUTCOMES) == counts["windows"]
++    assert (result.bets["dir"] == dir_).all()
++
++
++@pytest.mark.parametrize("kind", ["momentum", "mean_reversion", "drift"])
++def test_baseline_without_candles_counts_no_data(tmp_path, settings, kind):
++    s = dataclasses.replace(settings, signal="baseline", baseline=kind)
++    path = one_minute_path(tmp_path)
++    candles = pd.read_parquet(path)
++    candles[candles["ts"] < 0].to_parquet(path, index=False)
++
++    counts = run_backtest(s, tmp_path).counts
++
++    assert counts == counts_of(windows=4, no_data=3, unresolved=1)
++    assert counts["signals"] == 0

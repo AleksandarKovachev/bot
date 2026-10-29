@@ -1,0 +1,1552 @@
+import json
+from dataclasses import replace
+from datetime import date, datetime, timedelta, timezone
+from pathlib import Path
+
+import pandas as pd
+import pytest
+import requests
+import streamlit as st
+from fixtures.synthetic_cache import (
+    LOSS_OFFSET,
+    SMT_LINE,
+    START_TS,
+    WIN_OFFSET,
+    build_synthetic_cache,
+    one_minute_path,
+    synthetic_market,
+)
+from streamlit.testing.v1 import AppTest
+
+from po3bt.data.bars import TF_SECONDS
+from po3bt.data.binance import load_1m
+from po3bt.data.polymarket import FetchError, slug_for
+from po3bt.data.store import (
+    load_markets,
+    load_prices,
+    markets_frame,
+    prices_frame,
+    save_markets,
+    save_prices,
+)
+from po3bt.data.sync import SyncReport
+from po3bt.settings import BacktestSettings
+from po3bt.signals.mid_reaction import MidReactionCfg
+from po3bt.signals.smt_signal import SmtCfg
+from po3bt.sim.backtest import run_backtest
+from po3bt.stats import runlog
+from po3bt.stats.metrics import split_summary
+from po3bt.stats.proxy import proxy_disagreement
+from po3bt.ui_model import default_form, settings_from_form
+
+APP = str(Path(__file__).resolve().parent.parent / "app" / "streamlit_app.py")
+TODAY = date(2026, 10, 21)
+FIXTURE_DAY = date(2025, 1, 3)
+HOLDOUT_NOTE = (
+    "Profitable only if win rate is above break-even in the HOLDOUT column; "
+    "tune on in-sample only."
+)
+MINUTE_LABEL = "Last decision minute (N)"
+OVERLAP_NOTES = {
+    1: (
+        "1 bet comes from an SMT that already triggered a bet; it is not independent, "
+        "so the p-value overstates certainty"
+    ),
+    2: (
+        "2 bets come from an SMT that already triggered a bet; they are not independent, "
+        "so the p-value overstates certainty"
+    ),
+}
+INDEPENDENT_HEADING = "First bet per SMT line only (independent)"
+CONFLICT_NOTE = (
+    "With several cycles, bull and bear SMTs often stand at once; pick fewer cycles "
+    'or raise Minimum correlates if most windows are "Signals disagree".'
+)
+CONFLUENCE_CONFLICT_NOTE = "Signals disagree here mostly means A and B pointed opposite ways."
+NO_LEVEL_NOTE = "These bets carry no PO3 level (SMT bets have none)."
+CONFLUENCE_INTRABAR_NOTE = (
+    "In intrabar mode the mid reaction and the SMT must point the same way at the same minute."
+)
+DEFAULT_SMT_CYCLES = ["3M", "10M", "30M", "90M", "AM/PM", "SESS", "D", "W"]
+
+
+def utc_ts(day: date) -> int:
+    return int(datetime(day.year, day.month, day.day, tzinfo=timezone.utc).timestamp())
+
+
+# --- settings_from_form -------------------------------------------------------------------
+
+
+def test_settings_from_form_default_form_equals_backtest_defaults():
+    form = default_form(TODAY)
+
+    settings = settings_from_form(form)
+
+    assert settings == BacktestSettings(
+        asset="btc",
+        duration="5m",
+        start_ts=utc_ts(date(2026, 10, 14)),
+        end_ts=utc_ts(date(2026, 10, 21)),
+    )
+
+
+def test_default_form_is_mid_signal():
+    form = default_form(TODAY)
+
+    assert form["signal"] == "mid"
+    assert form["smt_tfs"] == ["5m"]
+    assert (form["smt_rule"], form["smt_rule_n"]) == ("any", 1)
+    assert form["smt_cycles"] == DEFAULT_SMT_CYCLES
+    assert (form["smt_state"], form["smt_min_corr"], form["smt_tol_pct"]) == ("forming", 1, 0.0)
+    assert form["confluence_k"] == 0
+
+
+def test_settings_from_form_maps_every_field():
+    form = {
+        **default_form(TODAY),
+        "asset": "eth",
+        "duration": "15m",
+        "start_date": date(2026, 9, 1),
+        "end_date": date(2026, 9, 15),
+        "tfs": ["15m", "3m"],
+        "rule": "atleast",
+        "rule_n": 2,
+        "kinds": ["EQ", "FCL"],
+        "touch": "band",
+        "close_rule": "outside_band",
+        "direction": "continuation",
+        "po3": 243,
+        "dr_width": "Wider (×3)",
+        "stake": 25.0,
+        "premium": 0.02,
+        "price_cap": 0.9,
+        "sessions": ["NY", "London"],
+        "hours": [9, 10],
+        "weekdays": [0, 4],
+        "holdout_pct": 40,
+        "mode": "intrabar",
+        "max_minute": 5,
+    }
+
+    settings = settings_from_form(form)
+
+    assert settings == BacktestSettings(
+        asset="eth",
+        duration="15m",
+        start_ts=utc_ts(date(2026, 9, 1)),
+        end_ts=utc_ts(date(2026, 9, 15)),
+        tfs=("3m", "15m"),
+        rule="atleast",
+        rule_n=2,
+        mid=MidReactionCfg(
+            kinds=frozenset({"EQ", "FCL"}),
+            touch="band",
+            close_rule="outside_band",
+            direction="continuation",
+        ),
+        po3=243,
+        dr_width="Auto",
+        stake=25.0,
+        premium=0.02,
+        price_cap=0.9,
+        sessions=frozenset({"NY", "London"}),
+        hours=frozenset({9, 10}),
+        weekdays=frozenset({0, 4}),
+        holdout_frac=0.4,
+        mode="intrabar",
+        max_minute=5,
+    )
+
+
+def test_settings_from_form_keeps_dr_width_when_po3_is_auto():
+    form = {**default_form(TODAY), "po3": "Auto", "dr_width": "Widest (×9)"}
+
+    settings = settings_from_form(form)
+
+    assert settings.po3 == "Auto"
+    assert settings.dr_width == "Widest (×9)"
+
+
+def test_settings_from_form_drops_rule_n_unless_rule_is_atleast():
+    form = {**default_form(TODAY), "tfs": ["1m", "5m"], "rule": "all", "rule_n": 2}
+
+    settings = settings_from_form(form)
+
+    assert settings.rule == "all"
+    assert settings.rule_n == 1
+
+
+def test_settings_from_form_orders_and_dedupes_timeframes():
+    a = settings_from_form({**default_form(TODAY), "tfs": ["5m", "1m", "5m"]})
+    b = settings_from_form({**default_form(TODAY), "tfs": ["1m", "5m"]})
+
+    assert a.tfs == ("1m", "5m")
+    assert a.settings_hash() == b.settings_hash()
+
+
+def test_settings_from_form_reads_numeric_po3_text():
+    settings = settings_from_form({**default_form(TODAY), "po3": "81"})
+
+    assert settings.po3 == 81
+    assert isinstance(settings.po3, int)
+
+
+def test_settings_from_form_treats_empty_or_complete_filters_as_no_filter():
+    form = {
+        **default_form(TODAY),
+        "sessions": ["Asia", "London", "NY", "none"],
+        "hours": list(range(24)),
+        "weekdays": [],
+    }
+
+    settings = settings_from_form(form)
+
+    assert settings.sessions is None
+    assert settings.hours is None
+    assert settings.weekdays is None
+
+
+def test_settings_from_form_maps_mode():
+    after_close = settings_from_form({**default_form(TODAY), "max_minute": 3})
+    ignored = settings_from_form({**default_form(TODAY), "mode": "after_close", "max_minute": 1})
+    intrabar = settings_from_form({**default_form(TODAY), "mode": "intrabar", "max_minute": 3})
+
+    assert (after_close.mode, after_close.max_minute) == ("after_close", None)
+    assert (intrabar.mode, intrabar.max_minute) == ("intrabar", 3)
+    assert after_close.settings_hash() == ignored.settings_hash() != intrabar.settings_hash()
+
+
+def test_settings_from_form_maps_smt_fields():
+    form = {
+        **default_form(TODAY),
+        "signal": "confluence",
+        "smt_tfs": ["5m", "1m", "5m"],
+        "smt_rule": "atleast",
+        "smt_rule_n": 2,
+        "smt_cycles": ["W", "30M"],
+        "smt_state": "on_chart",
+        "smt_min_corr": 2,
+        "smt_tol_pct": 0.25,
+        "confluence_k": 3,
+    }
+
+    settings = settings_from_form(form)
+
+    assert settings == BacktestSettings(
+        asset="btc",
+        duration="5m",
+        start_ts=utc_ts(date(2026, 10, 14)),
+        end_ts=utc_ts(date(2026, 10, 21)),
+        signal="confluence",
+        smt=SmtCfg(cycles=frozenset({"30M", "W"}), state="on_chart", min_corr=2, tol_pct=0.25),
+        smt_tfs=("1m", "5m"),
+        smt_rule="atleast",
+        smt_rule_n=2,
+        confluence_k=3,
+    )
+
+
+@pytest.mark.parametrize("signal", ["smt", "confluence"])
+def test_settings_from_form_maps_intrabar_mode_for_every_signal(signal):
+    form = {**default_form(TODAY), "mode": "intrabar", "max_minute": 3, "signal": signal}
+
+    settings = settings_from_form(form)
+
+    assert (settings.mode, settings.max_minute, settings.signal) == ("intrabar", 3, signal)
+
+
+def test_settings_from_form_drops_confluence_k_in_intrabar_mode():
+    form = {**default_form(TODAY), "mode": "intrabar", "signal": "confluence"}
+
+    with_k = settings_from_form({**form, "confluence_k": 3})
+    without = settings_from_form(form)
+    after_close = settings_from_form({**form, "mode": "after_close", "confluence_k": 3})
+
+    assert with_k.confluence_k == 0
+    assert with_k.settings_hash() == without.settings_hash()
+    assert after_close.confluence_k == 3
+
+
+def test_settings_from_form_drops_smt_rule_n_unless_the_smt_rule_is_atleast():
+    form = {**default_form(TODAY), "smt_tfs": ["1m", "5m"], "smt_rule": "all", "smt_rule_n": 2}
+
+    settings = settings_from_form(form)
+
+    assert settings.smt_rule == "all"
+    assert settings.smt_rule_n == 1
+
+
+def test_settings_from_form_hashes_equal_smt_choices_equally():
+    a = settings_from_form(
+        {**default_form(TODAY), "smt_tfs": ["5m", "1m"], "smt_cycles": ["W", "30M"]}
+    )
+    b = settings_from_form(
+        {**default_form(TODAY), "smt_tfs": ["1m", "5m", "1m"], "smt_cycles": ["30M", "W"]}
+    )
+
+    assert a.settings_hash() == b.settings_hash()
+
+
+@pytest.mark.parametrize("duration, minute", [("5m", 2), ("15m", 7), ("1h", 30)])
+def test_settings_from_form_defaults_the_minute_to_half_the_window(duration, minute):
+    form = {**default_form(TODAY), "mode": "intrabar", "duration": duration, "tfs": ["1m"]}
+
+    settings = settings_from_form(form)
+
+    assert settings.max_minute == minute
+
+
+@pytest.mark.parametrize(
+    "changes, message",
+    [
+        ({"end_date": date(2026, 10, 14)}, "end date"),
+        ({"end_date": date(2026, 10, 1)}, "end date"),
+        ({"tfs": []}, "at least one timeframe"),
+        ({"tfs": ["15m"]}, "longer than"),
+        ({"tfs": ["2m"]}, "unsupported timeframe"),
+        ({"rule": "atleast", "rule_n": 2}, "cannot exceed"),
+        ({"mode": "sideways"}, "unknown mode"),
+        ({"mode": "intrabar", "max_minute": 0}, "between 1 and 4"),
+        ({"mode": "intrabar", "max_minute": 5}, "between 1 and 4"),
+        ({"signal": "sideways"}, "unknown signal"),
+        ({"smt_tfs": []}, "at least one SMT timeframe"),
+        ({"smt_tfs": ["15m"]}, "SMT timeframe 15m is longer than"),
+        ({"smt_tfs": ["2m"]}, "unsupported SMT timeframe"),
+        ({"smt_rule": "atleast", "smt_rule_n": 2}, "cannot exceed the number of selected SMT"),
+        ({"signal": "smt", "smt_cycles": []}, "at least one SMT cycle"),
+        ({"signal": "confluence", "smt_cycles": []}, "at least one SMT cycle"),
+        ({"smt_cycles": ["Z9"]}, "unknown cycles"),
+        ({"smt_state": "stale"}, "unknown state"),
+        ({"smt_min_corr": 0}, "min_corr"),
+        ({"smt_tol_pct": -0.1}, "tol_pct"),
+        ({"confluence_k": -1}, "confluence_k"),
+    ],
+)
+def test_settings_from_form_rejects_unusable_forms(changes, message):
+    form = {**default_form(TODAY), **changes}
+
+    with pytest.raises(ValueError, match=message):
+        settings_from_form(form)
+
+
+# --- the app -------------------------------------------------------------------------------
+
+
+def run_log(cache_dir: Path) -> Path:
+    return cache_dir / "run-log" / "runs.jsonl"
+
+
+def open_app(monkeypatch, cache_dir: Path) -> AppTest:
+    monkeypatch.setenv("PO3BT_CACHE", str(cache_dir))
+    monkeypatch.setenv("PO3BT_RUNLOG", str(run_log(cache_dir)))
+    return AppTest.from_file(APP, default_timeout=120).run()
+
+
+def widget(elements, label: str):
+    matches = [element for element in elements if element.label == label]
+    assert len(matches) == 1, f"{label!r}: {[element.label for element in elements]}"
+    return matches[0]
+
+
+def texts(elements) -> list[str]:
+    return [element.value for element in elements]
+
+
+def run_button(at: AppTest):
+    return at.sidebar.button(key="run")
+
+
+def fixture_form(cache_dir: Path, correlates: bool = False, **changes) -> BacktestSettings:
+    """The synthetic cache's settings widened to the whole fixture day, as the sidebar sets them.
+
+    The form does not carry a fill yet, so the app prices by the default, next_quote.
+    """
+    fixture = build_synthetic_cache(cache_dir, correlates=correlates)
+    return replace(
+        fixture,
+        start_ts=utc_ts(FIXTURE_DAY),
+        end_ts=utc_ts(FIXTURE_DAY + timedelta(days=1)),
+        **{"fill": "next_quote", **changes},
+    )
+
+
+def set_fixture_range(at: AppTest, holdout_pct: int = 30) -> AppTest:
+    widget(at.sidebar.date_input, "Start date (UTC)").set_value(FIXTURE_DAY)
+    widget(at.sidebar.date_input, "End date (UTC, exclusive)").set_value(
+        FIXTURE_DAY + timedelta(days=1)
+    )
+    widget(at.sidebar.selectbox, "PO3 number").select(81)
+    widget(at.sidebar.slider, "Holdout (% of the range)").set_value(holdout_pct)
+    return at
+
+
+def metrics(at: AppTest) -> dict[str, str]:
+    return {metric.label: metric.value for metric in at.metric}
+
+
+def main_notes(at: AppTest) -> list[str]:
+    # the warnings and subheaders of the main area, top to bottom
+    return [node.value for node in at.main if node.type in ("warning", "subheader")]
+
+
+def test_app_start_asks_for_a_run_and_has_no_exception(monkeypatch, tmp_path):
+    page_titles = []
+    set_page_config = st.set_page_config
+
+    def spy(*args, **kwargs):
+        page_titles.append(kwargs.get("page_title"))
+        return set_page_config(*args, **kwargs)
+
+    monkeypatch.setattr(st, "set_page_config", spy)
+
+    at = open_app(monkeypatch, tmp_path)
+
+    assert not at.exception
+    assert not at.metric
+    assert run_button(at).disabled is False
+    assert [title.value for title in at.title] == ["PO3 Polymarket backtest"]
+    assert page_titles == ["PO3 Polymarket backtest"]
+
+
+def test_app_run_on_synthetic_cache_shows_split_metrics_of_the_engine(monkeypatch, tmp_path):
+    settings = fixture_form(tmp_path, holdout_frac=0.5)
+    expected = split_summary(run_backtest(settings, tmp_path).bets)
+    at = open_app(monkeypatch, tmp_path)
+    set_fixture_range(at, holdout_pct=50)
+
+    run_button(at).click().run()
+
+    assert not at.exception
+    shown = metrics(at)
+    assert "Holdout win rate" in shown
+    assert shown["Holdout n"] == str(expected["holdout"]["n"]) == "3"
+    assert shown["Holdout win rate"] == "33.3%"  # next_quote: WIN wins, NO_PRICE and LOSS lose
+    assert shown["Holdout break-even"] == f"{expected['holdout']['break_even'] * 100:.1f}%"
+    pnl = expected["holdout"]["pnl"]
+    assert shown["Holdout PnL"] == (f"${pnl:,.2f}" if pnl >= 0 else f"-${-pnl:,.2f}")
+    assert shown["In-sample n"] == "0"
+    assert shown["In-sample win rate"] == "n/a"
+    assert shown["In-sample p-value"] == "n/a"
+
+
+def test_app_run_puts_the_bets_in_the_in_sample_column_by_default(monkeypatch, tmp_path):
+    build_synthetic_cache(tmp_path)
+    at = open_app(monkeypatch, tmp_path)
+    set_fixture_range(at)
+
+    run_button(at).click().run()
+
+    assert not at.exception
+    shown = metrics(at)
+    assert shown["In-sample n"] == "3"
+    assert shown["In-sample win rate"] == "33.3%"
+    assert shown["Holdout n"] == "0"
+    assert shown["Holdout win rate"] == "n/a"
+
+
+def test_app_run_shows_the_fixed_holdout_caption_under_the_tiles(monkeypatch, tmp_path):
+    build_synthetic_cache(tmp_path)
+    at = open_app(monkeypatch, tmp_path)
+    set_fixture_range(at)
+
+    run_button(at).click().run()
+
+    assert HOLDOUT_NOTE in texts(at.caption)
+
+
+def test_app_run_with_a_range_without_markets_says_no_bets(monkeypatch, tmp_path):
+    build_synthetic_cache(tmp_path)
+    at = open_app(monkeypatch, tmp_path)
+
+    run_button(at).click().run()
+
+    assert not at.exception
+    assert "No bets in this range" in texts(at.info)
+    assert not at.metric
+
+
+def test_app_run_without_any_synced_data_says_no_bets(monkeypatch, tmp_path):
+    at = open_app(monkeypatch, tmp_path)
+
+    run_button(at).click().run()
+
+    assert not at.exception
+    assert "No bets in this range" in texts(at.info)
+
+
+def test_app_run_counts_the_configurations_tried_and_logs_every_run(monkeypatch, tmp_path):
+    settings = fixture_form(tmp_path)
+    at = open_app(monkeypatch, tmp_path)
+    set_fixture_range(at)
+
+    run_button(at).click().run()
+    run_button(at).click().run()
+
+    assert not at.exception
+    assert "configurations tried on overlapping data: 1" in texts(at.info)
+    assert not at.error
+    log = run_log(tmp_path).read_text(encoding="utf-8").splitlines()
+    assert [json.loads(line)["hash"] for line in log] == [settings.settings_hash()] * 2
+    assert not (tmp_path / "runs").exists()  # the run log is no longer kept in the cache
+
+
+@pytest.mark.parametrize("earlier, red", [(19, False), (20, True), (40, True)])
+def test_app_run_shows_a_red_banner_only_after_more_than_twenty_configurations(
+    monkeypatch, tmp_path, earlier, red
+):
+    settings = fixture_form(tmp_path)
+    for stake in range(11, 11 + earlier):
+        runlog.append(run_log(tmp_path), replace(settings, stake=float(stake)), {})
+    at = open_app(monkeypatch, tmp_path)
+    set_fixture_range(at)
+
+    run_button(at).click().run()
+
+    assert not at.exception
+    banner = f"configurations tried on overlapping data: {earlier + 1}"
+    assert any(banner in text for text in texts(at.error)) is red
+    assert any(banner in text for text in texts(at.info)) is not red
+
+
+def test_app_reruns_the_backtest_only_when_the_settings_change(monkeypatch, tmp_path):
+    calls = []
+
+    def counting_run_backtest(settings, cache_dir):
+        calls.append(settings.settings_hash())
+        return run_backtest(settings, cache_dir)
+
+    monkeypatch.setattr("po3bt.sim.backtest.run_backtest", counting_run_backtest)
+    build_synthetic_cache(tmp_path)
+    at = open_app(monkeypatch, tmp_path)
+    set_fixture_range(at)
+
+    run_button(at).click().run()
+    run_button(at).click().run()
+    assert len(calls) == 1
+
+    widget(at.sidebar.number_input, "Stake ($)").set_value(20.0)
+    at.run()
+    run_button(at).click().run()
+
+    assert not at.exception
+    assert len(calls) == 2
+    assert len(set(calls)) == 2
+
+
+def use_daily_candles_for_today(cache_dir: Path, monkeypatch, today: datetime) -> list:
+    """Make the synthetic month the current one: candles in daily files, the network down.
+
+    load_1m reads daily files for the current UTC month and asks Binance for today's partial
+    day, so a range ending at today's midnight must never need that request. Returns the list
+    that records every attempted network call.
+    """
+    monthly = one_minute_path(cache_dir)
+    candles = pd.read_parquet(monthly)
+    monthly.unlink()
+    daily = cache_dir / "binance" / "BTCUSDT" / "daily"
+    daily.mkdir(parents=True)
+    for day in range(1, today.day):
+        first = utc_ts(date(today.year, today.month, day))
+        in_day = candles[(candles["ts"] >= first) & (candles["ts"] < first + 86400)]
+        in_day.to_parquet(daily / f"{today.year}-{today.month:02d}-{day:02d}.parquet", index=False)
+
+    network_calls = []
+
+    def offline(*args, **kwargs):
+        network_calls.append((args, kwargs))
+        raise requests.exceptions.ConnectionError("offline (test)")
+
+    monkeypatch.setattr("po3bt.data.binance._utc_now", lambda: today)
+    monkeypatch.setattr(requests, "get", offline)
+    return network_calls
+
+
+def test_app_run_on_a_range_ending_at_todays_midnight_needs_no_network(monkeypatch, tmp_path):
+    build_synthetic_cache(tmp_path)
+    today = datetime(2025, 1, 4, 10, 0, tzinfo=timezone.utc)
+    network_calls = use_daily_candles_for_today(tmp_path, monkeypatch, today)
+    at = open_app(monkeypatch, tmp_path)
+    set_fixture_range(at)
+
+    run_button(at).click().run()
+
+    assert not at.exception
+    assert texts(at.error) == []
+    assert metrics(at)["In-sample n"] == "3"
+    assert "Holdout win rate" in metrics(at)
+    assert len(at.get("plotly_chart")) == 2
+    assert network_calls == []
+    log = run_log(tmp_path).read_text(encoding="utf-8").splitlines()
+    assert len(log) == 1
+
+
+def test_app_loads_candles_for_the_proxy_only_up_to_the_last_window_and_once_per_range(
+    monkeypatch, tmp_path
+):
+    build_synthetic_cache(tmp_path)
+    proxy_runs = []
+    loads = []
+
+    def counting_proxy(markets, df_1m, duration):
+        proxy_runs.append(len(markets))
+        return proxy_disagreement(markets, df_1m, duration)
+
+    def recording_load(symbol, start_ts, end_ts, cache_dir):
+        loads.append((start_ts, end_ts))
+        return load_1m(symbol, start_ts, end_ts, cache_dir)
+
+    monkeypatch.setattr("po3bt.stats.proxy.proxy_disagreement", counting_proxy)
+    monkeypatch.setattr("po3bt.data.binance.load_1m", recording_load)
+    at = open_app(monkeypatch, tmp_path)
+    set_fixture_range(at)
+    range_start = utc_ts(FIXTURE_DAY)
+
+    run_button(at).click().run()
+    widget(at.sidebar.number_input, "Stake ($)").set_value(20.0)
+    at.run()
+    run_button(at).click().run()
+
+    assert not at.exception
+    assert proxy_runs == [4]
+    assert [end for start, end in loads if start == range_start] == [START_TS + LOSS_OFFSET + 300]
+
+    widget(at.sidebar.date_input, "End date (UTC, exclusive)").set_value(date(2025, 1, 5))
+    at.run()
+    run_button(at).click().run()
+
+    assert not at.exception
+    assert proxy_runs == [4, 4]
+
+
+def test_app_keeps_the_last_results_and_flags_a_changed_sidebar(monkeypatch, tmp_path):
+    build_synthetic_cache(tmp_path)
+    at = open_app(monkeypatch, tmp_path)
+    set_fixture_range(at)
+    run_button(at).click().run()
+    assert not any("sidebar differs" in text for text in texts(at.caption))
+
+    widget(at.sidebar.number_input, "Stake ($)").set_value(20.0)
+    at.run()
+
+    assert metrics(at)["In-sample n"] == "3"
+    assert any("sidebar differs" in text for text in texts(at.caption))
+
+
+def test_app_at_least_rule_asks_for_n_up_to_the_selected_timeframes(monkeypatch, tmp_path):
+    at = open_app(monkeypatch, tmp_path)
+    assert not [n for n in at.sidebar.number_input if n.label.startswith("N ")]
+
+    widget(at.sidebar.multiselect, "Timeframes").set_value(["1m", "3m", "5m"])
+    widget(at.sidebar.selectbox, "Rule").select("atleast")
+    at.run()
+
+    n = widget(at.sidebar.number_input, "N (timeframes that must fire)")
+    assert (n.min, n.max, n.value) == (1, 3, 2)
+    assert not at.exception
+
+
+def test_app_run_counts_configurations_on_overlapping_ranges_but_not_disjoint_ones(
+    monkeypatch, tmp_path
+):
+    settings = fixture_form(tmp_path)
+    next_day = (settings.end_ts, settings.end_ts + 86400)
+    for stake in range(11, 40):
+        disjoint = replace(settings, stake=float(stake), start_ts=next_day[0], end_ts=next_day[1])
+        runlog.append(run_log(tmp_path), disjoint, {})
+    for stake in range(40, 43):
+        overlapping = replace(settings, stake=float(stake), end_ts=next_day[1], holdout_frac=0.5)
+        runlog.append(run_log(tmp_path), overlapping, {})
+    at = open_app(monkeypatch, tmp_path)
+    set_fixture_range(at)
+
+    run_button(at).click().run()
+
+    assert "configurations tried on overlapping data: 4" in texts(at.info)
+    assert not at.error
+
+
+def test_app_run_keeps_counting_after_the_range_moves_by_a_day(monkeypatch, tmp_path):
+    settings = fixture_form(tmp_path)
+    for stake in range(11, 36):
+        day_earlier = replace(
+            settings,
+            stake=float(stake),
+            start_ts=settings.start_ts - 86400,
+            end_ts=settings.end_ts - 86400 + 3600,
+        )
+        runlog.append(run_log(tmp_path), day_earlier, {})
+    at = open_app(monkeypatch, tmp_path)
+    set_fixture_range(at)
+
+    run_button(at).click().run()
+
+    assert any("configurations tried on overlapping data: 26" in text for text in texts(at.error))
+
+
+def test_app_run_lists_the_skips_and_the_proxy_disagreement(monkeypatch, tmp_path):
+    build_synthetic_cache(tmp_path)
+    at = open_app(monkeypatch, tmp_path)
+    set_fixture_range(at)
+
+    run_button(at).click().run()
+
+    assert not at.exception
+    tables = [frame.value for frame in at.dataframe]
+    outcomes = next(t for t in tables if "Outcome" in t.columns).set_index("Outcome")["Windows"]
+    assert outcomes["Bet placed"] == 3  # next_quote prices NO_PRICE on its point after the open
+    assert outcomes["Unresolved market"] == 1
+    assert outcomes["No price within 120 s"] == 0
+    assert outcomes.sum() == 4
+    assert outcomes["Fee schedule unknown"] == 0
+    proxy = next(t for t in tables if "Resolved windows" in t.columns).set_index("Regime")
+    assert proxy.loc["single-price", "Resolved windows"] == 3
+    assert proxy.loc["single-price", "Binance disagrees"] == 1
+
+
+def test_app_run_shows_the_coverage_of_the_range_and_warns_when_it_is_low(monkeypatch, tmp_path):
+    build_synthetic_cache(tmp_path)
+    at = open_app(monkeypatch, tmp_path)
+    set_fixture_range(at)
+
+    run_button(at).click().run()
+
+    assert not at.exception
+    captions = texts(at.caption)
+    assert any("4 of the 288 windows in the range are stored (1.4%)" in t for t in captions)
+    assert any("284 are missing" in text for text in captions)
+    assert any("Every stored window lands in exactly one row" in text for text in captions)
+    assert any("sync this range first" in text for text in texts(at.warning))
+
+
+def test_app_run_offers_one_breakdown_tab_per_dimension(monkeypatch, tmp_path):
+    build_synthetic_cache(tmp_path)
+    at = open_app(monkeypatch, tmp_path)
+    set_fixture_range(at)
+
+    run_button(at).click().run()
+
+    labels = [tab.label for tab in at.tabs]
+    assert labels == [
+        "Timeframes", "Level kind", "Session", "Hour (NY)", "Weekday (NY)",
+        "Regime", "Fee regime", "Entry price", "Signal", "SMT cycle",
+    ]  # fmt: skip
+    assert any("about 1 in 20" in text for text in texts(at.caption))
+
+
+def test_app_run_draws_the_equity_curve_and_the_trade_drilldown(monkeypatch, tmp_path):
+    build_synthetic_cache(tmp_path)
+    at = open_app(monkeypatch, tmp_path)
+    set_fixture_range(at)
+
+    run_button(at).click().run()
+
+    assert not at.exception
+    assert len(at.get("plotly_chart")) == 2
+    assert any("PO3 81" in text for text in texts(at.caption))
+    assert len(widget(at.selectbox, "Trade").options) == 3
+    assert [button.label for button in at.get("download_button")] == ["Download trades (CSV)"]
+
+
+def test_app_drilldown_follows_the_chosen_trade_and_timeframe(monkeypatch, tmp_path):
+    build_synthetic_cache(tmp_path)
+    at = open_app(monkeypatch, tmp_path)
+    set_fixture_range(at)
+    widget(at.sidebar.multiselect, "Timeframes").set_value(["1m", "5m"])
+    run_button(at).click().run()
+
+    widget(at.selectbox, "Trade").select_index(1)
+    at.run()
+    widget(at.selectbox, "Timeframe for the bands").select("1m")
+    at.run()
+
+    assert not at.exception
+    assert len(at.get("plotly_chart")) == 2
+    assert any("1m grid" in text for text in texts(at.caption))
+
+
+def test_app_timeframes_are_limited_to_the_market_duration(monkeypatch, tmp_path):
+    at = open_app(monkeypatch, tmp_path)
+    assert widget(at.sidebar.multiselect, "Timeframes").options == ["1m", "3m", "5m"]
+
+    widget(at.sidebar.selectbox, "Duration").select("15m")
+    at.run()
+    assert widget(at.sidebar.multiselect, "Timeframes").options == ["1m", "3m", "5m", "15m"]
+
+    widget(at.sidebar.selectbox, "Duration").select("1h")
+    at.run()
+    assert widget(at.sidebar.multiselect, "Timeframes").options == list(TF_SECONDS)
+    assert not at.exception
+
+
+def run_intrabar_fixture(monkeypatch, tmp_path) -> AppTest:
+    build_synthetic_cache(tmp_path, intrabar=True)
+    at = open_app(monkeypatch, tmp_path)
+    set_fixture_range(at)
+    widget(at.sidebar.radio, "Decision mode").set_value("intrabar")
+    at.run()
+    run_button(at).click().run()
+    return at
+
+
+def trades_table(at: AppTest) -> pd.DataFrame:
+    return next(frame.value for frame in at.dataframe if "Fill delay (s)" in frame.value.columns)
+
+
+def test_app_decision_mode_radio_shows_the_minute_input_only_for_intrabar(monkeypatch, tmp_path):
+    at = open_app(monkeypatch, tmp_path)
+    mode = widget(at.sidebar.radio, "Decision mode")
+    assert mode.options == ["After close", "Intrabar"]
+    assert mode.value == "after_close"
+    assert not [n for n in at.sidebar.number_input if n.label == MINUTE_LABEL]
+
+    mode.set_value("intrabar")
+    at.run()
+    minute = widget(at.sidebar.number_input, MINUTE_LABEL)
+    assert (minute.min, minute.max, minute.value) == (1, 4, 2)
+
+    widget(at.sidebar.radio, "Decision mode").set_value("after_close")
+    at.run()
+    assert not [n for n in at.sidebar.number_input if n.label == MINUTE_LABEL]
+    assert not at.exception
+
+
+@pytest.mark.parametrize(
+    "duration, last, default", [("5m", 4, 2), ("15m", 14, 7), ("1h", 59, 30)]
+)
+def test_app_minute_input_is_bounded_by_the_window_and_defaults_to_half_of_it(
+    monkeypatch, tmp_path, duration, last, default
+):
+    at = open_app(monkeypatch, tmp_path)
+    widget(at.sidebar.selectbox, "Duration").select(duration)
+    widget(at.sidebar.radio, "Decision mode").set_value("intrabar")
+
+    at.run()
+
+    minute = widget(at.sidebar.number_input, MINUTE_LABEL)
+    assert (minute.min, minute.max, minute.value) == (1, last, default)
+    assert not at.exception
+
+
+def test_app_trades_table_shows_minute_and_fill_delay_after_close(monkeypatch, tmp_path):
+    build_synthetic_cache(tmp_path)
+    at = open_app(monkeypatch, tmp_path)
+    set_fixture_range(at)
+
+    run_button(at).click().run()
+
+    assert not at.exception
+    table = trades_table(at)
+    assert table["Minute"].tolist() == [0, 0, 0]
+    assert table["Fill delay (s)"].tolist() == [30, 10, 20]  # next_quote: after the decision
+    assert table["Entry"].tolist() == pytest.approx([0.91, 0.51, 0.91])
+    assert "SMT cycles" not in table.columns
+    assert "Overlap" not in table.columns
+    assert not any(text.startswith("Entry prices are approximate") for text in texts(at.info))
+
+
+def test_app_intrabar_run_bets_at_the_decision_minute_on_the_next_quote_after_it(
+    monkeypatch, tmp_path
+):
+    at = run_intrabar_fixture(monkeypatch, tmp_path)
+
+    assert not at.exception
+    assert metrics(at)["In-sample n"] == "3"
+    table = trades_table(at)
+    assert table["Minute"].tolist() == [2, 2, 2]
+    assert table["Fill delay (s)"].tolist() == [30, 10, 10]
+    assert table["Entry"].tolist() == pytest.approx([0.91, 0.51, 0.91])
+    assert any("intrabar" in text for text in texts(at.caption))
+
+
+def test_app_intrabar_next_quote_run_uses_no_stale_quote(monkeypatch, tmp_path):
+    at = run_intrabar_fixture(monkeypatch, tmp_path)
+
+    # the quotes come after the decision, so none is stale: no approximation note
+    assert not any(text.startswith("Entry prices are approximate") for text in texts(at.info))
+
+
+def test_app_intrabar_drilldown_draws_a_vertical_line_at_the_decision_minute(
+    monkeypatch, tmp_path
+):
+    at = run_intrabar_fixture(monkeypatch, tmp_path)
+
+    assert not at.exception
+    figure = json.loads(at.get("plotly_chart")[1].proto.spec)
+    lines = [
+        pd.Timestamp(shape["x0"])
+        for shape in figure["layout"]["shapes"]
+        if shape["type"] == "line" and shape["x0"] == shape["x1"]
+    ]
+    assert pd.Timestamp(START_TS + WIN_OFFSET + 120, unit="s") in lines
+    assert any("Signal bar opened 14:45 UTC" in text for text in texts(at.caption))
+
+
+# --- signals B (SMT) and C (confluence) -----------------------------------------------------
+
+SMT_WIDGETS = {
+    "multiselect": ["SMT timeframes", "SMT cycles"],
+    "selectbox": ["SMT rule", "SMT state"],
+    "number_input": ["Minimum correlates", "Tolerance (%)"],
+}
+MID_WIDGETS = {
+    "multiselect": ["Timeframes", "Band kinds"],
+    "selectbox": ["Rule", "Touch", "Close rule", "Direction", "PO3 number"],
+}
+K_LABEL = "Look-back K (windows)"
+
+
+def labels(elements) -> list[str]:
+    return [element.label for element in elements]
+
+
+def shows(at: AppTest, widgets: dict[str, list[str]]) -> bool:
+    return all(
+        set(names) <= set(labels(getattr(at.sidebar, kind))) for kind, names in widgets.items()
+    )
+
+
+def choose_signal(at: AppTest, signal: str, cycles=("30M",)) -> AppTest:
+    # the cycles are picked once the signal's SMT section is there: the fixture builds one SMT
+    widget(at.sidebar.radio, "Signal").set_value(signal)
+    at.run()
+    widget(at.sidebar.multiselect, "SMT cycles").set_value(list(cycles))
+    at.run()
+    return at
+
+
+def run_smt_fixture(monkeypatch, tmp_path, signal: str = "smt") -> AppTest:
+    build_synthetic_cache(tmp_path, correlates=True)
+    at = open_app(monkeypatch, tmp_path)
+    set_fixture_range(at)
+    choose_signal(at, signal)
+    run_button(at).click().run()
+    return at
+
+
+def add_windows_that_repeat_the_smt(cache_dir: Path, count: int) -> None:
+    """Flat candles and quoted markets for the count windows after the LOSS one.
+
+    The bear SMT of the LOSS window keeps forming until 15:30Z, so these windows bet on the
+    same SMT line again. Each is quoted at an even price 30 s before and 30 s after its open,
+    so it is priced under the last and the next quote alike.
+    """
+    t0s = [START_TS + LOSS_OFFSET + 300 * i for i in range(1, count + 1)]
+    for path in sorted((cache_dir / "binance").glob("*/*.parquet")):
+        frame = pd.read_parquet(path)
+        flat = pd.DataFrame({"ts": range(int(frame["ts"].iloc[-1]) + 60, t0s[-1], 60)})
+        for column in ("open", "high", "low", "close"):
+            flat[column] = frame["close"].iloc[-1]
+        flat["volume"] = 1.0
+        pd.concat([frame, flat], ignore_index=True).to_parquet(path, index=False)
+
+    markets = markets_frame([synthetic_market(t0, outcome=0) for t0 in t0s])
+    stored_markets = load_markets(cache_dir, "btc", "5m")
+    save_markets(cache_dir, "btc", "5m", pd.concat([stored_markets, markets], ignore_index=True))
+    quotes = prices_frame(
+        [(slug_for("btc", "5m", t0), t0 + delta, 0.5) for t0 in t0s for delta in (-30, 30)]
+    )
+    stored_prices = load_prices(cache_dir, "btc", "5m")
+    save_prices(cache_dir, "btc", "5m", pd.concat([stored_prices, quotes], ignore_index=True))
+
+
+def skip_outcomes(at: AppTest) -> pd.Series:
+    tables = [frame.value for frame in at.dataframe]
+    return next(t for t in tables if "Outcome" in t.columns).set_index("Outcome")["Windows"]
+
+
+def smt_lines(at: AppTest) -> list[tuple]:
+    # (x1, y1, x2, y2) of every line the drill-down figure draws on the price axes
+    figure = json.loads(at.get("plotly_chart")[1].proto.spec)
+    return [
+        (pd.Timestamp(shape["x0"]), shape["y0"], pd.Timestamp(shape["x1"]), shape["y1"])
+        for shape in figure["layout"]["shapes"]
+        if shape["type"] == "line" and shape["xref"] == "x" and shape["yref"] == "y"
+    ]
+
+
+EXPECTED_SMT_LINE = (
+    pd.Timestamp(SMT_LINE[0], unit="s"),
+    SMT_LINE[1],
+    pd.Timestamp(SMT_LINE[2], unit="s"),
+    SMT_LINE[3],
+)
+
+
+@pytest.mark.parametrize(
+    "signal, mid, smt, k",
+    [("mid", True, False, False), ("smt", False, True, False), ("confluence", True, True, True)],
+)
+def test_app_signal_radio_shows_the_sections_of_the_chosen_signal(
+    monkeypatch, tmp_path, signal, mid, smt, k
+):
+    at = open_app(monkeypatch, tmp_path)
+    radio = widget(at.sidebar.radio, "Signal")
+    assert radio.options == ["Mid reaction", "SMT", "Confluence"]
+    assert radio.value == "mid"
+
+    radio.set_value(signal)
+    at.run()
+
+    assert not at.exception
+    assert shows(at, MID_WIDGETS) is mid
+    assert shows(at, SMT_WIDGETS) is smt
+    assert ("SMT" in labels(at.sidebar.expander)) is smt
+    assert (K_LABEL in labels(at.sidebar.number_input)) is k
+    assert run_button(at).disabled is False
+
+
+def test_app_smt_section_starts_on_the_indicator_defaults(monkeypatch, tmp_path):
+    at = open_app(monkeypatch, tmp_path)
+    widget(at.sidebar.radio, "Signal").set_value("confluence")
+
+    at.run()
+
+    sidebar = at.sidebar
+    assert widget(sidebar.multiselect, "SMT timeframes").value == ["5m"]
+    cycles = widget(sidebar.multiselect, "SMT cycles")
+    assert cycles.value == DEFAULT_SMT_CYCLES
+    assert cycles.options == [*DEFAULT_SMT_CYCLES, "M", "Q", "Y"]
+    assert widget(sidebar.selectbox, "SMT rule").value == "any"
+    state = widget(sidebar.selectbox, "SMT state")
+    assert (state.value, state.options) == (
+        "forming",
+        [
+            "New (line created this step)",
+            "Forming (current window)",
+            "Carried over (protected, still on chart)",
+            "Any SMT on chart (forming or carried)",
+        ],
+    )
+    assert "Carried over: one from an earlier window, protected" in state.help
+    correlates = widget(sidebar.number_input, "Minimum correlates")
+    assert (correlates.min, correlates.max, correlates.value) == (1, 3, 1)
+    tolerance = widget(sidebar.number_input, "Tolerance (%)")
+    assert (tolerance.min, tolerance.value) == (0.0, 0.0)
+    look_back = widget(sidebar.number_input, K_LABEL)
+    assert (look_back.min, look_back.value) == (0, 0)
+    assert not at.exception
+
+
+@pytest.mark.parametrize(
+    "mode, read",
+    [
+        ("after_close", "at its last closed bar"),
+        ("intrabar", "on its bar still forming at each minute"),
+    ],
+)
+def test_app_timeframe_help_says_how_the_mode_reads_a_bar(monkeypatch, tmp_path, mode, read):
+    at = open_app(monkeypatch, tmp_path)
+    widget(at.sidebar.radio, "Decision mode").set_value(mode)
+    widget(at.sidebar.radio, "Signal").set_value("confluence")
+
+    at.run()
+
+    assert not at.exception
+    assert widget(at.sidebar.multiselect, "Timeframes").help == (
+        f"Only timeframes up to the market duration. Each is read {read}."
+    )
+    assert widget(at.sidebar.multiselect, "SMT timeframes").help == (
+        "The timeframes the SMT is read on, apart from the Indicator timeframes. "
+        f"Only timeframes up to the market duration, each {read}."
+    )
+
+
+@pytest.mark.parametrize("asset, symbols", [("btc", 4), ("eth", 3)])
+def test_app_smt_cycles_help_warns_of_the_long_warmup_of_month_quarter_and_year(
+    monkeypatch, tmp_path, asset, symbols
+):
+    at = open_app(monkeypatch, tmp_path)
+    widget(at.sidebar.radio, "Signal").set_value("smt")
+    widget(at.sidebar.selectbox, "Asset").select(asset)
+
+    at.run()
+
+    assert widget(at.sidebar.multiselect, "SMT cycles").help.endswith(
+        "Month, Quarter and Year need a long warm-up (about 2x the cycle, plus a day) of 1m data "
+        f"for {symbols} symbols; the first run downloads it."
+    )
+
+
+def test_app_minimum_correlates_are_bounded_by_the_assets_correlates(monkeypatch, tmp_path):
+    at = open_app(monkeypatch, tmp_path)
+    widget(at.sidebar.radio, "Signal").set_value("smt")
+    widget(at.sidebar.selectbox, "Asset").select("eth")
+
+    at.run()
+
+    correlates = widget(at.sidebar.number_input, "Minimum correlates")
+    assert (correlates.min, correlates.max, correlates.value) == (1, 2, 1)
+    assert not at.exception
+
+
+def test_app_smt_at_least_rule_asks_for_n_up_to_the_smt_timeframes(monkeypatch, tmp_path):
+    at = open_app(monkeypatch, tmp_path)
+    widget(at.sidebar.radio, "Signal").set_value("smt")
+    at.run()
+    assert not [n for n in at.sidebar.number_input if n.label.startswith("SMT N ")]
+
+    widget(at.sidebar.multiselect, "SMT timeframes").set_value(["1m", "3m", "5m"])
+    widget(at.sidebar.selectbox, "SMT rule").select("atleast")
+    at.run()
+
+    n = widget(at.sidebar.number_input, "SMT N (timeframes that must fire)")
+    assert (n.min, n.max, n.value) == (1, 3, 2)
+    assert not at.exception
+
+
+def test_app_smt_section_names_the_cycles_that_run_on_none_of_the_timeframes(
+    monkeypatch, tmp_path
+):
+    at = open_app(monkeypatch, tmp_path)
+    widget(at.sidebar.radio, "Signal").set_value("smt")
+    note = "Cycles that run on none of the selected timeframes and never fire: 3M."
+
+    at.run()
+    assert note in texts(at.sidebar.caption)  # the default 3M does not run on the default 5m
+
+    widget(at.sidebar.multiselect, "SMT cycles").set_value(["10M", "30M"])
+    at.run()
+    assert not any("never fire" in text for text in texts(at.sidebar.caption))
+
+    widget(at.sidebar.multiselect, "SMT cycles").set_value(["3M", "30M"])
+    at.run()
+    assert note in texts(at.sidebar.caption)
+
+    widget(at.sidebar.multiselect, "SMT timeframes").set_value(["1m", "5m"])
+    at.run()
+    assert not any("never fire" in text for text in texts(at.sidebar.caption))
+
+
+def test_app_run_is_disabled_without_an_smt_cycle(monkeypatch, tmp_path):
+    at = open_app(monkeypatch, tmp_path)
+    widget(at.sidebar.radio, "Signal").set_value("smt")
+    at.run()
+
+    widget(at.sidebar.multiselect, "SMT cycles").set_value([])
+    at.run()
+
+    assert run_button(at).disabled is True
+    assert any("at least one SMT cycle" in text for text in texts(at.sidebar.error))
+
+
+def test_app_smt_run_renders_its_tiles(monkeypatch, tmp_path):
+    settings = fixture_form(tmp_path, correlates=True, signal="smt")
+    expected = split_summary(run_backtest(settings, tmp_path).bets)
+    at = open_app(monkeypatch, tmp_path)
+    set_fixture_range(at)
+    choose_signal(at, "smt")
+
+    run_button(at).click().run()
+
+    assert not at.exception
+    shown = metrics(at)
+    assert shown["In-sample n"] == str(expected["in_sample"]["n"]) == "1"
+    assert shown["In-sample win rate"] == "0.0%"
+    assert shown["Holdout n"] == "0"
+    assert any("signal: SMT" in text for text in texts(at.caption))
+    table = trades_table(at)
+    assert (table["Side"].tolist(), table["Timeframes"].tolist()) == (["Down"], ["5m"])
+    assert not any("already triggered a bet" in text for text in texts(at.warning))
+    assert INDEPENDENT_HEADING not in texts(at.subheader)
+    assert not any("(independent)" in label for label in shown)
+    assert CONFLICT_NOTE not in texts(at.caption)  # no window had its signals disagree
+
+
+def test_app_confluence_run_bets_where_the_mid_reaction_and_the_smt_agree(monkeypatch, tmp_path):
+    at = run_smt_fixture(monkeypatch, tmp_path, signal="confluence")
+
+    assert not at.exception
+    assert metrics(at)["In-sample n"] == "1"
+    table = trades_table(at)
+    assert (table["Timeframes"].tolist(), table["Level"].tolist()) == (["A:5m|B:5m"], ["RHRL"])
+    assert any("signal: Confluence" in text for text in texts(at.caption))
+    assert CONFLUENCE_CONFLICT_NOTE not in texts(at.caption)
+
+
+@pytest.mark.parametrize("repeats", [1, 2])
+def test_app_warns_when_bets_come_from_an_smt_that_already_triggered_one(
+    monkeypatch, tmp_path, repeats
+):
+    settings = fixture_form(tmp_path, correlates=True, signal="smt")
+    add_windows_that_repeat_the_smt(tmp_path, repeats)
+    at = open_app(monkeypatch, tmp_path)
+    set_fixture_range(at)
+    choose_signal(at, "smt")
+
+    run_button(at).click().run()
+
+    assert not at.exception
+    shown = metrics(at)
+    assert shown["In-sample n"] == str(1 + repeats)
+    assert OVERLAP_NOTES[repeats] in texts(at.warning)
+    # the repeats win (their windows resolve Down), while the line's first bet lost
+    assert shown["In-sample win rate"] == f"{repeats / (1 + repeats) * 100:.1f}%"
+    notes = main_notes(at)
+    assert notes[notes.index(OVERLAP_NOTES[repeats]) + 1] == INDEPENDENT_HEADING
+    first = run_backtest(settings, tmp_path).bets.iloc[0]
+    assert {label: value for label, value in shown.items() if "(independent)" in label} == {
+        "In-sample n (independent)": "1",
+        "In-sample win rate (independent)": "0.0%",
+        "In-sample break-even (independent)": f"{(first['entry'] + first['fee_ps']) * 100:.1f}%",
+        "In-sample p-value (independent)": "1.000",
+        "Holdout n (independent)": "0",
+        "Holdout win rate (independent)": "n/a",
+        "Holdout break-even (independent)": "n/a",
+        "Holdout p-value (independent)": "n/a",
+    }
+    table = trades_table(at)
+    assert table["SMT cycles"].tolist() == ["30M"] * (1 + repeats)
+    assert table["Overlap"].tolist() == ["", *["yes"] * repeats]
+
+
+def test_app_trades_table_of_an_smt_run_shows_the_smt_cycles_and_a_blank_overlap(
+    monkeypatch, tmp_path
+):
+    at = run_smt_fixture(monkeypatch, tmp_path)
+
+    table = trades_table(at)
+    assert table["SMT cycles"].tolist() == ["30M"]
+    assert table["Overlap"].tolist() == [""]
+    assert list(table.columns).index("Overlap") == list(table.columns).index("SMT cycles") + 1
+    assert "Level" not in table.columns and "Mid" not in table.columns  # SMT bets have none
+
+
+def test_app_level_kind_tab_explains_that_smt_bets_carry_no_level(monkeypatch, tmp_path):
+    at = run_smt_fixture(monkeypatch, tmp_path)
+
+    def captions_of(tab_label):
+        tab = next(tab for tab in at.tabs if tab.label == tab_label)
+        return texts(tab.caption)
+
+    assert captions_of("Level kind") == [NO_LEVEL_NOTE]
+    assert captions_of("Timeframes") == []  # the other tabs have a table
+
+    at.radio(key="breakdown_sample").set_value("Holdout")
+    at.run()
+
+    assert captions_of("Level kind") == ["No bets in this sample."]
+    assert captions_of("Timeframes") == ["No bets in this sample."]
+
+
+def test_app_level_kind_tab_of_a_mid_run_shows_its_table(monkeypatch, tmp_path):
+    build_synthetic_cache(tmp_path)
+    at = open_app(monkeypatch, tmp_path)
+    set_fixture_range(at)
+
+    run_button(at).click().run()
+
+    tab = next(tab for tab in at.tabs if tab.label == "Level kind")
+    assert texts(tab.caption) == []
+    assert len(tab.dataframe) == 1
+
+
+def test_app_smt_drilldown_draws_the_smt_line_from_the_bet(monkeypatch, tmp_path):
+    at = run_smt_fixture(monkeypatch, tmp_path)
+
+    assert not at.exception
+    assert smt_lines(at) == [EXPECTED_SMT_LINE]
+    figure = json.loads(at.get("plotly_chart")[1].proto.spec)
+    assert "SMT 30M" in [note["text"] for note in figure["layout"]["annotations"]]
+    assert any("5m grid" in text for text in texts(at.caption))
+
+
+def test_app_confluence_drilldown_draws_the_grid_of_a_and_the_smt_line(monkeypatch, tmp_path):
+    at = run_smt_fixture(monkeypatch, tmp_path, signal="confluence")
+
+    assert not at.exception
+    assert widget(at.selectbox, "Timeframe for the bands").value == "5m"
+    assert smt_lines(at) == [EXPECTED_SMT_LINE]
+    assert any("PO3 81" in text for text in texts(at.caption))
+    assert any("level the backtest reacted to" in text for text in texts(at.caption))
+
+
+def test_app_mid_drilldown_draws_no_smt_line(monkeypatch, tmp_path):
+    build_synthetic_cache(tmp_path)
+    at = open_app(monkeypatch, tmp_path)
+    set_fixture_range(at)
+
+    run_button(at).click().run()
+
+    assert smt_lines(at) == []
+
+
+@pytest.mark.parametrize(
+    "signal, smt_tfs, offered, chosen",
+    [
+        ("smt", ["1m"], ["1m"], "1m"),  # not one of the indicator timeframes
+        ("smt", ["1m", "5m"], ["1m", "5m"], "5m"),
+        ("confluence", ["1m", "5m"], ["5m"], "5m"),  # the grid is the indicator's
+    ],
+)
+def test_app_drilldown_starts_on_the_largest_fired_timeframe_of_the_grids_side(
+    monkeypatch, tmp_path, signal, smt_tfs, offered, chosen
+):
+    build_synthetic_cache(tmp_path, correlates=True)
+    at = open_app(monkeypatch, tmp_path)
+    set_fixture_range(at)
+    choose_signal(at, signal)
+    widget(at.sidebar.multiselect, "SMT timeframes").set_value(smt_tfs)
+    at.run()
+
+    run_button(at).click().run()
+
+    assert not at.exception
+    timeframe = widget(at.selectbox, "Timeframe for the bands")
+    assert (timeframe.options, timeframe.value) == (offered, chosen)
+    assert len(smt_lines(at)) == 1  # on 1m alone the line ends a candle later than on 5m
+
+
+def test_app_smt_run_counts_the_windows_where_bull_and_bear_smts_stand_at_once(
+    monkeypatch, tmp_path
+):
+    build_synthetic_cache(tmp_path, correlates=True)
+    path = one_minute_path(tmp_path, "ETHUSDT")
+    eth = pd.read_parquet(path)
+    eth["high"] = eth["open"]
+    eth.loc[eth["ts"] == START_TS - 600, ["high", "low"]] = [3310.0, 3290.0]
+    eth.to_parquet(path, index=False)
+    at = open_app(monkeypatch, tmp_path)
+    set_fixture_range(at)
+    choose_signal(at, "smt")
+
+    run_button(at).click().run()
+
+    assert not at.exception
+    assert skip_outcomes(at)["Signals disagree"] == 2
+    assert CONFLICT_NOTE in texts(at.caption)
+
+
+def test_app_confluence_run_words_the_conflict_note_for_a_and_b(monkeypatch, tmp_path):
+    build_synthetic_cache(tmp_path, correlates=True)
+    at = open_app(monkeypatch, tmp_path)
+    set_fixture_range(at)
+    choose_signal(at, "confluence")
+    widget(at.sidebar.selectbox, "Direction").select("continuation")  # A turns against B
+    at.run()
+
+    run_button(at).click().run()
+
+    assert not at.exception
+    assert skip_outcomes(at)["Signals disagree"] == 1
+    assert CONFLUENCE_CONFLICT_NOTE in texts(at.caption)
+    assert CONFLICT_NOTE not in texts(at.caption)
+
+
+def test_app_mid_run_lists_the_signals_disagree_row_without_the_smt_note(monkeypatch, tmp_path):
+    build_synthetic_cache(tmp_path)
+    at = open_app(monkeypatch, tmp_path)
+    set_fixture_range(at)
+
+    run_button(at).click().run()
+
+    assert skip_outcomes(at)["Signals disagree"] == 0
+    assert CONFLICT_NOTE not in texts(at.caption)
+    assert CONFLUENCE_CONFLICT_NOTE not in texts(at.caption)
+
+
+def test_app_signal_radio_warns_that_hidden_sections_reset(monkeypatch, tmp_path):
+    at = open_app(monkeypatch, tmp_path)
+
+    help_text = widget(at.sidebar.radio, "Signal").help
+
+    assert "Settings of a hidden section reset to their defaults when you switch signals." in (
+        help_text
+    )
+
+
+@pytest.mark.parametrize("signal", ["mid", "smt", "confluence"])
+def test_app_intrabar_is_selectable_for_every_signal(monkeypatch, tmp_path, signal):
+    at = open_app(monkeypatch, tmp_path)
+    widget(at.sidebar.radio, "Decision mode").set_value("intrabar")
+    widget(at.sidebar.radio, "Signal").set_value(signal)
+
+    at.run()
+
+    assert not at.exception
+    assert run_button(at).disabled is False
+    assert texts(at.sidebar.error) == []
+    assert not any("mid signal only" in text for text in texts(at.sidebar.caption))
+    assert shows(at, SMT_WIDGETS) is (signal != "mid")
+
+
+def test_app_hides_the_confluence_look_back_in_intrabar_mode(monkeypatch, tmp_path):
+    at = open_app(monkeypatch, tmp_path)
+    widget(at.sidebar.radio, "Signal").set_value("confluence")
+    at.run()
+    assert K_LABEL in labels(at.sidebar.number_input)
+    assert CONFLUENCE_INTRABAR_NOTE not in texts(at.sidebar.caption)
+
+    widget(at.sidebar.radio, "Decision mode").set_value("intrabar")
+    at.run()
+    assert K_LABEL not in labels(at.sidebar.number_input)
+    assert CONFLUENCE_INTRABAR_NOTE in texts(at.sidebar.caption)
+    assert run_button(at).disabled is False
+
+    widget(at.sidebar.radio, "Decision mode").set_value("after_close")
+    at.run()
+    assert K_LABEL in labels(at.sidebar.number_input)
+    assert not at.exception
+
+
+def test_app_intrabar_smt_run_bets_at_the_first_minute_the_smt_forms(monkeypatch, tmp_path):
+    build_synthetic_cache(tmp_path, intrabar=True, correlates=True)
+    at = open_app(monkeypatch, tmp_path)
+    set_fixture_range(at)
+    widget(at.sidebar.radio, "Decision mode").set_value("intrabar")
+    choose_signal(at, "smt")
+
+    run_button(at).click().run()
+
+    assert not at.exception
+    assert metrics(at)["In-sample n"] == "1"
+    table = trades_table(at)
+    assert (table["Minute"].tolist(), table["Side"].tolist()) == ([1], ["Down"])
+    # next_quote: the +130 s point, 70 s after the decision at minute 1
+    assert (table["SMT cycles"].tolist(), table["Fill delay (s)"].tolist()) == (["30M"], [70])
+    assert any("decided intrabar, up to minute 2" in text for text in texts(at.caption))
+    assert len(smt_lines(at)) == 1
+
+
+def test_app_intrabar_confluence_run_bets_where_a_and_b_agree(monkeypatch, tmp_path):
+    build_synthetic_cache(tmp_path, intrabar=True, correlates=True)
+    at = open_app(monkeypatch, tmp_path)
+    set_fixture_range(at)
+    widget(at.sidebar.radio, "Decision mode").set_value("intrabar")
+    choose_signal(at, "confluence")
+
+    run_button(at).click().run()
+
+    assert not at.exception
+    table = trades_table(at)
+    assert (table["Minute"].tolist(), table["Timeframes"].tolist()) == ([2], ["A:5m|B:5m"])
+    assert any("A and B at the same minute" in text for text in texts(at.caption))
+
+
+def test_app_run_is_disabled_for_an_empty_date_range(monkeypatch, tmp_path):
+    at = open_app(monkeypatch, tmp_path)
+    start = widget(at.sidebar.date_input, "Start date (UTC)").value
+
+    widget(at.sidebar.date_input, "End date (UTC, exclusive)").set_value(start)
+    at.run()
+
+    assert run_button(at).disabled is True
+    assert at.sidebar.button(key="sync").disabled is True
+    assert any("end date" in text.lower() for text in texts(at.sidebar.error))
+
+
+def test_app_run_is_disabled_without_a_timeframe(monkeypatch, tmp_path):
+    at = open_app(monkeypatch, tmp_path)
+
+    widget(at.sidebar.multiselect, "Timeframes").set_value([])
+    at.run()
+
+    assert run_button(at).disabled is True
+    assert any("at least one timeframe" in text.lower() for text in texts(at.sidebar.error))
+
+
+def test_app_sync_runs_both_syncs_for_the_range_and_shows_the_report(monkeypatch, tmp_path):
+    calls = []
+
+    def fake_polymarket(asset, duration, start_ts, end_ts, cache_dir, client, progress):
+        calls.append(("polymarket", asset, duration, start_ts, end_ts, cache_dir))
+        progress(4, 8)
+        progress(8, 8)
+        return SyncReport(fetched=7, skipped_existing=2, missing=1, unresolved=3)
+
+    def fake_binance(asset, start_ts, end_ts, cache_dir):
+        calls.append(("binance", asset, start_ts, end_ts, cache_dir))
+        return {"BTCUSDT": 1440, "ETHUSDT": 1440}
+
+    monkeypatch.setattr("po3bt.data.sync.sync_polymarket", fake_polymarket)
+    monkeypatch.setattr("po3bt.data.sync.sync_binance", fake_binance)
+    at = open_app(monkeypatch, tmp_path)
+    set_fixture_range(at)
+    assert any("tens of minutes" in text for text in texts(at.sidebar.caption))
+
+    at.sidebar.button(key="sync").click().run()
+
+    start, end = utc_ts(FIXTURE_DAY), utc_ts(FIXTURE_DAY + timedelta(days=1))
+    assert not at.exception
+    assert calls == [
+        ("polymarket", "btc", "5m", start, end, tmp_path),
+        ("binance", "btc", start, end, tmp_path),
+    ]
+    report = at.table[0].value.iloc[0]
+    assert (report["fetched"], report["skipped_existing"], report["missing"]) == (7, 2, 1)
+    assert report["unresolved"] == 3
+    assert (report["failed"], report["fee_unknown"], report["fee_suspect"]) == (0, 0, 0)
+    assert any("BTCUSDT 1,440" in text for text in texts(at.caption))
+    assert [(bar.value, bar.text) for bar in at.progress] == [
+        (100, "Polymarket: fetched 8/8 slugs")
+    ]
+    assert not at.warning
+
+
+def test_app_sync_fills_the_bar_when_nothing_is_left_to_fetch(monkeypatch, tmp_path):
+    def fake_polymarket(asset, duration, start_ts, end_ts, cache_dir, client, progress):
+        progress(0, 0)
+        return SyncReport(fetched=0, skipped_existing=288, missing=0, unresolved=0)
+
+    monkeypatch.setattr("po3bt.data.sync.sync_polymarket", fake_polymarket)
+    monkeypatch.setattr("po3bt.data.sync.sync_binance", lambda *args: {"BTCUSDT": 1440})
+    at = open_app(monkeypatch, tmp_path)
+
+    at.sidebar.button(key="sync").click().run()
+
+    assert not at.exception
+    assert [(bar.value, bar.text) for bar in at.progress] == [
+        (100, "Polymarket: fetched 0/0 slugs")
+    ]
+
+
+def fake_syncs(monkeypatch, report):
+    monkeypatch.setattr("po3bt.data.sync.sync_polymarket", lambda *args, **kwargs: report)
+    monkeypatch.setattr("po3bt.data.sync.sync_binance", lambda *args: {"BTCUSDT": 1440})
+
+
+def test_app_sync_warns_when_fees_are_unknown_or_suspect(monkeypatch, tmp_path):
+    fake_syncs(
+        monkeypatch,
+        SyncReport(fetched=9, skipped_existing=0, missing=0, unresolved=0, fee_unknown=2,
+                   fee_suspect=1),
+    )  # fmt: skip
+    at = open_app(monkeypatch, tmp_path)
+
+    at.sidebar.button(key="sync").click().run()
+
+    assert not at.exception
+    [warning] = texts(at.warning)
+    assert "2 markets charge fees but have no usable feeSchedule" in warning
+    assert "1 markets are marked fee-free" in warning
+
+
+def test_app_sync_clears_the_results_of_the_last_run(monkeypatch, tmp_path):
+    build_synthetic_cache(tmp_path)
+    fake_syncs(monkeypatch, SyncReport(fetched=4, skipped_existing=0, missing=0, unresolved=0))
+    at = open_app(monkeypatch, tmp_path)
+    set_fixture_range(at)
+    run_button(at).click().run()
+    assert metrics(at)["In-sample n"] == "3"
+
+    at.sidebar.button(key="sync").click().run()
+
+    assert not at.exception
+    assert not at.metric
+    assert any("press Run" in text for text in texts(at.info))
+
+
+def test_app_sync_failure_is_reported_and_keeps_the_app_alive(monkeypatch, tmp_path):
+    def failing_polymarket(*args, **kwargs):
+        raise FetchError("429 Too Many Requests")
+
+    monkeypatch.setattr("po3bt.data.sync.sync_polymarket", failing_polymarket)
+    build_synthetic_cache(tmp_path)
+    at = open_app(monkeypatch, tmp_path)
+    set_fixture_range(at)
+    run_button(at).click().run()
+
+    at.sidebar.button(key="sync").click().run()
+
+    assert not at.exception
+    assert any("429 Too Many Requests" in text for text in texts(at.error))
+    assert metrics(at)["In-sample n"] == "3"  # a failed sync keeps the last results

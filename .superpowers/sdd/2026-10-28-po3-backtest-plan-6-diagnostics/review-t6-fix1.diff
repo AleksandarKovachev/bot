@@ -1,0 +1,988 @@
+# Review package: snapshot t6-fix1-base..t6-fix1-head
+
+## Stat
+ src/po3bt/search/spec.py | 8 ++++++--
+ 1 file changed, 6 insertions(+), 2 deletions(-)
+ src/po3bt/search/space.py | 22 ++++++++++++++++------
+ 1 file changed, 16 insertions(+), 6 deletions(-)
+ src/po3bt/search/evaluate.py | 11 +++--------
+ 1 file changed, 3 insertions(+), 8 deletions(-)
+ src/po3bt/search/report.py | 101 +++++++++++++++++++++++++++++++++++++++++++++++++++++++++--------------------------------------------
+ 1 file changed, 57 insertions(+), 44 deletions(-)
+ src/po3bt/search/job.py | 3 ++-
+ 1 file changed, 2 insertions(+), 1 deletion(-)
+ tests/search/test_finder_space.py | 17 +++++++++++++++--
+ 1 file changed, 15 insertions(+), 2 deletions(-)
+ tests/search/test_finder_report.py | 58 +++++++++++++++++++++++++++++++++++++++++++++++-----------
+ 1 file changed, 47 insertions(+), 11 deletions(-)
+ tests/search/test_finder_cli.py | 25 +++++++++++++++++++++++++
+ 1 file changed, 25 insertions(+)
+
+## Diff
+diff --git a/src/po3bt/search/spec.py b/src/po3bt/search/spec.py
+index 393fb9b..6ad62a4 100644
+--- a/src/po3bt/search/spec.py
++++ b/src/po3bt/search/spec.py
+@@ -3,20 +3,25 @@ import math
+ from dataclasses import asdict, dataclass
+ 
+ from po3bt.settings import FILLS, MODES, SIGNALS
+ from po3bt.sim.backtest import SYMBOLS
+ from po3bt.timeutil import REGIME_CUTOVER_1, REGIME_CUTOVER_2
+ 
+ REGIMES = ("current", "all")
+ PROFILES = ("conservative", "balanced", "aggressive")
+ 
+ 
++def check_profile(profile: str) -> None:
++    if profile not in PROFILES:
++        raise ValueError(f"unknown profile {profile!r}, expected one of {list(PROFILES)}")
++
++
+ class FinderError(Exception):
+     pass
+ 
+ 
+ @dataclass(frozen=True)
+ class FinderSpec:
+     asset: str
+     duration: str
+     start_ts: int
+     end_ts: int
+@@ -31,22 +36,21 @@ class FinderSpec:
+     seed: int = 0
+     min_bets_per_fold: int = 20
+     stake: float = 10.0
+     profile: str = "balanced"
+ 
+     def __post_init__(self):
+         if self.asset not in SYMBOLS:
+             raise ValueError(f"unsupported asset {self.asset!r}, expected one of {list(SYMBOLS)}")
+         if self.regime not in REGIMES:
+             raise ValueError(f"unknown regime {self.regime!r}, expected one of {list(REGIMES)}")
+-        if self.profile not in PROFILES:
+-            raise ValueError(f"unknown profile {self.profile!r}, expected one of {list(PROFILES)}")
++        check_profile(self.profile)
+         if self.fill == "last_quote" or self.fill not in FILLS:
+             allowed = [f for f in FILLS if f != "last_quote"]
+             raise ValueError(f"unknown fill {self.fill!r}, expected one of {allowed}")
+         if not self.families or not set(self.families) <= set(SIGNALS):
+             raise ValueError(f"families must be a non-empty subset of {list(SIGNALS)}")
+         if not self.modes or not set(self.modes) <= set(MODES):
+             raise ValueError(f"modes must be a non-empty subset of {list(MODES)}")
+         if self.budget < 1:
+             raise ValueError(f"budget must be at least 1, got {self.budget}")
+         if not 0 < self.holdout_frac < 1:
+diff --git a/src/po3bt/search/space.py b/src/po3bt/search/space.py
+index 0736f0a..5745854 100644
+--- a/src/po3bt/search/space.py
++++ b/src/po3bt/search/space.py
+@@ -1,18 +1,18 @@
+ import random
+ from dataclasses import dataclass
+ 
+ from po3bt.data.bars import TF_SECONDS
+ from po3bt.indicator.cycles import DEFAULT_CYCLES, runs_on
+ from po3bt.indicator.po3 import DR_WIDTH
+ from po3bt.indicator.smt import CORRELATES
+-from po3bt.search.spec import PROFILES, FinderSpec, effective_start
++from po3bt.search.spec import FinderSpec, check_profile, effective_start
+ from po3bt.settings import TREND_FILTERS, VOL_FILTERS, BacktestSettings
+ from po3bt.signals.mid_reaction import (
+     BAND_KINDS,
+     CLOSE_RULES,
+     DIRECTIONS,
+     TOUCHES,
+     MidReactionCfg,
+ )
+ from po3bt.signals.smt_signal import SMT_STATES, SmtCfg
+ from po3bt.ui_model import available_tfs, window_minutes
+@@ -40,25 +40,22 @@ MAX_TFS = 3
+ ATTEMPTS_PER_BUDGET = 50
+ 
+ 
+ @dataclass(frozen=True)
+ class Filter:
+     id: str
+     sessions: frozenset[str] | None
+     price_cap: float
+ 
+ 
+-
+-
+ def filters_for(profile: str) -> tuple[Filter, ...]:
+-    if profile not in PROFILES:
+-        raise ValueError(f"unknown profile {profile!r}, expected one of {list(PROFILES)}")
++    check_profile(profile)
+     return tuple(
+         Filter(f"{name}|{cap:.2f}", sessions, cap)
+         for name, sessions in SESSION_SETS
+         for cap in PROFILE_CAPS[profile]
+     )
+ 
+ 
+ FILTERS = filters_for("balanced")
+ # every baseline is compared on this filter before the holdout, whatever the profile
+ BASELINE_FILTER = Filter("all|0.99", None, 0.99)
+@@ -83,20 +80,33 @@ def _base(spec: FinderSpec, **overrides) -> BacktestSettings:
+ def fixed_configs(spec: FinderSpec) -> list[BacktestSettings]:
+     configs = [_base(spec, signal=f) for f in spec.families if f != "baseline"]
+     # the baselines are the bar the verdict compares against, so they are always run
+     for name, ns in (("up", (1,)), ("down", (1,)), ("drift", (1,))):
+         configs += [_base(spec, signal="baseline", baseline=name, baseline_n=n) for n in ns]
+     for name in ("momentum", "mean_reversion"):
+         configs += [_base(spec, signal="baseline", baseline=name, baseline_n=n) for n in (1, 2, 3)]
+     return configs
+ 
+ 
++def _strengths_for(close_rule: str) -> tuple[float, ...]:
++    """Strengths that can change the bets under the close rule; the others share a hash.
++
++    outside_band closes beyond the band edge, so the strength is always above 1; inside_band
++    closes within it, so 1.0 would only keep the edge itself.
++    """
++    if close_rule == "outside_band":
++        return (0.0,)
++    if close_rule == "inside_band":
++        return tuple(s for s in MIN_STRENGTHS if s < 1.0)
++    return MIN_STRENGTHS
++
++
+ def _draw_tfs(rng: random.Random, available: list[str]) -> tuple[str, ...]:
+     size = rng.randint(1, min(MAX_TFS, len(available)))
+     return tuple(sorted(rng.sample(available, size), key=TF_SECONDS.__getitem__))
+ 
+ 
+ def _draw_rule(rng: random.Random, tfs: tuple[str, ...]) -> tuple[str, int]:
+     if len(tfs) == 1:
+         return "any", 1
+     # atleast with rule_n == size is "all", so it needs at least three timeframes
+     rule = rng.choice(RULE_KINDS if len(tfs) >= 3 else ("any", "all"))
+@@ -147,21 +157,21 @@ def _draw(rng: random.Random, spec: FinderSpec) -> BacktestSettings:
+             dr_width=rng.choice(list(DR_WIDTH)),
+         )
+     if family in ("smt", "confluence"):
+         cfg, tfs, rule, rule_n = _draw_smt(rng, spec, available)
+         fields.update(smt=cfg, smt_tfs=tfs, smt_rule=rule, smt_rule_n=rule_n)
+     if family == "confluence" and mode == "after_close":
+         fields["confluence_k"] = rng.choice(CONFLUENCE_KS)
+     fields["trend_filter"] = rng.choice(TREND_FILTERS)
+     fields["vol_filter"] = rng.choice(VOL_FILTERS)
+     if family in A_FAMILIES:
+-        fields["min_strength"] = rng.choice(MIN_STRENGTHS)
++        fields["min_strength"] = rng.choice(_strengths_for(fields["mid"].close_rule))
+         fields["first_touch_only"] = rng.random() < FIRST_TOUCH_P
+     if mode == "intrabar":
+         fields["max_minute"] = rng.randint(1, window_minutes(spec.duration) - 1)
+     return _base(spec, **fields)
+ 
+ 
+ def sample_configs(spec: FinderSpec) -> list[BacktestSettings]:
+     configs = fixed_configs(spec)
+     seen = {c.settings_hash() for c in configs}
+     target = max(spec.budget, len(configs))
+diff --git a/src/po3bt/search/evaluate.py b/src/po3bt/search/evaluate.py
+index 83a0591..9c882d1 100644
+--- a/src/po3bt/search/evaluate.py
++++ b/src/po3bt/search/evaluate.py
+@@ -1,20 +1,20 @@
+ import math
+ from collections.abc import Mapping, Sequence
+ from dataclasses import dataclass
+ from datetime import datetime, timedelta, timezone
+ 
+ import numpy as np
+ import pandas as pd
+ 
+ from po3bt.search.space import BASELINE_FILTER, Filter, filters_for
+-from po3bt.search.spec import PROFILES
++from po3bt.search.spec import check_profile
+ from po3bt.settings import BacktestSettings
+ 
+ Z_ONE_SIDED_95 = 1.6448536269514722
+ Z_ONE_SIDED_99 = 2.3263478740408408
+ Z_AGGRESSIVE = 1.0
+ MONTHS_MIN_SPAN_S = 183 * 86_400
+ WEEK_S = 7 * 86_400
+ _EPOCH_MONDAY = 4 * 86_400  # 1970-01-05, the first Monday 00:00 UTC
+ 
+ 
+@@ -56,29 +56,24 @@ def baseline_candidates(
+     """Every baseline config on the unfiltered bets, whatever the profile's filters are."""
+     baselines = {
+         digest: bets
+         for digest, bets in bets_by_hash.items()
+         if settings_by_hash[digest].signal == "baseline"
+     }
+     return candidates(baselines, holdout_start, (BASELINE_FILTER,))
+ 
+ 
+ def min_bets_factor(profile: str) -> int:
+-    _check_profile(profile)
++    check_profile(profile)
+     return 2 if profile == "conservative" else 1
+ 
+ 
+-def _check_profile(profile: str) -> None:
+-    if profile not in PROFILES:
+-        raise ValueError(f"unknown profile {profile!r}, expected one of {list(PROFILES)}")
+-
+-
+ def score(bets: pd.DataFrame, profile: str = "balanced") -> float:
+     """The selection score of the bets under the profile; -inf means not eligible.
+ 
+     Conservative and balanced: Wilson lower bound of the win rate minus the break-even (mean
+     entry + fee_ps), at z = 2.326 and 1.645. Aggressive: the PnL, when the bound at z = 1.0
+     still clears the break-even.
+ 
+     The same win rate and break-even that metrics.summary reports, without its bootstrap, which
+     is too slow to run once per candidate and fold.
+     """
+@@ -88,21 +83,21 @@ def score(bets: pd.DataFrame, profile: str = "balanced") -> float:
+         int(bets["won"].sum()),
+         float((bets["entry"] + bets["fee_ps"]).sum()) if n else 0.0,
+         float(bets["pnl"].sum()),
+         profile,
+     )
+ 
+ 
+ def _score_from(
+     n: int, wins: int, break_even_sum: float, pnl: float, profile: str = "balanced"
+ ) -> float:
+-    _check_profile(profile)
++    check_profile(profile)
+     if n == 0:
+         return -math.inf
+     if profile == "aggressive":
+         bound = _wilson_lower(wins, n, Z_AGGRESSIVE) - break_even_sum / n
+         return pnl if bound > 0 else -math.inf
+     z = Z_ONE_SIDED_99 if profile == "conservative" else Z_ONE_SIDED_95
+     return _wilson_lower(wins, n, z) - break_even_sum / n
+ 
+ 
+ def _wilson_lower(wins: int, n: int, z: float) -> float:
+diff --git a/src/po3bt/search/report.py b/src/po3bt/search/report.py
+index 81216de..69e2343 100644
+--- a/src/po3bt/search/report.py
++++ b/src/po3bt/search/report.py
+@@ -5,63 +5,63 @@ import math
+ import os
+ import time
+ from collections.abc import Mapping
+ from datetime import datetime, timezone
+ from pathlib import Path
+ 
+ import pandas as pd
+ from scipy.stats import binomtest
+ 
+ from po3bt.search.evaluate import WalkForward, apply_filter, fold_pnls, holm, score
+-from po3bt.search.space import BASELINE_FILTER, FILTERS
++from po3bt.search.space import BASELINE_FILTER, FILTERS, PROFILE_CAPS
+ from po3bt.search.spec import FinderError, FinderSpec, holdout_start
+ from po3bt.settings import BacktestSettings
+ from po3bt.stats.metrics import edge_at, summary
+ from po3bt.stats.runlog import _json_safe
+ from po3bt.ui_model import describe_settings
+ 
+ LEADERBOARD_SIZE = 25
+ REVEALS_ENV = "PO3BT_REVEALS"
+ REPO_DIR = Path(__file__).resolve().parents[3]  # src/po3bt/search/report.py is in the repository
+ REPLACE_ATTEMPTS = 20
+ MIN_OOS_BETS = 200
+ MIN_FOLDS_POSITIVE = 0.6
+ P_BOOT_MAX = 0.05
+ REVEAL_KIND = "holdout_reveal"
++NO_ELIGIBLE = "no eligible candidate (too few bets or below the profile's bound)"
+ _FILTERS_BY_ID = {f.id: f for f in FILTERS}
+ 
+ 
+ def default_reveals_path() -> Path:
+     return Path(os.environ.get(REVEALS_ENV) or REPO_DIR / "runs" / "reveals.jsonl")
+ 
+ 
+ def build_report(
+     spec: FinderSpec,
+     settings_by_hash: Mapping[str, BacktestSettings],
+     cands: Mapping[str, pd.DataFrame],
+     folds,
+     wf: WalkForward,
+     recommendation: str | None,
+-    baseline_cands: Mapping[str, pd.DataFrame] | None = None,
++    baseline_cands: Mapping[str, pd.DataFrame],
+ ) -> dict:
+-    """baseline_cands: each baseline config on the unfiltered bets, which the profile's filters
+-    may not include. Left out, they are taken from cands (the balanced filters have them)."""
++    """baseline_cands: each baseline config on the unfiltered bets, which the profile filters
++    may not include (see evaluate.baseline_candidates)."""
+     folds = [(int(lo), int(hi)) for lo, hi in folds]
+-    if baseline_cands is None:
+-        baseline_cands = {
+-            key: bets for key, bets in cands.items() if key.endswith(f"|{BASELINE_FILTER.id}")
+-        }
+     _require_pre_holdout(spec, cands)
+     _require_pre_holdout(spec, baseline_cands)
++    # Holm runs over every candidate with bets, whatever the profile deems eligible: shrinking
++    # the family after looking at the data would understate the p-values
++    live = [(key, bets) for key, bets in cands.items() if len(bets) > 0]
++    adjusted = holm([_p_value(bets) for _, bets in live])
++    p_holm = {key: p for (key, _), p in zip(live, adjusted, strict=True)}
+     ranked = _ranked(cands, spec.profile)
+-    adjusted = holm([_p_value(bets) for _, bets in ranked])
+-    p_holm = {key: p for (key, _), p in zip(ranked, adjusted, strict=True)}
+     rows = [
+         _row(key, bets, settings_by_hash, folds, p_holm[key], spec.profile)
+         for key, bets in ranked[:LEADERBOARD_SIZE]
+     ]
+     report = {
+         "spec": json.loads(spec.to_json()),
+         "profile": spec.profile,
+         "folds": [[lo, hi] for lo, hi in folds],
+         "leaderboard": rows,
+         "walk_forward": {
+@@ -95,21 +95,21 @@ def build_report(
+ 
+ def _require_pre_holdout(spec: FinderSpec, cands: Mapping[str, pd.DataFrame]) -> None:
+     start = holdout_start(spec)
+     for key, bets in cands.items():
+         if len(bets) and int(bets["start_ts"].max()) >= start:
+             raise ValueError(f"candidate {key} has bets in the holdout (start_ts >= {start})")
+ 
+ 
+ def verdict(report: dict, holdout: dict | None) -> dict:
+     if report.get("recommendation") is None:
+-        return {"status": "no_edge", "failed": ["no candidate had enough bets"]}
++        return {"status": "no_edge", "failed": [NO_ELIGIBLE]}
+     oos = report["walk_forward"]["summary"]
+     failed = []
+     if not _above(oos.get("edge"), 0):
+         failed.append("walk-forward OOS edge ≤ 0")
+     if not _below(oos.get("p_boot"), P_BOOT_MAX):
+         failed.append("walk-forward p_boot ≥ 0.05")
+     if not _at_least(oos.get("n"), MIN_OOS_BETS):
+         failed.append("fewer than 200 walk-forward bets")
+     failed += _baseline_failures(report, oos)
+     row = _recommendation_row(report)
+@@ -341,27 +341,30 @@ def _baselines(settings_by_hash, cands, wf) -> list[dict]:
+             {
+                 "key": key,
+                 "description": _describe(key, settings_by_hash),
+                 "pre": _with_edge(summary(bets)),
+                 "oos": _with_edge(summary(in_test)),
+             }
+         )
+     return rows
+ 
+ 
+-PROFILE_NOTES = {
+-    "conservative": "Selects on the Wilson lower bound at z = 2.326, searches price caps 0.55 and "
+-    "0.52 and needs twice the bets per fold.",
+-    "balanced": "Selects on the Wilson lower bound at z = 1.645 and searches price caps 0.99, "
+-    "0.60, 0.55 and 0.52.",
++_PROFILE_RULES = {
++    "conservative": "Selects on the Wilson lower bound at z = 2.326 and needs twice the bets "
++    "per fold",
++    "balanced": "Selects on the Wilson lower bound at z = 1.645",
+     "aggressive": "Selects on total training PnL among candidates whose Wilson lower bound at "
+-    "z = 1.0 beats break-even, and searches price caps 0.99 and 0.60.",
++    "z = 1.0 beats break-even",
++}
++PROFILE_NOTES = {
++    name: f"{rule}; searches price caps {', '.join(f'{cap:.2f}' for cap in PROFILE_CAPS[name])}."
++    for name, rule in _PROFILE_RULES.items()
+ }
+ PROFILE_VERDICT_NOTE = "The verdict checks are the same for every profile."
+ 
+ 
+ def verdict_banner(verdict_: dict) -> tuple[str, str]:
+     """(level, text) for a verdict: level is success, warning or error."""
+     status = verdict_["status"]
+     if status == "tradeable":
+         return (
+             "success",
+@@ -399,109 +402,119 @@ def _finder_markdown(report: dict) -> str:
+             "## Walk-forward",
+             "",
+             *_table(["metric", "value"], _summary_rows(wf["summary"], wf.get("stability"))),
+         ],
+         ["## Picks", "", *_table(["fold (UTC)", "pick"], _pick_rows(wf["picks"]))],
+         [
+             f"## Leaderboard (top {LEADERBOARD_SIZE})",
+             "",
+             *_table(
+                 ["#", "candidate", "n", "win rate", "edge", "pnl", "score", "p_holm", "folds +"],
+-                _leaderboard_rows(report["leaderboard"]),
++                _leaderboard_rows(report["leaderboard"], profile),
+             ),
+         ],
+         [
+             "## Baselines",
+             "",
+             "Pre-holdout on the unfiltered bets; out-of-sample on each pick's own filter.",
+             "",
+             *_table(
+                 ["baseline", "pre n", "pre edge", "pre pnl", "oos n", "oos edge", "oos pnl"],
+                 _baseline_rows(report["baselines"]),
+             ),
+         ],
+         ["## Holdout", "", *_holdout_lines(report.get("holdout"))],
+     ]
+     return "\n".join("\n".join(lines) + "\n" for lines in sections)
+ 
+ 
+ def _summary_rows(summary_: dict, stability) -> list[list[str]]:
+     rows = [
+-        ["bets", _fmt(summary_.get("n"))],
+-        ["win rate", _fmt(summary_.get("win_rate"))],
+-        ["break-even", _fmt(summary_.get("break_even"))],
+-        ["edge", _fmt(summary_.get("edge"))],
+-        ["pnl", _fmt(summary_.get("pnl"))],
+-        ["roi", _fmt(summary_.get("roi"))],
+-        ["p_boot", _fmt(summary_.get("p_boot"))],
+-        ["pick stability", _fmt(stability)],
++        ["bets", _fmt(summary_.get("n"), "int")],
++        ["win rate", _fmt(summary_.get("win_rate"), "pct")],
++        ["break-even", _fmt(summary_.get("break_even"), "pct")],
++        ["edge", _fmt(summary_.get("edge"), "pct")],
++        ["pnl", _fmt(summary_.get("pnl"), "money")],
++        ["roi", _fmt(summary_.get("roi"), "pct")],
++        ["p_boot", _fmt(summary_.get("p_boot"), "p")],
++        ["pick stability", _fmt(stability, "pct")],
+     ]
+     return rows
+ 
+ 
+ def _pick_rows(picks) -> list[list[str]]:
+     return [
+         [f"{_day(lo)} to {_day(hi)}", description or "no pick"] for lo, hi, _, description in picks
+     ]
+ 
+ 
+-def _leaderboard_rows(rows) -> list[list[str]]:
++def _leaderboard_rows(rows, profile: str) -> list[list[str]]:
+     return [
+         [
+             str(rank),
+             row["description"],
+-            _fmt(row["n"]),
+-            _fmt(row["win_rate"]),
+-            _fmt(row["edge"]),
+-            _fmt(row["pnl"]),
+-            _fmt(row["score"]),
+-            _fmt(row["p_holm"]),
++            _fmt(row["n"], "int"),
++            _fmt(row["win_rate"], "pct"),
++            _fmt(row["edge"], "pct"),
++            _fmt(row["pnl"], "money"),
++            _fmt(row["score"], "money" if profile == "aggressive" else "pct"),
++            _fmt(row["p_holm"], "p"),
+             f"{row['folds_positive']}/{row['folds_total']}",
+         ]
+         for rank, row in enumerate(rows[:LEADERBOARD_SIZE], start=1)
+     ]
+ 
+ 
+ def _baseline_rows(baselines) -> list[list[str]]:
+     return [
+         [
+             row["description"],
+-            _fmt(row["pre"]["n"]),
+-            _fmt(row["pre"]["edge"]),
+-            _fmt(row["pre"]["pnl"]),
+-            _fmt(row["oos"]["n"]),
+-            _fmt(row["oos"]["edge"]),
+-            _fmt(row["oos"]["pnl"]),
++            _fmt(row["pre"]["n"], "int"),
++            _fmt(row["pre"]["edge"], "pct"),
++            _fmt(row["pre"]["pnl"], "money"),
++            _fmt(row["oos"]["n"], "int"),
++            _fmt(row["oos"]["edge"], "pct"),
++            _fmt(row["oos"]["pnl"], "money"),
+         ]
+         for row in baselines
+     ]
+ 
+ 
+ def _holdout_lines(holdout: dict | None) -> list[str]:
+     if holdout is None:
+         return ["Not revealed yet."]
+     keys = ("n", "win_rate", "break_even", "edge", "pnl", "roi", "p_boot")
+-    return _table(["metric", "value"], [[k, _fmt(holdout.get(k))] for k in keys])
++    kinds = {"n": "int", "pnl": "money", "p_boot": "p"}
++    return _table(
++        ["metric", "value"], [[k, _fmt(holdout.get(k), kinds.get(k, "pct"))] for k in keys]
++    )
+ 
+ 
+ def _table(header: list[str], rows: list[list[str]]) -> list[str]:
+     if not rows:
+         return ["none"]
+     lines = ["| " + " | ".join(header) + " |", "|" + "---|" * len(header)]
+     lines += ["| " + " | ".join(_cell(c) for c in row) + " |" for row in rows]
+     return lines
+ 
+ 
+ def _cell(value: str) -> str:
+     return value.replace("|", "\\|").replace("\n", " ")
+ 
+ 
+-def _fmt(value) -> str:
+-    if value is None:
++def _fmt(value, kind: str = "text") -> str:
++    """kind: int, money (2 decimals), pct (a rate as a percent) or p (3 decimals)."""
++    if value is None or (isinstance(value, float) and not math.isfinite(value)):
+         return "n/a"
+-    if isinstance(value, float):
+-        return f"{value:.4g}"
++    if kind == "int":
++        return f"{int(value):,}"
++    if kind == "money":
++        return f"{value:,.2f}"
++    if kind == "pct":
++        return f"{value * 100:.2f}%"
++    if kind == "p":
++        return f"{value:.3f}"
+     return str(value)
+ 
+ 
+ def _day(ts: int) -> str:
+     return datetime.fromtimestamp(ts, tz=timezone.utc).strftime("%Y-%m-%d")
+diff --git a/src/po3bt/search/job.py b/src/po3bt/search/job.py
+index 0eb74cf..23d9463 100644
+--- a/src/po3bt/search/job.py
++++ b/src/po3bt/search/job.py
+@@ -25,21 +25,22 @@ MIN_FOLDS = 3
+ 
+ 
+ def run_finder(
+     spec: FinderSpec,
+     cache_dir: Path,
+     run_dir: Path,
+     runs_root: Path,
+     workers: int = 1,
+     reporter: JobReporter | None = None,
+ ) -> dict:
+-    """Run the finder for spec, write run_dir/spec.json, report.json and report.md and return the report."""
++    """Run the finder for spec, write spec.json, report.json and report.md to run_dir and
++    return the report."""
+ 
+     def step(message: str, done: int = 0, total: int = 0) -> None:
+         if reporter is not None:
+             reporter.progress(done, total, message)
+ 
+     step("coverage")
+     try:
+         start = effective_start(spec)
+     except ValueError as error:
+         raise FinderError(str(error)) from error
+diff --git a/tests/search/test_finder_space.py b/tests/search/test_finder_space.py
+index b4355b3..c56640d 100644
+--- a/tests/search/test_finder_space.py
++++ b/tests/search/test_finder_space.py
+@@ -1,14 +1,14 @@
+-from po3bt.data.bars import TF_SECONDS
+-from po3bt.indicator.cycles import runs_on
+ import pytest
+ 
++from po3bt.data.bars import TF_SECONDS
++from po3bt.indicator.cycles import runs_on
+ from po3bt.search.space import FILTERS, filters_for, fixed_configs, sample_configs
+ from po3bt.search.spec import FinderSpec, effective_start
+ from po3bt.settings import TREND_FILTERS, VOL_FILTERS
+ from po3bt.timeutil import REGIME_CUTOVER_2
+ 
+ END = REGIME_CUTOVER_2 + 30 * 86400
+ 
+ 
+ def make(**overrides):
+     base = {"asset": "btc", "duration": "15m", "start_ts": REGIME_CUTOVER_2, "end_ts": END}
+@@ -170,10 +170,23 @@ def test_sampled_gates_vary_and_the_a_gates_only_apply_to_a_families():
+     assert {c.first_touch_only for c in a_families} == {True, False}
+     for c in sampled:
+         if c.signal == "smt":
+             assert (c.min_strength, c.first_touch_only) == (0.0, False)
+ 
+ 
+ def test_fixed_and_baseline_configs_keep_every_gate_off():
+     for c in fixed_configs(make()):
+         gates = (c.trend_filter, c.vol_filter, c.min_strength, c.first_touch_only)
+         assert gates == ("off", "off", 0.0, False)
++
++
++def test_min_strength_is_only_drawn_where_it_can_change_the_bets():
++    configs = sample_configs(make(budget=600, seed=2, families=("mid", "confluence")))
++    by_rule = {}
++    for c in configs:
++        if c.signal != "baseline":
++            by_rule.setdefault(c.mid.close_rule, set()).add(c.min_strength)
++
++    assert by_rule["outside_band"] == {0.0}
++    assert by_rule["inside_band"] == {0.0, 0.25, 0.5}
++    assert by_rule["beyond_mid"] == {0.0, 0.25, 0.5, 1.0}
++    assert by_rule["any"] == {0.0, 0.25, 0.5, 1.0}
+diff --git a/tests/search/test_finder_report.py b/tests/search/test_finder_report.py
+index 1d6c871..df06ddc 100644
+--- a/tests/search/test_finder_report.py
++++ b/tests/search/test_finder_report.py
+@@ -3,20 +3,21 @@ import dataclasses
+ import json
+ import re
+ from datetime import datetime, timezone
+ 
+ import pandas as pd
+ import pytest
+ 
+ from po3bt.search.evaluate import WalkForward, recommend, score, walk_forward
+ from po3bt.search.report import (
+     LEADERBOARD_SIZE,
++    NO_ELIGIBLE,
+     REVEALS_ENV,
+     build_report,
+     count_reveals,
+     default_reveals_path,
+     reveal_holdout,
+     verdict,
+     verdict_banner,
+     write_finder_markdown,
+ )
+ from po3bt.search.spec import FinderError, FinderSpec, holdout_start
+@@ -77,24 +78,28 @@ def _strong_world():
+     strong = _settings(signal="mid")
+     baseline = _settings(signal="baseline", baseline="up", baseline_n=1)
+     cands = {
+         _key(strong): _weeks(range(8), 40, 5),
+         _key(baseline): _weeks(range(8), 40, 2),
+     }
+     by_hash = {strong.settings_hash(): strong, baseline.settings_hash(): baseline}
+     return strong, baseline, by_hash, cands
+ 
+ 
++def _baselines_of(cands):
++    return {key: bets for key, bets in cands.items() if key.endswith("|all|0.99")}
++
++
+ def _report(cands, by_hash, folds=FOLDS):
+     wf = walk_forward(cands, folds, SPEC.min_bets_per_fold)
+     rec = recommend(cands, len(folds), SPEC.min_bets_per_fold)
+-    return build_report(SPEC, by_hash, cands, folds, wf, rec)
++    return build_report(SPEC, by_hash, cands, folds, wf, rec, _baselines_of(cands))
+ 
+ 
+ def _handmade(**changes) -> dict:
+     row = {"key": "h|all|0.99", "folds_positive": 5, "folds_total": 6, "edge_plus_1c": 0.01}
+     report = {
+         "recommendation": "h|all|0.99",
+         "leaderboard": [row],
+         "walk_forward": {
+             "summary": {"n": 300, "edge": 0.05, "p_boot": 0.01, "pnl": 10.0},
+             "picks": [[0, 1, "h|all|0.99", "d"]],
+@@ -117,21 +122,21 @@ def test_verdict_clean_report_is_pre_holdout_pass():
+     assert verdict(_handmade(), None) == {"status": "pre_holdout_pass", "failed": []}
+ 
+ 
+ def test_verdict_clean_report_with_good_holdout_is_tradeable():
+     assert verdict(_handmade(), {"edge": 0.02}) == {"status": "tradeable", "failed": []}
+ 
+ 
+ @pytest.mark.parametrize(
+     ("changes", "holdout", "message"),
+     [
+-        ({"recommendation": None}, None, "no candidate had enough bets"),
++        ({"recommendation": None}, None, NO_ELIGIBLE),
+         ({"summary__edge": 0.0}, None, "walk-forward OOS edge ≤ 0"),
+         ({"summary__p_boot": 0.05}, None, "walk-forward p_boot ≥ 0.05"),
+         ({"summary__n": 199}, None, "fewer than 200 walk-forward bets"),
+         ({"row__edge_plus_1c": 0.0}, None, "edge at +1¢ ≤ 0"),
+         ({"row__folds_positive": 3}, None, "positive in fewer than 60% of folds"),
+         ({}, {"edge": 0.0}, "holdout edge ≤ 0"),
+         ({}, {"edge": None}, "holdout edge ≤ 0"),
+     ],
+ )
+ def test_verdict_each_failure_gives_no_edge_with_its_message(changes, holdout, message):
+@@ -415,21 +420,23 @@ def test_build_report_baseline_that_beats_on_the_picked_filter_fails():
+     ]
+ 
+ 
+ def test_build_report_baseline_counts_only_the_folds_with_a_pick():
+     strong, baseline, by_hash, cands = _like_for_like_world(_weeks(range(8), 40, 2), _weeks([], 0, 2))
+     wf = walk_forward(cands, FOLDS, SPEC.min_bets_per_fold)
+     lo, hi, _ = wf.picks[2]
+     picks = [*wf.picks[:2], (lo, hi, None), *wf.picks[3:]]
+     rec = recommend(cands, len(FOLDS), SPEC.min_bets_per_fold)
+ 
+-    report = build_report(SPEC, by_hash, cands, FOLDS, WalkForward(picks, wf.oos_bets), rec)
++    report = build_report(
++        SPEC, by_hash, cands, FOLDS, WalkForward(picks, wf.oos_bets), rec, _baselines_of(cands)
++    )
+ 
+     assert report["baselines"][0]["oos"]["n"] == (len(picks) - 1) * 40
+ 
+ 
+ def test_build_report_ties_on_score_break_by_pnl_then_key():
+     low, high = _settings(signal="mid"), _settings(signal="mid", stake=7.0)
+     by_hash = {x.settings_hash(): x for x in (low, high)}
+     frame = _weeks(range(8), 20, 5)
+     rich = frame.assign(pnl=frame["pnl"] * 2)
+     # the richer candidate has the later key, so a plain key tie-break would put it second
+@@ -452,42 +459,42 @@ def test_build_report_rejects_candidates_with_holdout_bets():
+ 
+ def test_build_report_keeps_the_recommendation_row_when_it_ranks_below_the_leaderboard():
+     by_hash, cands = {}, {}
+     for i in range(30):
+         settings = _settings(signal="mid", stake=float(i + 1))
+         by_hash[settings.settings_hash()] = settings
+         cands[_key(settings)] = _weeks(range(8), 20, 3 + i % 4)
+     wf = walk_forward(cands, FOLDS, SPEC.min_bets_per_fold)
+     last = max(cands, key=lambda k: (-score(cands[k]), -cands[k]["pnl"].sum(), k))
+ 
+-    report = build_report(SPEC, by_hash, cands, FOLDS, wf, last)
++    report = build_report(SPEC, by_hash, cands, FOLDS, wf, last, _baselines_of(cands))
+ 
+     assert last not in [r["key"] for r in report["leaderboard"]]
+     assert report["recommendation_row"]["key"] == last
+ 
+ 
+ def test_build_report_with_no_candidates_has_empty_equity():
+-    report = build_report(SPEC, {}, {}, FOLDS, walk_forward({}, FOLDS, 5), None)
++    report = build_report(SPEC, {}, {}, FOLDS, walk_forward({}, FOLDS, 5), None, {})
+ 
+     assert report["walk_forward"]["equity"] == []
+     assert report["verdict"]["status"] == "no_edge"
+     json.dumps(report, allow_nan=False)
+ 
+ 
+ def test_build_report_without_enough_bets_has_no_recommendation():
+     strong, _, by_hash, _ = _strong_world()
+     cands = {_key(strong): _weeks(range(8), 1, 5)}
+ 
+     report = _report(cands, by_hash)
+ 
+     assert report["recommendation"] is None
+-    assert report["verdict"] == {"status": "no_edge", "failed": ["no candidate had enough bets"]}
++    assert report["verdict"] == {"status": "no_edge", "failed": [NO_ELIGIBLE]}
+     json.dumps(report, allow_nan=False)
+ 
+ 
+ def _run_dir(tmp_path, report):
+     run_dir = tmp_path / "run"
+     run_dir.mkdir(parents=True)
+     (run_dir / "report.json").write_text(json.dumps(report))
+     return run_dir
+ 
+ 
+@@ -613,20 +620,22 @@ def test_verdict_does_not_mutate_the_report():
+     assert report == before
+ 
+ 
+ # ---- profiles
+ 
+ 
+ def _profile_report(profile, cands, by_hash, baseline_cands=None, folds=FOLDS):
+     spec = dataclasses.replace(SPEC, profile=profile)
+     wf = walk_forward(cands, folds, spec.min_bets_per_fold, profile)
+     rec = recommend(cands, len(folds), spec.min_bets_per_fold, profile)
++    if baseline_cands is None:
++        baseline_cands = _baselines_of(cands)
+     return build_report(spec, by_hash, cands, folds, wf, rec, baseline_cands)
+ 
+ 
+ def test_build_report_names_the_profile():
+     _, _, by_hash, cands = _strong_world()
+ 
+     assert _report(cands, by_hash)["profile"] == "balanced"
+     assert _profile_report("aggressive", cands, by_hash)["profile"] == "aggressive"
+ 
+ 
+@@ -634,21 +643,21 @@ def test_aggressive_with_every_candidate_below_the_bound_is_no_edge_not_a_pick()
+     losing = _settings(signal="mid")
+     by_hash = {losing.settings_hash(): losing}
+     cands = {_key(losing): _weeks(range(8), 40, 2)}  # wins half the time at 0.5: below break-even
+     cands[_key(losing)]["won"] = [i % 5 == 0 for i in range(len(cands[_key(losing)]))]
+ 
+     report = _profile_report("aggressive", cands, by_hash)
+ 
+     assert report["recommendation"] is None
+     assert [pick[2] for pick in report["walk_forward"]["picks"]] == [None] * 6
+     assert report["leaderboard"] == []
+-    assert report["verdict"] == {"status": "no_edge", "failed": ["no candidate had enough bets"]}
++    assert report["verdict"] == {"status": "no_edge", "failed": [NO_ELIGIBLE]}
+     json.dumps(report, allow_nan=False)
+ 
+ 
+ def test_conservative_run_still_has_its_baselines_on_all_099():
+     strong = _settings(signal="mid")
+     baseline = _settings(signal="baseline", baseline="up", baseline_n=1)
+     by_hash = {strong.settings_hash(): strong, baseline.settings_hash(): baseline}
+     cands = {_key(strong, "NY|0.55"): _weeks(range(8), 40, 5)}
+     baseline_cands = {_key(baseline): _weeks(range(8), 40, 2)}
+ 
+@@ -659,21 +668,25 @@ def test_conservative_run_still_has_its_baselines_on_all_099():
+     assert report["baselines"][0]["pre"]["n"] == 8 * 40
+     assert report["baselines"][0]["oos"]["n"] == 6 * 40
+     assert report["verdict"]["status"] == "pre_holdout_pass"
+ 
+ 
+ def test_conservative_baseline_that_beats_the_walk_forward_on_the_same_filter_fails():
+     strong = _settings(signal="mid")
+     baseline = _settings(signal="baseline", baseline="up", baseline_n=1)
+     by_hash = {strong.settings_hash(): strong, baseline.settings_hash(): baseline}
+     cands = {_key(strong, "NY|0.55"): _weeks(range(8), 40, 5)}
+-    rows = [(MONDAY + w * WEEK + (j % 7) * DAY + j, j % 20 < 11, 0.5) for w in range(8) for j in range(400)]
++    rows = [
++        (MONDAY + w * WEEK + (j % 7) * DAY + j, j % 20 < 11, 0.5)
++        for w in range(8)
++        for j in range(400)
++    ]
+     baseline_cands = {_key(baseline): _bets(rows)}
+ 
+     report = _profile_report("conservative", cands, by_hash, baseline_cands)
+ 
+     assert report["verdict"]["failed"] == [
+         f"a baseline beat the walk-forward: {report['baselines'][0]['description']}"
+     ]
+ 
+ 
+ def test_build_report_rejects_baseline_candidates_with_holdout_bets():
+@@ -728,42 +741,45 @@ def test_finder_markdown_has_the_sections_in_order_and_the_verdict_text(tmp_path
+     _, _, by_hash, cands = _strong_world()
+     report = _report(cands, by_hash)
+ 
+     path = write_finder_markdown(tmp_path, report)
+ 
+     text = path.read_text(encoding="utf-8")
+     assert path == tmp_path / "report.md"
+     assert _headings(text) == HEADINGS
+     assert "Passed pre-holdout checks — reveal the holdout to confirm." in text
+     assert "Not revealed yet." in text
+-    assert "balanced" in text
++    assert (
++        "`balanced`. Selects on the Wilson lower bound at z = 1.645; searches price caps "
++        "0.99, 0.60, 0.55, 0.52. The verdict checks are the same for every profile."
++    ) in text
+     assert "Baseline: Always Up" in text
+     assert not list(tmp_path.glob("*.tmp"))
+ 
+ 
+ def test_finder_markdown_keeps_pipes_in_filter_ids_inside_their_cells(tmp_path):
+     _, _, by_hash, cands = _strong_world()
+ 
+     text = write_finder_markdown(tmp_path, _report(cands, by_hash)).read_text(encoding="utf-8")
+ 
+     row = next(line for line in text.splitlines() if line.startswith("| 1 |"))
+     assert "all\\|0.99" in row
+     assert len(re.split(r"(?<!\\)\|", row)) == 11  # nine columns between the outer pipes
+ 
+ 
+ def test_finder_markdown_for_no_edge_lists_the_failures(tmp_path):
+     report = _report({}, {}, FOLDS)
+ 
+     text = write_finder_markdown(tmp_path, report).read_text(encoding="utf-8")
+ 
+     assert _headings(text) == HEADINGS
+-    assert "No proven edge: no candidate had enough bets" in text
++    assert f"No proven edge: {NO_ELIGIBLE}" in text
+ 
+ 
+ def test_finder_markdown_goes_into_a_run_dir_with_spaces(tmp_path):
+     _, _, by_hash, cands = _strong_world()
+     run_dir = tmp_path / "my runs" / "run one"
+ 
+     path = write_finder_markdown(run_dir, _report(cands, by_hash))
+ 
+     assert path == run_dir / "report.md"
+     assert path.exists()
+@@ -772,13 +788,33 @@ def test_finder_markdown_goes_into_a_run_dir_with_spaces(tmp_path):
+ def test_reveal_holdout_rewrites_the_markdown(tmp_path):
+     report, run_dir, bets_dir = _holdout_world(tmp_path / "with space")
+     write_finder_markdown(run_dir, report)
+     before = (run_dir / "report.md").read_text(encoding="utf-8")
+ 
+     reveal_holdout(run_dir, bets_dir, tmp_path / "reveals.jsonl")
+ 
+     after = (run_dir / "report.md").read_text(encoding="utf-8")
+     assert "Passed pre-holdout checks" in before
+     assert "Not revealed yet." in before
+-    assert "Tradeable candidate: passed walk-forward, baselines, +1¢, fold and holdout checks." in after
++    tradeable = verdict_banner({"status": "tradeable", "failed": []})[1]
++    assert tradeable in after
+     assert "Not revealed yet." not in after
+     assert _headings(after) == HEADINGS
++
++
++def test_aggressive_p_holm_is_corrected_over_the_same_family_as_balanced():
++    strong, _, by_hash, cands = _strong_world()
++    losing = _settings(signal="smt")
++    by_hash[losing.settings_hash()] = losing
++    for name in ("NY|0.99", "NY|0.60"):
++        bets = _weeks(range(8), 40, 2)
++        bets["won"] = [i % 5 == 0 for i in range(len(bets))]
++        cands[_key(losing, name)] = bets
++
++    balanced = _profile_report("balanced", cands, by_hash)
++    aggressive = _profile_report("aggressive", cands, by_hash)
++
++    shared = {r["key"]: r["p_holm"] for r in aggressive["leaderboard"]}
++    other = {r["key"]: r["p_holm"] for r in balanced["leaderboard"]}
++    assert _key(strong) in shared
++    assert len(aggressive["leaderboard"]) < len(balanced["leaderboard"])
++    assert shared and all(other[key] == p for key, p in shared.items())
+diff --git a/tests/search/test_finder_cli.py b/tests/search/test_finder_cli.py
+index d738838..e62ab3a 100644
+--- a/tests/search/test_finder_cli.py
++++ b/tests/search/test_finder_cli.py
+@@ -9,20 +9,22 @@ from pathlib import Path
+ import pytest
+ from fixtures.finder_cache import START_TS, build_finder_cache
+ 
+ from po3bt.data.store import load_markets, save_markets
+ from po3bt.jobs import JOBS_ENV, read_job
+ from po3bt.search import __main__ as cli
+ from po3bt.search import runner
+ from po3bt.search.job import run_finder
+ from po3bt.search.report import REVEALS_ENV, reveal_holdout
+ from po3bt.search.spec import FinderError
++from po3bt.settings import BacktestSettings
++from po3bt.sim.backtest import run_backtest
+ 
+ DAY_S = 86_400
+ 
+ 
+ class Recorder:
+     def __init__(self):
+         self.calls = []
+ 
+     def progress(self, done, total, message=""):
+         self.calls.append(("progress", message))
+@@ -239,10 +241,33 @@ def test_main_exits_2_and_fails_the_job_on_an_unexpected_error(tmp_path, monkeyp
+ 
+     monkeypatch.setattr(cli, "run_finder", boom)
+ 
+     code = cli.main(_cli_args(tmp_path, spec, job_file))
+ 
+     job = read_job(job_file)
+     assert code == 2
+     assert "boom" in capsys.readouterr().err
+     assert job.state == "failed"
+     assert "boom" in job.error
++
++
++@pytest.mark.parametrize(
++    "gates",
++    [
++        {"trend_filter": "with"},
++        {"trend_filter": "against"},
++        {"vol_filter": "mid"},
++        {"vol_filter": "low", "trend_filter": "with", "min_strength": 0.25},
++    ],
++)
++@pytest.mark.parametrize("signal", ["baseline", "mid"])
++def test_gated_configs_find_their_warm_up_in_the_fixture_cache(tmp_path, signal, gates):
++    spec = build_finder_cache(tmp_path / "cache")
++    extra = {"baseline": "momentum", "baseline_n": 1} if signal == "baseline" else {}
++    config = BacktestSettings(
++        asset=spec.asset, duration=spec.duration, start_ts=spec.start_ts, end_ts=spec.end_ts,
++        signal=signal, **extra, **gates,
++    )  # fmt: skip
++
++    result = run_backtest(config, tmp_path / "cache")
++
++    assert len(result.bets) > 0

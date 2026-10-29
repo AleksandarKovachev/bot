@@ -1,0 +1,217 @@
+# Review package: snapshot t4-fix1-base..t4-fix2-head
+
+## Stat
+ tests/sim/test_lookahead.py | 25 +++++++++++--------------
+ 1 file changed, 11 insertions(+), 14 deletions(-)
+ tests/fixtures/synthetic_cache.py | 11 ++++++++++-
+ 1 file changed, 10 insertions(+), 1 deletion(-)
+
+## Diff
+diff --git a/tests/sim/test_lookahead.py b/tests/sim/test_lookahead.py
+index 698b6e0..12f26c6 100644
+--- a/tests/sim/test_lookahead.py
++++ b/tests/sim/test_lookahead.py
+@@ -1,30 +1,30 @@
+ """The lookahead guard: what a bet may and may not depend on.
+ 
+ A bet decided at decision_ts must not change when the candles from decision_ts on are
+ rewritten, and its entry must not change when the quotes and trades before
+ decision_ts + latency are rewritten (the fill reads only what comes after them).
+ """
+ 
+ import dataclasses
++import itertools
+ 
+ import pandas as pd
+ import pytest
+ import requests
+ from fixtures.synthetic_cache import (
+     ASSET,
+     DURATION,
+     LOSS_OFFSET,
+     START_TS,
+     WIN_OFFSET,
+     build_synthetic_cache,
+-    one_minute_path,
+ )
+ 
+ from po3bt.data.polymarket import slug_for
+ from po3bt.data.store import load_prices, load_trades, save_prices, save_trades
+ from po3bt.sim.backtest import run_backtest
+ 
+ SAME = ["dir", "decision_ts", "minute", "kind", "mid", "smt_cycle", "entry", "quote_ts"]
+ SIGNALS = ["mid", "smt", "confluence"]
+ MODES = ["after_close", "intrabar"]
+ FILLS = ["next_quote", "trades"]
+@@ -34,31 +34,27 @@ LOSS_SLUG = slug_for(ASSET, DURATION, START_TS + LOSS_OFFSET)
+ 
+ @pytest.fixture(autouse=True)
+ def no_network(monkeypatch):
+     def refuse(*args, **kwargs):
+         raise AssertionError("the backtest must read the cache, never the network")
+ 
+     monkeypatch.setattr(requests, "get", refuse)
+ 
+ 
+ def _build(cache_dir, signal, mode, fill):
+-    if (signal, mode, fill) == ("smt", "intrabar", "trades"):
+-        pytest.skip(
+-            "fixture limit: intrabar smt decides at minute 1 but the fixture's trades are "
+-            "timed from minute 2, so fill=trades finds no trades and there is no bet"
+-        )
+     cache_dir.mkdir(parents=True, exist_ok=True)
+     base = build_synthetic_cache(
+         cache_dir,
+         intrabar=mode == "intrabar",
+         correlates=signal != "mid",
+         trades=fill == "trades",
++        smt_minute_trades=True,
+     )
+     return dataclasses.replace(base, signal=signal, mode=mode, fill=fill)
+ 
+ 
+ def _corrupt_candles_from(cache_dir, ts):
+     for path in (cache_dir / "binance").glob("*/*.parquet"):
+         frame = pd.read_parquet(path)
+         frame.loc[frame["ts"] >= ts, ["open", "high", "low", "close"]] *= 1.5
+         frame.to_parquet(path, index=False)
+ 
+@@ -74,24 +70,23 @@ def _corrupt_quotes_before(cache_dir, asset, duration, ts):
+ 
+ 
+ def _same(a, b):
+     return (pd.isna(a) and pd.isna(b)) or a == b
+ 
+ 
+ def _bets(settings, cache_dir):
+     return run_backtest(settings, cache_dir).bets.set_index("slug")
+ 
+ 
+-def CASES(test):  # noqa: N802
+-    for name, values in (("fill", FILLS), ("mode", MODES), ("signal", SIGNALS)):
+-        test = pytest.mark.parametrize(name, values)(test)
+-    return test
++CASES = pytest.mark.parametrize(
++    "signal,mode,fill", list(itertools.product(SIGNALS, MODES, FILLS)), ids=lambda v: str(v)
++)
+ 
+ 
+ @CASES
+ def test_candles_from_the_decision_never_change_the_bet(tmp_path, signal, mode, fill):
+     settings = _build(tmp_path / "clean", signal, mode, fill)
+     clean = _bets(settings, tmp_path / "clean")
+     assert len(clean) > 0, f"no bets for {signal}/{mode}/{fill}: the guard would check nothing"
+ 
+     for i, (slug, bet) in enumerate(clean.iterrows()):
+         cache = tmp_path / f"candles_{i}"
+@@ -115,26 +110,28 @@ def test_quotes_before_decision_plus_latency_never_change_the_entry(
+ 
+     for i, (slug, bet) in enumerate(clean.iterrows()):
+         cache = tmp_path / f"quotes_{i}"
+         s = _build(cache, signal, mode, fill)
+         _corrupt_quotes_before(
+             cache, ASSET, DURATION, int(bet["decision_ts"]) + settings.latency_s
+         )
+ 
+         again = _bets(s, cache)
+ 
++        # other bets may legitimately change: their fills lie before this decision
+         assert slug in again.index
+-        assert again.loc[slug, "entry"] == bet["entry"], slug
+-        assert again.loc[slug, "quote_ts"] == bet["quote_ts"], slug
++        for col in SAME:
++            assert _same(again.loc[slug, col], bet[col]), f"{slug}: {col}"
+ 
+ 
+ def test_last_quote_does_read_quotes_before_the_decision(tmp_path):
+     clean_dir, bad_dir = tmp_path / "clean", tmp_path / "bad"
+-    settings = dataclasses.replace(_build(clean_dir, "mid", "after_close", "last_quote"))
++    settings = _build(clean_dir, "mid", "after_close", "last_quote")
+     clean = _bets(settings, clean_dir)
+     bad_settings = _build(bad_dir, "mid", "after_close", "last_quote")
+     decision_ts = int(clean.loc[WIN_SLUG, "decision_ts"])
+     _corrupt_quotes_before(bad_dir, ASSET, DURATION, decision_ts)
+ 
+     bad = _bets(bad_settings, bad_dir)
+ 
+-    assert WIN_SLUG not in bad.index or bad.loc[WIN_SLUG, "entry"] != clean.loc[WIN_SLUG, "entry"]
++    assert WIN_SLUG in bad.index
++    assert bad.loc[WIN_SLUG, "entry"] != clean.loc[WIN_SLUG, "entry"]
+diff --git a/tests/fixtures/synthetic_cache.py b/tests/fixtures/synthetic_cache.py
+index 04195e7..caf8722 100644
+--- a/tests/fixtures/synthetic_cache.py
++++ b/tests/fixtures/synthetic_cache.py
+@@ -136,20 +136,21 @@ def synthetic_market(start_ts: int, outcome: int) -> Market:
+         fee_known=True,
+     )
+ 
+ 
+ def build_synthetic_cache(
+     cache_dir: Path,
+     start_ts: int = START_TS,
+     intrabar: bool = False,
+     correlates: bool = False,
+     trades: bool = False,
++    smt_minute_trades: bool = False,
+ ) -> BacktestSettings:
+     """Write the cache under cache_dir and return the settings that cover it.
+ 
+     The settings price with fill="last_quote". With the defaults the backtest then finds
+     exactly two bets (a winning Up and a losing Down, both at entry 0.505 on quotes 30 s and
+     20 s before the decision, entry_delay_s -30 and -20), one signal without a price in the
+     last 120 s and one unresolved market. With fill="next_quote" it bets all three signals:
+     WIN Up, NO_PRICE Up and LOSS Down at 0.91, 0.51 and 0.91, on the points 30 s, 10 s and
+     20 s after the decision. start_ts must be a multiple of 5 minutes.
+ 
+@@ -160,20 +161,24 @@ def build_synthetic_cache(
+     NO_PRICE is bet too, Up at 0.51 on its point 10 s after the decision.
+ 
+     correlates=True also writes the correlates' candles, and the returned settings read only
+     the 30M SMT cycle (SMT_CYCLES). Their signal is still "mid"; with signal "smt" the
+     backtest bets Down on the LOSS window only, at entry 0.505, on the line SMT_LINE.
+ 
+     trades=True also writes the trades of _TRADES and marks WIN, LOSS and NO_PRICE synced.
+     With fill="trades" (and the default 2 s latency, 10 s window and $10 stake) WIN fills at
+     10 / (10 + 4 / 0.62) on the trade 5 s after its decision and LOSS at 0.30 on the one 4 s
+     after it, while NO_PRICE's $2 of Up buys fall short of the stake: no_fill.
++
++    smt_minute_trades=True (with trades and intrabar) adds a Down buy at 0.30 to the LOSS
++    window 4 s after the end of minute 1, where the intrabar SMT decides, so that
++    fill="trades" fills the smt bet too. The other trades are unchanged.
+     """
+     if start_ts % BAR_S:
+         raise ValueError(f"start_ts must be a multiple of {BAR_S}, got {start_ts}")
+     if not (MONTH_START_TS <= start_ts - MAX_WARMUP_S and start_ts + SPAN_S <= MONTH_END_TS):
+         raise ValueError(f"start_ts must leave the warm-up and the range inside {MONTH}")
+ 
+     path = one_minute_path(cache_dir)
+     path.parent.mkdir(parents=True, exist_ok=True)
+     _one_minute_frame(start_ts, intrabar).to_parquet(path, index=False)
+     if correlates:
+@@ -187,21 +192,25 @@ def build_synthetic_cache(
+         synthetic_market(start_ts + WIN_OFFSET, outcome=1),
+         synthetic_market(start_ts + NO_PRICE_OFFSET, outcome=0),
+         synthetic_market(start_ts + UNRESOLVED_OFFSET, outcome=-1),
+         synthetic_market(start_ts + LOSS_OFFSET, outcome=1),
+     ]
+     save_markets(cache_dir, ASSET, DURATION, markets_frame(markets))
+     price_points = _INTRABAR_PRICE_POINTS if intrabar else _PRICE_POINTS
+     save_prices(cache_dir, ASSET, DURATION, prices_frame(_price_rows(start_ts, price_points)))
+     if trades:
+         decision_s = SIGNAL_MINUTE * MINUTE_S if intrabar else 0
+-        save_trades(cache_dir, ASSET, DURATION, trades_frame(_trade_rows(start_ts, decision_s)))
++        rows = _trade_rows(start_ts, decision_s)
++        if smt_minute_trades and intrabar:
++            slug = slug_for(ASSET, DURATION, start_ts + LOSS_OFFSET)
++            rows.append((slug, start_ts + LOSS_OFFSET + MINUTE_S + 4, 0, "BUY", 0.30, 100.0))
++        save_trades(cache_dir, ASSET, DURATION, trades_frame(rows))
+         synced = {slug_for(ASSET, DURATION, start_ts + offset) for offset, _ in _TRADES}
+         save_trade_slugs(cache_dir, ASSET, DURATION, synced)
+ 
+     settings = BacktestSettings(
+         asset=ASSET,
+         duration=DURATION,
+         start_ts=start_ts,
+         end_ts=start_ts + SPAN_S,
+         tfs=("5m",),
+         mid=MidReactionCfg(),

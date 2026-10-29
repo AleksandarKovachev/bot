@@ -1,0 +1,1880 @@
+# Review package: snapshot t3-base..t3-head
+
+## Stat
+ src/po3bt/sim/backtest.py | 175 +++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++----------------------------
+ 1 file changed, 141 insertions(+), 34 deletions(-)
+ src/po3bt/ui_model.py | 4 ++--
+ 1 file changed, 2 insertions(+), 2 deletions(-)
+ tests/fixtures/synthetic_cache.py | 111 ++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++-----------------
+ 1 file changed, 94 insertions(+), 17 deletions(-)
+ tests/sim/test_backtest.py | 235 ++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++--------
+ 1 file changed, 223 insertions(+), 12 deletions(-)
+ tests/sim/test_intrabar_mode.py | 63 +++++++++++++++++++++++++++++++++++++++++++++++++++++----------
+ 1 file changed, 53 insertions(+), 10 deletions(-)
+ tests/test_ui_model.py | 28 ++++++++++++++++------------
+ 1 file changed, 16 insertions(+), 12 deletions(-)
+ tests/test_app.py | 67 ++++++++++++++++++++++++++++++++++++-------------------------------
+ 1 file changed, 36 insertions(+), 31 deletions(-)
+
+## Diff
+diff --git a/src/po3bt/sim/backtest.py b/src/po3bt/sim/backtest.py
+index 3a51127..851f4f9 100644
+--- a/src/po3bt/sim/backtest.py
++++ b/src/po3bt/sim/backtest.py
+@@ -2,60 +2,78 @@ import math
+ from collections import defaultdict
+ from collections.abc import Callable, Collection, Sequence
+ from dataclasses import dataclass
+ from pathlib import Path
+ 
+ import pandas as pd
+ 
+ from po3bt.data.bars import TF_SECONDS, resample
+ from po3bt.data.binance import load_1m
+ from po3bt.data.polymarket import WINDOW_S, slug_for, window_starts
+-from po3bt.data.store import load_markets, load_prices
++from po3bt.data.store import (
++    TRADE_COLUMNS,
++    load_markets,
++    load_prices,
++    load_trade_slugs,
++    load_trades,
++)
+ from po3bt.indicator.cycles import CYCLE_SPAN_S
+ from po3bt.indicator.smt import CORRELATES, smt_series
+ from po3bt.settings import BacktestSettings
+ from po3bt.signals.combine import decide_arrays, prepare
+ from po3bt.signals.confluence import confluence_decide
+ from po3bt.signals.intrabar import TfReading
+ from po3bt.signals.mid_reaction import mid_reaction_series
+ from po3bt.signals.smt_signal import smt_signal_series
+-from po3bt.sim.fees import bet_result, entry_quote, fee_per_share
++from po3bt.sim.fees import (
++    Fill,
++    bet_result,
++    fee_per_share,
++    last_quote_fill,
++    next_quote_fill,
++    trades_fill,
++)
+ from po3bt.sim.forming import MINUTE_SECS
+ from po3bt.sim.intrabar import (
+     first_confluence,
+     first_signal,
+     max_minute_for,
+     mid_reaction_sources,
+     smt_sources,
+ )
+ from po3bt.timeutil import ny_hour, ny_weekday, regime_of, session_of
+ 
+ SYMBOLS = {"btc": "BTCUSDT", "eth": "ETHUSDT", "sol": "SOLUSDT"}
+ WARMUP_BARS = 300  # bars of the longest timeframe loaded before start_ts so the ATR has settled
+ DAY_S = 86400
+ 
+ COUNT_KEYS = (
+     "expected", "missing", "windows", "signals", "bets", "no_signal", "conflict", "no_data",
+-    "no_price", "above_cap", "unresolved", "fee_unknown", "filtered", "overlap",
++    "no_price", "no_fill", "no_trades", "above_cap", "unresolved", "fee_unknown", "filtered",
++    "overlap",
+ )  # fmt: skip
+ NOT_A_SIGNAL = {"none": "no_signal", "conflict": "conflict", "no_data": "no_data"}
+ 
+ BET_DTYPES = {
+     "slug": "object", "start_ts": "int64", "decision_ts": "int64", "minute": "int64",
+     "dir": "int64", "signal": "object", "tfs": "object", "kind": "object", "mid": "float64",
+     "cycles": "object", "smt_cycle": "object", "overlap": "bool", "smt_x1": "float64",
+     "smt_y1": "float64", "smt_x2": "float64", "smt_y2": "float64", "entry": "float64",
+-    "entry_age_s": "int64", "fee_ps": "float64", "outcome": "int64", "won": "bool",
++    "entry_delay_s": "int64", "quote_ts": "int64", "fill": "object", "fee_ps": "float64",
++    "fee_rate": "float64", "fee_exponent": "float64", "outcome": "int64", "won": "bool",
+     "pnl": "float64", "stake": "float64", "session": "object", "hour": "int64",
+     "weekday": "int64", "regime": "object", "fee_regime": "object", "holdout": "bool",
+ }  # fmt: skip
+ 
++QUOTE_CAP = 0.99  # the most a quote fill pays per share; s.price_cap then skips a bet above it
++MAX_QUOTE_AGE_S = 120  # last_quote: the oldest quote before the decision it still takes
++
+ # The signals that read B, the SMT of the chart against its correlates.
+ _SMT_SIGNALS = frozenset({"smt", "confluence"})
+ # The frame columns a bet reads off the bar of A's largest fired timeframe, and of B's.
+ _MID_DETAIL = ("kind", "mid")
+ _SMT_DETAIL = ("cycles", "line_id", "x1", "y1", "x2", "y2")
+ 
+ 
+ @dataclass(frozen=True)
+ class BacktestResult:
+     bets: pd.DataFrame
+@@ -111,44 +129,57 @@ class _Decision:
+ def run_backtest(s: BacktestSettings, cache_dir: Path) -> BacktestResult:
+     """Place one fixed-stake bet per market window that opens in [start_ts, end_ts).
+ 
+     s.signal picks what a window bets on. "mid" is signal A, the PO3 mid reaction on s.tfs
+     combined by s.rule and s.rule_n. "smt" is signal B, the SMT of the chart against the
+     asset's correlates (CORRELATES) in s.smt, on s.smt_tfs combined by s.smt_rule and
+     s.smt_rule_n. "confluence" is signal C: A at t0 and B in the same direction, at t0 or
+     at one of the s.confluence_k windows before it. A signal that reads B also loads the
+     correlates, and its warm-up covers two windows of its longest cycle plus a day.
+ 
+-    In mode "after_close" a window opening at t0 is decided at t0 from timeframe bars that
+-    closed at or before t0, which hold only 1m candles with ts < t0, and is priced from the
+-    last quote at or before t0. Nothing from the window itself is read.
++    In mode "after_close" a window opening at t0 is decided at decision_ts = t0 from
++    timeframe bars that closed at or before t0, which hold only 1m candles with ts < t0.
++    Nothing from the window itself is read for the decision.
+ 
+     In mode "intrabar" the window itself is replayed minute by minute: at minute k = 1..N,
+     N = max_minute_for(s), every timeframe is read on its bar forming at t0 + 60k, built
+     from the 1m candles with ts < t0 + 60k, the correlates' as well as the chart's. The
+-    first minute whose combined signal fires bets on this window, priced from the last
+-    quote at or before t0 + 60k. Every signal can be read so: for confluence A and B must
+-    fire the same way at that same minute, so s.confluence_k applies to "after_close" only.
+-
+-    Either way a decision reads nothing from its decision time on, so the result has no
+-    lookahead. A bet records that decision_ts, the minute (0 after close) and entry_age_s,
+-    the age of its quote; the filters, the holdout and the New York context go by t0. It
+-    also records its signal; kind and mid from A's largest fired timeframe (None and NaN
+-    without A); and from B's the fired cycles, the longest of them as smt_cycle and its SMT
+-    line as smt_x1, smt_y1, smt_x2, smt_y2 ("" and NaN without B), as they stood at the
+-    decision. tfs joins the fired timeframes with "+", and for confluence reads
+-    "A:<A's tfs>|B:<B's tfs>".
++    first minute whose combined signal fires bets on this window, decided at decision_ts =
++    t0 + 60k. Every signal can be read so: for confluence A and B must fire the same way at
++    that same minute, so s.confluence_k applies to "after_close" only.
++
++    Either way a decision reads nothing from its decision time on, so it has no lookahead,
++    and the bet is then priced by s.fill (PRICERS), the same way in both modes:
++    "next_quote" buys at the first quote in [decision_ts + s.latency_s, that + s.max_wait_s];
++    "trades" walks the window's real buys of the bet's side in [decision_ts + s.latency_s,
++    that + s.fill_window_s] until s.stake is spent, at their own prices; and "last_quote"
++    buys at the last quote at or before decision_ts, at most MAX_QUOTE_AGE_S old, a price
++    from before the decision kept only as the optimistic baseline. A quote fill adds
++    s.premium and pays at most QUOTE_CAP. Fees are charged at the fill price.
++
++    A bet records that decision_ts, the minute (0 after close), its fill, quote_ts (the
++    second of the quote or of the last trade that priced it) and entry_delay_s = quote_ts -
++    decision_ts, negative only under "last_quote"; and the market's fee_rate and
++    fee_exponent (0 and 1 when it charges no fee). The filters, the holdout and the New York
++    context go by t0. It also records its signal; kind and mid from A's largest fired
++    timeframe (None and NaN without A); and from B's the fired cycles, the longest of them
++    as smt_cycle and its SMT line as smt_x1, smt_y1, smt_x2, smt_y2 ("" and NaN without B),
++    as they stood at the decision. tfs joins the fired timeframes with "+", and for
++    confluence reads "A:<A's tfs>|B:<B's tfs>".
+ 
+     windows counts the stored markets of the range, and each ends in exactly one of the counts:
+-    unresolved, fee_unknown, no_signal, conflict, no_data, filtered, no_price, above_cap or
+-    bets. signals counts the windows that had a signal, so it equals bets + filtered +
+-    no_price + above_cap. expected counts the range's market slugs (the repeated 1h slug of
++    unresolved, fee_unknown, no_signal, conflict, no_data, filtered, no_price, no_fill,
++    no_trades, above_cap or bets. signals counts the windows that had a signal, so it equals
++    bets + filtered + no_price + no_fill + no_trades + above_cap. A quote fill without a
++    quote in time is no_price; under "trades" a window whose trades were never synced is
++    no_trades, and one whose buys fall short of the stake no_fill; a fill above s.price_cap
++    is above_cap. expected counts the range's market slugs (the repeated 1h slug of
+     the DST fall-back day once), and missing = expected - windows are the ones not stored.
+     A decision is a conflict when its timeframes disagree, or when one timeframe's own bar
+     fired both ways (A reacting to bands on both sides, B with a bull and a bear SMT). An
+     intrabar window without a signal is a conflict if any of its minutes conflicted, else
+     no_data if none of them had data, else no_signal.
+ 
+     overlap counts the bets, a subset of bets and not an outcome, whose SMT line (B's
+     largest fired timeframe, the longest fired cycle, the line's id and the bet's direction,
+     since a bull and a bear line created on one bar share an id) already triggered an
+     earlier bet of the run; such a bet is flagged overlap. This goes by the line in every
+@@ -163,22 +194,21 @@ def run_backtest(s: BacktestSettings, cache_dir: Path) -> BacktestResult:
+     counts = dict.fromkeys(COUNT_KEYS, 0)
+     starts = window_starts(s.duration, s.start_ts, s.end_ts)
+     counts["expected"] = len({slug_for(s.asset, s.duration, ts) for ts in starts})
+     counts["windows"] = len(windows)
+     counts["missing"] = counts["expected"] - counts["windows"]
+     rows: list[dict] = []
+     triggered: set[tuple[str, str, int, int]] = set()  # the SMT lines that placed a bet so far
+ 
+     if windows:
+         decide = DECIDERS[s.mode](s, *_load_candles(s, cache_dir))
+-        prices = load_prices(cache_dir, s.asset, s.duration)
+-        points = _points_by_slug(prices, {window["slug"] for window in windows})
++        price = PRICERS[s.fill](s, cache_dir, {window["slug"] for window in windows})
+         holdout_from = s.start_ts + (1 - s.holdout_frac) * (s.end_ts - s.start_ts)
+ 
+         for window in windows:
+             t0 = window["start_ts"]
+             if window["outcome"] not in (0, 1):
+                 counts["unresolved"] += 1
+                 continue
+             if not window["fee_known"]:
+                 counts["fee_unknown"] += 1
+                 continue
+@@ -190,37 +220,34 @@ def run_backtest(s: BacktestSettings, cache_dir: Path) -> BacktestResult:
+             counts["signals"] += 1
+ 
+             session = session_of(t0) or "none"
+             hour = ny_hour(t0)
+             weekday = ny_weekday(t0)
+             if not _allowed(s, session, hour, weekday):
+                 counts["filtered"] += 1
+                 continue
+ 
+             decision_ts = t0 + MINUTE_SECS * decision.minute
+-            quote = entry_quote(
+-                points.get(window["slug"], []), decision_ts, decision.dir, s.premium
+-            )
+-            if quote is None:
+-                counts["no_price"] += 1
++            fill = price(window["slug"], decision_ts, decision.dir)
++            if not isinstance(fill, Fill):
++                counts[fill] += 1
+                 continue
+-            entry, entry_age_s = quote
++            entry = fill.price
+             if entry > s.price_cap:
+                 counts["above_cap"] += 1
+                 continue
+ 
+             counts["bets"] += 1
+             overlap = _overlaps(decision.line_key, triggered)
+             counts["overlap"] += overlap
+-            fee_ps = fee_per_share(
+-                entry, window["fee_rate"], window["fee_exponent"], window["fees_enabled"]
+-            )
++            fee_rate, fee_exponent = _fee_schedule(window)
++            fee_ps = fee_per_share(entry, fee_rate, fee_exponent, window["fees_enabled"])
+             won = (decision.dir == 1 and window["outcome"] == 1) or (
+                 decision.dir == -1 and window["outcome"] == 0
+             )
+             x1, y1, x2, y2 = decision.smt.line
+             rows.append(
+                 {
+                     "slug": window["slug"],
+                     "start_ts": t0,
+                     "decision_ts": decision_ts,
+                     "minute": decision.minute,
+@@ -230,22 +257,26 @@ def run_backtest(s: BacktestSettings, cache_dir: Path) -> BacktestResult:
+                     "kind": decision.kind,
+                     "mid": decision.mid,
+                     "cycles": decision.smt.cycles,
+                     "smt_cycle": decision.smt.cycle,
+                     "overlap": overlap,
+                     "smt_x1": x1,
+                     "smt_y1": y1,
+                     "smt_x2": x2,
+                     "smt_y2": y2,
+                     "entry": entry,
+-                    "entry_age_s": entry_age_s,
++                    "entry_delay_s": fill.quote_ts - decision_ts,
++                    "quote_ts": fill.quote_ts,
++                    "fill": s.fill,
+                     "fee_ps": fee_ps,
++                    "fee_rate": fee_rate,
++                    "fee_exponent": fee_exponent,
+                     "outcome": window["outcome"],
+                     "won": won,
+                     "pnl": bet_result(s.stake, entry, fee_ps, won),
+                     "stake": s.stake,
+                     "session": session,
+                     "hour": hour,
+                     "weekday": weekday,
+                     "regime": regime_of(t0, s.duration),
+                     "fee_regime": _fee_regime(window),
+                     "holdout": t0 >= holdout_from,
+@@ -432,20 +463,78 @@ def _confluence_intrabar(
+ # the intrabar decision of each signal
+ _INTRABAR_SIGNALS = {
+     "mid": _mid_intrabar,
+     "smt": _smt_intrabar,
+     "confluence": _confluence_intrabar,
+ }
+ 
+ # each mode builds, once per run, the decision of a window from its open t0
+ DECIDERS = {"after_close": _after_close, "intrabar": _intrabar}
+ 
++# The price of a bet, from (slug, decision_ts, dir): its Fill, or the count a window without
++# one ends in.
++Pricer = Callable[[str, int, int], Fill | str]
++
++
++def _next_quote(s: BacktestSettings, cache_dir: Path, slugs: Collection[str]) -> Pricer:
++    # the first quote from decision_ts + s.latency_s on, at most s.max_wait_s after that
++    points = _points_by_slug(load_prices(cache_dir, s.asset, s.duration), slugs)
++
++    def price(slug: str, decision_ts: int, direction: int) -> Fill | str:
++        fill = next_quote_fill(
++            points.get(slug, []),
++            decision_ts,
++            direction,
++            s.premium,
++            QUOTE_CAP,
++            s.latency_s,
++            s.max_wait_s,
++        )
++        return "no_price" if fill is None else fill
++
++    return price
++
++
++def _last_quote(s: BacktestSettings, cache_dir: Path, slugs: Collection[str]) -> Pricer:
++    # the last quote at or before decision_ts, at most MAX_QUOTE_AGE_S old: a price from
++    # before the decision, so it is optimistic
++    points = _points_by_slug(load_prices(cache_dir, s.asset, s.duration), slugs)
++
++    def price(slug: str, decision_ts: int, direction: int) -> Fill | str:
++        fill = last_quote_fill(
++            points.get(slug, []), decision_ts, direction, s.premium, QUOTE_CAP, MAX_QUOTE_AGE_S
++        )
++        return "no_price" if fill is None else fill
++
++    return price
++
++
++def _trades(s: BacktestSettings, cache_dir: Path, slugs: Collection[str]) -> Pricer:
++    # the window's real buys from decision_ts + s.latency_s on, for s.fill_window_s, until
++    # s.stake is spent; only a window whose trades were synced has trades to read
++    synced = load_trade_slugs(cache_dir, s.asset, s.duration)
++    trades = _trades_by_slug(load_trades(cache_dir, s.asset, s.duration), slugs)
++
++    def price(slug: str, decision_ts: int, direction: int) -> Fill | str:
++        if slug not in synced:
++            return "no_trades"
++        fill = trades_fill(
++            trades.get(slug, []), decision_ts, direction, s.stake, s.latency_s, s.fill_window_s
++        )
++        return "no_fill" if fill is None else fill
++
++    return price
++
++
++# each fill model builds, once per run, the price of a bet on one of the windows in slugs
++PRICERS = {"next_quote": _next_quote, "trades": _trades, "last_quote": _last_quote}
++
+ 
+ def _check_supported(s: BacktestSettings) -> None:
+     if s.asset not in SYMBOLS:
+         raise ValueError(f"unsupported asset {s.asset!r}, expected one of {list(SYMBOLS)}")
+     if s.duration not in WINDOW_S:
+         raise ValueError(f"unsupported duration {s.duration!r}, expected one of {list(WINDOW_S)}")
+     _check_timeframes(s.tfs, "")
+     _check_timeframes(s.smt_tfs, "SMT ")
+     correlates = CORRELATES[s.asset]
+     if s.signal != "mid" and s.smt.min_corr > len(correlates):
+@@ -555,22 +644,40 @@ def _points_by_slug(
+ ) -> defaultdict[str, list[tuple[int, float]]]:
+     wanted = prices[prices["slug"].isin(slugs)]
+     points = defaultdict(list)
+     for slug, t, p_up in zip(
+         wanted["slug"].tolist(), wanted["t"].tolist(), wanted["p_up"].tolist()
+     ):
+         points[slug].append((t, p_up))
+     return points
+ 
+ 
++def _trades_by_slug(
++    trades: pd.DataFrame, slugs: Collection[str]
++) -> defaultdict[str, list[tuple[int, int, str, float, float]]]:
++    # each slug's trades as (t, outcome, side, price, size), in stored order
++    wanted = trades[trades["slug"].isin(slugs)]
++    by_slug = defaultdict(list)
++    for slug, *trade in zip(*(wanted[column].tolist() for column in TRADE_COLUMNS)):
++        by_slug[slug].append(tuple(trade))
++    return by_slug
++
++
+ def _allowed(s: BacktestSettings, session: str, hour: int, weekday: int) -> bool:
+     return (
+         (s.sessions is None or session in s.sessions)
+         and (s.hours is None or hour in s.hours)
+         and (s.weekdays is None or weekday in s.weekdays)
+     )
+ 
+ 
++def _fee_schedule(window: dict) -> tuple[float, float]:
++    # the market's (fee_rate, fee_exponent); (0, 1) when it charges no fee
++    if not window["fees_enabled"]:
++        return 0.0, 1.0
++    return window["fee_rate"], window["fee_exponent"]
++
++
+ def _fee_regime(window: dict) -> str:
+     if not window["fees_enabled"]:
+         return "none"
+     return f"{window['fee_rate']}^{window['fee_exponent']}"
+diff --git a/src/po3bt/ui_model.py b/src/po3bt/ui_model.py
+index 8056139..84669f5 100644
+--- a/src/po3bt/ui_model.py
++++ b/src/po3bt/ui_model.py
+@@ -378,21 +378,21 @@ def summary_note(summary: dict) -> str:
+         f"{wins} {'win' if wins == 1 else 'wins'} of {n} {'bet' if n == 1 else 'bets'}, "
+         f"95% CI {fmt_pct(summary['ci_low'])} to {fmt_pct(summary['ci_high'])}, "
+         f"longest losing streak {summary['longest_losing_streak']}, "
+         f"average entry {summary['avg_entry']:.3f}"
+     )
+ 
+ 
+ def stale_quote_share(bets: pd.DataFrame) -> float:
+     if bets.empty:
+         return math.nan
+-    return float((bets["entry_age_s"] > STALE_QUOTE_S).mean())
++    return float((bets["entry_delay_s"] < -STALE_QUOTE_S).mean())
+ 
+ 
+ def approximation_note(bets: pd.DataFrame) -> str | None:
+     share = stale_quote_share(bets)
+     if share > APPROX_WARN_ABOVE:
+         return (
+             f"Entry prices are approximate: {fmt_pct(share)} of bets use a quote "
+             f"older than {STALE_QUOTE_S} s"
+         )
+     return None
+@@ -505,21 +505,21 @@ def trade_labels(ordered: pd.DataFrame) -> list[str]:
+ def trades_view(ordered: pd.DataFrame) -> pd.DataFrame:
+     view = pd.DataFrame(
+         {
+             "Start (UTC)": _utc_times(ordered, "%Y-%m-%d %H:%M"),
+             "Minute": ordered["minute"],
+             "Side": ordered["dir"].map(_side),
+             "Timeframes": ordered["tfs"],
+             "Level": ordered["kind"],
+             "Mid": ordered["mid"],
+             "Entry": ordered["entry"],
+-            "Quote age (s)": ordered["entry_age_s"],
++            "Fill delay (s)": ordered["entry_delay_s"],
+             "Fee/share": ordered["fee_ps"],
+             "Result": ordered["won"].map({True: "Win", False: "Loss"}),
+             "PnL": ordered["pnl"],
+             "Session": ordered["session"],
+             "Hour (NY)": ordered["hour"],
+             "Weekday (NY)": ordered["weekday"].map(lambda day: WEEKDAY_NAMES[day]),
+             "Regime": ordered["regime"],
+             "Fee regime": ordered["fee_regime"],
+             "Sample": ordered["holdout"].map({True: "Holdout", False: "In-sample"}),
+             "Market": ordered["slug"],
+diff --git a/tests/fixtures/synthetic_cache.py b/tests/fixtures/synthetic_cache.py
+index 716feb2..04195e7 100644
+--- a/tests/fixtures/synthetic_cache.py
++++ b/tests/fixtures/synthetic_cache.py
+@@ -1,11 +1,11 @@
+-"""A tiny deterministic cache for backtest tests: Binance 1m candles, four markets and their prices.
++"""A tiny deterministic cache for backtest tests: 1m candles, four markets, prices and trades.
+ 
+ Every 5m bar is flat at 4150 except four crafted ones, each read by one market at its open.
+ With po3=81 the grid is D=81 from dr_low=4131 (RHRL 4131, FCL 4158, EQ 4171.5, FCL 4185,
+ RHRL 4212), so the crafted bars react as follows (reversal, beyond-mid close):
+ 
+     bar before the WIN window        5m: +1 on RHRL 4131    1m (last candle): +1 on FCL 4158
+     bar before the NO_PRICE window   5m: +1 on RHRL 4131    1m (last candle): -1 on FCL 4158
+     bar before the UNRESOLVED window 5m: +1 on RHRL 4131    1m: silent
+     bar before the LOSS window       5m: -1 on RHRL 4212    1m: silent
+ 
+@@ -19,29 +19,44 @@ on its second candle), and the quotes sit inside the windows, around the end of
+ 
+ With correlates=True the asset's three correlates (ETH, SOL, ADA) get 1m candles too, over
+ the same minutes. Each is flat at its level, except one ETH candle in the 30M cycle window
+ [14:30, 15:00Z) whose high is 10 above it. On the 30M cycle on 5m, the chart's high of that
+ window, 4162, beats the one before (4150) and so does ETH's: no divergence. In the next
+ window [15:00, 15:30Z) the bar before the LOSS window takes the chart's previous high with
+ 4213 while ETH stays below its 3310: a bear SMT, new on that bar, forming until the window
+ ends and on chart (protected) after it. No other 30M SMT forms. The correlates are the same
+ in the intrabar layout, where the bear SMT moves with the crafted bars to the LOSS window's
+ own forming bar.
++
++The returned settings price with fill="last_quote" (the last quote at or before the
++decision), the pricing the tests' expected numbers were first written for; the quotes after
++each decision give fill="next_quote" numbers of its own (see _PRICE_POINTS). With
++trades=True the WIN, LOSS and NO_PRICE markets also get taker trades (_TRADES), timed from
++each decision, and are marked synced, so fill="trades" prices WIN and LOSS and finds too
++little volume on NO_PRICE.
+ """
+ 
+ import dataclasses
+ from pathlib import Path
+ 
+ import pandas as pd
+ 
+ from po3bt.data.polymarket import Market, slug_for
+-from po3bt.data.store import markets_frame, prices_frame, save_markets, save_prices
++from po3bt.data.store import (
++    markets_frame,
++    prices_frame,
++    save_markets,
++    save_prices,
++    save_trade_slugs,
++    save_trades,
++    trades_frame,
++)
+ from po3bt.indicator.smt import CORRELATES
+ from po3bt.settings import BacktestSettings
+ from po3bt.signals.mid_reaction import MidReactionCfg
+ from po3bt.signals.smt_signal import SmtCfg
+ 
+ ASSET = "btc"
+ DURATION = "5m"
+ SYMBOL = "BTCUSDT"
+ CORRELATE_SYMBOLS = CORRELATES[ASSET]  # ("ETHUSDT", "SOLUSDT", "ADAUSDT")
+ CORRELATE_LEVELS = (3300.0, 200.0, 1.0)
+@@ -116,35 +131,49 @@ def synthetic_market(start_ts: int, outcome: int) -> Market:
+         price_to_beat=4150.0,
+         final_price=None if outcome < 0 else 4160.0,
+         fee_rate=FEE_RATE,
+         fee_exponent=FEE_EXPONENT,
+         fees_enabled=True,
+         fee_known=True,
+     )
+ 
+ 
+ def build_synthetic_cache(
+-    cache_dir: Path, start_ts: int = START_TS, intrabar: bool = False, correlates: bool = False
++    cache_dir: Path,
++    start_ts: int = START_TS,
++    intrabar: bool = False,
++    correlates: bool = False,
++    trades: bool = False,
+ ) -> BacktestSettings:
+     """Write the cache under cache_dir and return the settings that cover it.
+ 
+-    With the defaults the backtest finds exactly two bets (a winning Up and a losing Down,
+-    both at entry 0.505), one signal without a price in the last 120 s and one unresolved
+-    market. start_ts must be a multiple of 5 minutes.
++    The settings price with fill="last_quote". With the defaults the backtest then finds
++    exactly two bets (a winning Up and a losing Down, both at entry 0.505 on quotes 30 s and
++    20 s before the decision, entry_delay_s -30 and -20), one signal without a price in the
++    last 120 s and one unresolved market. With fill="next_quote" it bets all three signals:
++    WIN Up, NO_PRICE Up and LOSS Down at 0.91, 0.51 and 0.91, on the points 30 s, 10 s and
++    20 s after the decision. start_ts must be a multiple of 5 minutes.
+ 
+     intrabar=True writes the intrabar layout instead and returns intrabar settings. The
+     backtest then bets the same two windows at minute 2: the Up at 0.56 on a 30 s old quote
+-    and the Down at 0.61 on a 100 s old one.
++    and the Down at 0.61 on a 100 s old one. With fill="next_quote" the Up fills at 0.91 on
++    the point 30 s after the decision and the Down at 0.91 on the one 10 s after it, and
++    NO_PRICE is bet too, Up at 0.51 on its point 10 s after the decision.
+ 
+     correlates=True also writes the correlates' candles, and the returned settings read only
+     the 30M SMT cycle (SMT_CYCLES). Their signal is still "mid"; with signal "smt" the
+     backtest bets Down on the LOSS window only, at entry 0.505, on the line SMT_LINE.
++
++    trades=True also writes the trades of _TRADES and marks WIN, LOSS and NO_PRICE synced.
++    With fill="trades" (and the default 2 s latency, 10 s window and $10 stake) WIN fills at
++    10 / (10 + 4 / 0.62) on the trade 5 s after its decision and LOSS at 0.30 on the one 4 s
++    after it, while NO_PRICE's $2 of Up buys fall short of the stake: no_fill.
+     """
+     if start_ts % BAR_S:
+         raise ValueError(f"start_ts must be a multiple of {BAR_S}, got {start_ts}")
+     if not (MONTH_START_TS <= start_ts - MAX_WARMUP_S and start_ts + SPAN_S <= MONTH_END_TS):
+         raise ValueError(f"start_ts must leave the warm-up and the range inside {MONTH}")
+ 
+     path = one_minute_path(cache_dir)
+     path.parent.mkdir(parents=True, exist_ok=True)
+     _one_minute_frame(start_ts, intrabar).to_parquet(path, index=False)
+     if correlates:
+@@ -156,29 +185,35 @@ def build_synthetic_cache(
+ 
+     markets = [
+         synthetic_market(start_ts + WIN_OFFSET, outcome=1),
+         synthetic_market(start_ts + NO_PRICE_OFFSET, outcome=0),
+         synthetic_market(start_ts + UNRESOLVED_OFFSET, outcome=-1),
+         synthetic_market(start_ts + LOSS_OFFSET, outcome=1),
+     ]
+     save_markets(cache_dir, ASSET, DURATION, markets_frame(markets))
+     price_points = _INTRABAR_PRICE_POINTS if intrabar else _PRICE_POINTS
+     save_prices(cache_dir, ASSET, DURATION, prices_frame(_price_rows(start_ts, price_points)))
++    if trades:
++        decision_s = SIGNAL_MINUTE * MINUTE_S if intrabar else 0
++        save_trades(cache_dir, ASSET, DURATION, trades_frame(_trade_rows(start_ts, decision_s)))
++        synced = {slug_for(ASSET, DURATION, start_ts + offset) for offset, _ in _TRADES}
++        save_trade_slugs(cache_dir, ASSET, DURATION, synced)
+ 
+     settings = BacktestSettings(
+         asset=ASSET,
+         duration=DURATION,
+         start_ts=start_ts,
+         end_ts=start_ts + SPAN_S,
+         tfs=("5m",),
+         mid=MidReactionCfg(),
+         po3=81,
++        fill="last_quote",
+     )
+     if correlates:
+         settings = dataclasses.replace(settings, smt=SmtCfg(cycles=SMT_CYCLES))
+     return dataclasses.replace(settings, mode="intrabar") if intrabar else settings
+ 
+ 
+ def _one_minute_frame(start_ts: int, intrabar: bool) -> pd.DataFrame:
+     shift = BAR_S if intrabar else 0
+     kinds = {offset + shift: kind for offset, kind in _BAR_KIND_BY_OFFSET.items()}
+     rows = []
+@@ -193,43 +228,85 @@ def _one_minute_frame(start_ts: int, intrabar: bool) -> pd.DataFrame:
+ 
+ 
+ def _correlate_frame(start_ts: int, level: float, bump: float) -> pd.DataFrame:
+     rows = []
+     for ts in range(start_ts - WARMUP_S, start_ts + SPAN_S, MINUTE_S):
+         high = level + bump if ts == start_ts + ETH_BUMP_OFFSET else level
+         rows.append((ts, level, high, level, level, 1.0))
+     return pd.DataFrame(rows, columns=["ts", "open", "high", "low", "close", "volume"])
+ 
+ 
+-# Up prices around each open, as (seconds from the open, p_up); points after the open must
+-# never be used.
++# Up prices around each open, as (seconds from the open, p_up). fill="last_quote" never uses
++# the points after the open, and fill="next_quote" uses only those.
+ _PRICE_POINTS = (
+-    # the point 30 s before the open is used: Up at 0.495 + 0.01 premium = 0.505
++    # last_quote uses the point 30 s before the open: Up at 0.495 + 0.01 premium = 0.505;
++    # next_quote the one 30 s after it: Up at 0.90 + 0.01 = 0.91
+     (WIN_OFFSET, [(-90, 0.45), (-30, 0.495), (30, 0.90)]),
+-    # Down at 1 - 0.505 + 0.01 premium = 0.505
++    # last_quote: the point 20 s before the open, Down at 1 - 0.505 + 0.01 = 0.505;
++    # next_quote: the one 20 s after it, Down at 1 - 0.10 + 0.01 = 0.91
+     (LOSS_OFFSET, [(-20, 0.505), (20, 0.10)]),
+-    # the only point before the open is older than the 120 s staleness limit
++    # the only point before the open is older than the 120 s staleness limit; next_quote
++    # buys Up at 0.50 + 0.01 = 0.51 on the point 10 s after the open
+     (NO_PRICE_OFFSET, [(-200, 0.50), (10, 0.50)]),
+     (UNRESOLVED_OFFSET, [(-20, 0.50)]),
+ )
+-# The same windows decided at the end of minute 2 (120 s after the open); points after it
+-# must never be used.
++# The same windows decided at the end of minute 2 (120 s after the open), with the same use
++# of the points before and after it.
+ _INTRABAR_PRICE_POINTS = (
+-    # the point 30 s before the decision is used: Up at 0.55 + 0.01 premium = 0.56
++    # last_quote uses the point 30 s before the decision: Up at 0.55 + 0.01 premium = 0.56;
++    # next_quote the one 30 s after it: Up at 0.90 + 0.01 = 0.91
+     (WIN_OFFSET, [(-30, 0.495), (90, 0.55), (150, 0.90)]),
+-    # the point 100 s before the decision is used: Down at 1 - 0.40 + 0.01 premium = 0.61
++    # last_quote: the point 100 s before the decision, Down at 1 - 0.40 + 0.01 = 0.61;
++    # next_quote: the one 10 s after it, Down at 1 - 0.10 + 0.01 = 0.91
+     (LOSS_OFFSET, [(-20, 0.505), (20, 0.40), (130, 0.10)]),
+-    # the last point before the decision is 130 s old, over the 120 s staleness limit
++    # the last point before the decision is 130 s old, over the 120 s staleness limit;
++    # next_quote buys Up at 0.50 + 0.01 = 0.51 on the one 10 s after it
+     (NO_PRICE_OFFSET, [(-10, 0.50), (130, 0.50)]),
+     (UNRESOLVED_OFFSET, [(60, 0.50)]),
+ )
++# Taker trades as (seconds from the decision, outcome 1 Up / 0 Down, side, price, size), the
++# decision being the open after close and the end of minute 2 intrabar. With the default 2 s
++# latency and 10 s window, fill="trades" walks the buys of the bet's outcome from +2 s to
++# +12 s until the $10 stake is spent.
++_TRADES = (
++    # WIN bets Up: 10 shares at 0.60 ($6), then $4 of the 0.62 ones, 4 / 0.62 shares; the buy
++    # at +1 s comes before the latency, the one at -5 s before the decision, and the Down buy
++    # and the Up sell are not the bet's
++    (
++        WIN_OFFSET,
++        [
++            (1, 1, "BUY", 0.40, 100.0),
++            (3, 1, "BUY", 0.60, 10.0),
++            (4, 0, "BUY", 0.45, 100.0),
++            (4, 1, "SELL", 0.58, 100.0),
++            (5, 1, "BUY", 0.62, 20.0),
++            (-5, 1, "BUY", 0.10, 1000.0),
++        ],
++    ),
++    # LOSS bets Down: $30 of Down buys at 0.30 cover the stake at once
++    (LOSS_OFFSET, [(4, 0, "BUY", 0.30, 100.0)]),
++    # NO_PRICE bets Up: $2 of Up buys, too little for the stake
++    (NO_PRICE_OFFSET, [(3, 1, "BUY", 0.50, 4.0), (3, 0, "BUY", 0.50, 4.0)]),
++)
+ 
+ 
+ def _price_rows(
+     start_ts: int, price_points: tuple[tuple[int, list[tuple[int, float]]], ...]
+ ) -> list[tuple[str, int, float]]:
+     rows = []
+     for offset, points in price_points:
+         t0 = start_ts + offset
+         slug = slug_for(ASSET, DURATION, t0)
+         rows.extend((slug, t0 + delta, p_up) for delta, p_up in points)
+     return rows
++
++
++def _trade_rows(
++    start_ts: int, decision_s: int
++) -> list[tuple[str, int, int, str, float, float]]:
++    # each window's trades, timed from its decision decision_s after the open
++    rows = []
++    for offset, trades in _TRADES:
++        t0 = start_ts + offset
++        slug = slug_for(ASSET, DURATION, t0)
++        rows.extend((slug, t0 + decision_s + delta, *trade) for delta, *trade in trades)
++    return rows
+diff --git a/tests/sim/test_backtest.py b/tests/sim/test_backtest.py
+index 5586ad1..b10e4cd 100644
+--- a/tests/sim/test_backtest.py
++++ b/tests/sim/test_backtest.py
+@@ -28,54 +28,60 @@ from fixtures.synthetic_cache import (
+     build_synthetic_cache,
+     one_minute_path,
+     synthetic_market,
+ )
+ 
+ from po3bt.data.polymarket import slug_for, window_starts
+ from po3bt.data.sync import BINANCE_SYMBOLS
+ from po3bt.data.store import (
+     load_markets,
+     load_prices,
++    load_trade_slugs,
+     markets_frame,
+     prices_frame,
+     save_markets,
+     save_prices,
++    save_trade_slugs,
+ )
+ from po3bt.indicator.smt import CORRELATES, SmtLine
+-from po3bt.settings import BacktestSettings
++from po3bt.settings import FILLS, BacktestSettings
+ from po3bt.signals.intrabar import TfReading
+ from po3bt.signals.mid_reaction import MidReactionCfg
+ from po3bt.signals.smt_signal import SmtCfg
+ from po3bt.sim import backtest
+ from po3bt.sim.backtest import run_backtest
+ from po3bt.sim.fees import bet_result, fee_per_share
+ 
+ WIN_T0 = START_TS + WIN_OFFSET
++NO_PRICE_T0 = START_TS + NO_PRICE_OFFSET
+ LOSS_T0 = START_TS + LOSS_OFFSET
+ 
+ BET_COLUMNS = [
+     "slug", "start_ts", "decision_ts", "minute", "dir", "signal", "tfs", "kind", "mid",
+     "cycles", "smt_cycle", "overlap", "smt_x1", "smt_y1", "smt_x2", "smt_y2", "entry",
+-    "entry_age_s", "fee_ps", "outcome", "won", "pnl", "stake", "session", "hour", "weekday",
+-    "regime", "fee_regime", "holdout",
++    "entry_delay_s", "quote_ts", "fill", "fee_ps", "fee_rate", "fee_exponent", "outcome",
++    "won", "pnl", "stake", "session", "hour", "weekday", "regime", "fee_regime", "holdout",
+ ]  # fmt: skip
+ SMT_COLUMNS = [
+     "signal", "cycles", "smt_cycle", "overlap", "smt_x1", "smt_y1", "smt_x2", "smt_y2"
+ ]  # fmt: skip
+ COUNT_KEYS = {
+     "expected", "missing", "windows", "signals", "bets", "no_signal", "conflict", "no_data",
+-    "no_price", "above_cap", "unresolved", "fee_unknown", "filtered", "overlap",
++    "no_price", "no_fill", "no_trades", "above_cap", "unresolved", "fee_unknown", "filtered",
++    "overlap",
+ }  # fmt: skip
+ OUTCOMES = (
+     "unresolved", "fee_unknown", "no_signal", "conflict", "no_data", "filtered", "no_price",
+-    "above_cap", "bets",
++    "no_fill", "no_trades", "above_cap", "bets",
+ )  # fmt: skip
++# the outcomes of a window with a signal
++SIGNAL_OUTCOMES = ("bets", "filtered", "no_price", "no_fill", "no_trades", "above_cap")
+ WINDOWS_IN_AN_HOUR = 12
+ DECISION_FIELDS = ["slug", "start_ts", "dir", "tfs", "kind", "mid", "entry"]
+ SMT_DECISION_FIELDS = [*DECISION_FIELDS, *SMT_COLUMNS]
+ ENTRY = 0.505
+ FEE_PS = fee_per_share(ENTRY, FEE_RATE, FEE_EXPONENT, True)
+ # Keeps the warm-up of a day-long SMT cycle (3 days) or of 300 15m bars inside the month.
+ WALK_START_TS = MONTH_START_TS + 4 * 86400
+ 
+ 
+ @pytest.fixture(autouse=True)
+@@ -199,23 +205,28 @@ def random_walk_cache(cache_dir, start_ts, end_ts, correlates=False):
+     markets = [
+         synthetic_market(t0, outcome=int(rng.integers(0, 2)))
+         for t0 in window_starts(DURATION, start_ts, end_ts)
+     ]
+     save_markets(cache_dir, ASSET, DURATION, markets_frame(markets))
+     points = [(market.slug, market.start_ts - 30, 0.5) for market in markets]
+     save_prices(cache_dir, ASSET, DURATION, prices_frame(points))
+ 
+ 
+ def walk_settings(**overrides):
++    # priced, as random_walk_cache quotes, by the last quote before the open
+     end_ts = WALK_START_TS + 86400
+     return BacktestSettings(
+-        asset=ASSET, duration=DURATION, start_ts=WALK_START_TS, end_ts=end_ts, **overrides
++        asset=ASSET,
++        duration=DURATION,
++        start_ts=WALK_START_TS,
++        end_ts=end_ts,
++        **{"fill": "last_quote", **overrides},
+     )
+ 
+ 
+ def test_counts_classify_every_window_of_the_synthetic_cache(tmp_path, settings):
+     result = run_backtest(settings, tmp_path)
+ 
+     assert result.counts == counts_of(windows=4, signals=3, bets=2, no_price=1, unresolved=1)
+ 
+ 
+ def test_pnl_sums_one_winning_and_one_losing_bet_at_the_same_entry(tmp_path, settings):
+@@ -271,21 +282,21 @@ def test_down_outcome_makes_the_up_bet_lose_and_the_down_bet_win(tmp_path, setti
+     )
+ 
+ 
+ def test_mode_1_unchanged(tmp_path, settings):
+     result = run_backtest(settings, tmp_path)
+ 
+     bets = result.bets
+     assert settings.mode == "after_close"
+     assert list(bets["start_ts"]) == list(bets["decision_ts"]) == [WIN_T0, LOSS_T0]
+     assert list(bets["minute"]) == [0, 0]
+-    assert list(bets["entry_age_s"]) == [30, 20]  # the quotes 30 s and 20 s before the opens
++    assert list(bets["entry_delay_s"]) == [-30, -20]  # quotes 30 s and 20 s before the opens
+     assert result.counts == counts_of(windows=4, signals=3, bets=2, no_price=1, unresolved=1)
+ 
+ 
+ @pytest.mark.parametrize("max_minute", [1, 4, 30])
+ def test_mode_1_ignores_max_minute(tmp_path, settings, max_minute):
+     expected = run_backtest(settings, tmp_path)
+ 
+     result = run_backtest(dataclasses.replace(settings, max_minute=max_minute), tmp_path)
+ 
+     pd.testing.assert_frame_equal(result.bets, expected.bets)
+@@ -320,24 +331,25 @@ def test_holdout_fraction_extremes_cover_none_or_all_of_the_range(
+     result = run_backtest(s, tmp_path)
+ 
+     assert list(result.bets["holdout"]) == expected
+ 
+ 
+ def test_bets_have_numeric_dtypes_and_bool_flags(tmp_path, settings):
+     result = run_backtest(settings, tmp_path)
+ 
+     dtypes = result.bets.dtypes.astype(str).to_dict()
+     assert dtypes["start_ts"] == dtypes["dir"] == dtypes["outcome"] == "int64"
+-    assert dtypes["decision_ts"] == dtypes["minute"] == dtypes["entry_age_s"] == "int64"
+-    assert dtypes["hour"] == dtypes["weekday"] == "int64"
++    assert dtypes["decision_ts"] == dtypes["minute"] == dtypes["entry_delay_s"] == "int64"
++    assert dtypes["quote_ts"] == dtypes["hour"] == dtypes["weekday"] == "int64"
+     assert dtypes["won"] == dtypes["holdout"] == "bool"
+-    for column in ("mid", "entry", "fee_ps", "pnl", "stake"):
++    assert dtypes["fill"] == "object"
++    for column in ("mid", "entry", "fee_ps", "fee_rate", "fee_exponent", "pnl", "stake"):
+         assert dtypes[column] == "float64"
+ 
+ 
+ def test_stake_and_premium_flow_into_entry_and_pnl(tmp_path, settings):
+     s = dataclasses.replace(settings, stake=20.0, premium=0.02)
+ 
+     result = run_backtest(s, tmp_path)
+ 
+     win = result.bets.iloc[0]
+     entry = 0.495 + 0.02
+@@ -481,20 +493,210 @@ def test_price_cap_above_the_entry_skips_the_bet_as_above_cap(tmp_path, settings
+ 
+ 
+ def test_price_cap_above_the_entry_keeps_the_bets(tmp_path, settings):
+     s = dataclasses.replace(settings, price_cap=0.51)
+ 
+     result = run_backtest(s, tmp_path)
+ 
+     assert result.counts["bets"] == 2 and result.counts["above_cap"] == 0
+ 
+ 
++# --- the fill models ----------------------------------------------------------------------
++
++
++def trades_settings(cache_dir, **overrides):
++    return dataclasses.replace(
++        build_synthetic_cache(cache_dir, trades=True), **{"fill": "trades", **overrides}
++    )
++
++
++def unsync_trades(cache_dir, *t0s):
++    synced = load_trade_slugs(cache_dir, ASSET, DURATION)
++    dropped = {slug_for(ASSET, DURATION, t0) for t0 in t0s}
++    save_trade_slugs(cache_dir, ASSET, DURATION, synced - dropped)
++
++
++def test_every_fill_model_has_a_pricer():
++    assert set(backtest.PRICERS) == set(FILLS)
++
++
++def test_next_quote_prices_from_the_first_point_after_decision_plus_latency(tmp_path, settings):
++    s = dataclasses.replace(settings, fill="next_quote")
++
++    result = run_backtest(s, tmp_path)
++
++    bets = result.bets
++    assert list(bets["start_ts"]) == [WIN_T0, NO_PRICE_T0, LOSS_T0]
++    assert list(bets["dir"]) == [1, 1, -1]
++    # Up at 0.90 + 0.01, Up at 0.50 + 0.01 and Down at 1 - 0.10 + 0.01, all after the open
++    assert list(bets["entry"]) == pytest.approx([0.91, 0.51, 0.91])
++    assert list(bets["entry_delay_s"]) == [30, 10, 20]
++    assert list(bets["quote_ts"]) == [WIN_T0 + 30, NO_PRICE_T0 + 10, LOSS_T0 + 20]
++    assert list(bets["fill"]) == ["next_quote"] * 3
++    assert list(bets["fee_ps"]) == pytest.approx(
++        [fee_per_share(entry, FEE_RATE, FEE_EXPONENT, True) for entry in (0.91, 0.51, 0.91)]
++    )
++    assert result.counts["no_price"] == 0
++    assert result.counts == counts_of(windows=4, signals=3, bets=3, unresolved=1)
++
++
++@pytest.mark.parametrize(
++    ("overrides", "bet_t0s"),
++    [
++        # from 20 s after the open: NO_PRICE's point at +10 s is too early, LOSS's at +20 s is
++        # just in time
++        ({"latency_s": 20}, [WIN_T0, LOSS_T0]),
++        # up to 2 + 15 s after the open: only NO_PRICE's point at +10 s comes in time
++        ({"max_wait_s": 15}, [NO_PRICE_T0]),
++        ({"latency_s": 0, "max_wait_s": 10}, [NO_PRICE_T0]),  # and so it does up to +10 s
++    ],
++)
++def test_next_quote_waits_for_the_latency_and_at_most_max_wait(
++    tmp_path, settings, overrides, bet_t0s
++):
++    s = dataclasses.replace(settings, fill="next_quote", **overrides)
++
++    result = run_backtest(s, tmp_path)
++
++    assert list(result.bets["start_ts"]) == bet_t0s
++    assert result.counts["no_price"] == 3 - len(bet_t0s)
++
++
++def test_last_quote_keeps_the_old_entries_with_negative_delays(tmp_path, settings):
++    result = run_backtest(settings, tmp_path)
++
++    bets = result.bets
++    assert settings.fill == "last_quote"
++    assert list(bets["start_ts"]) == [WIN_T0, LOSS_T0]
++    assert list(bets["entry"]) == pytest.approx([0.505, 0.505])
++    assert list(bets["entry_delay_s"]) == [-30, -20]
++    assert list(bets["quote_ts"]) == [WIN_T0 - 30, LOSS_T0 - 20]
++    assert list(bets["fill"]) == ["last_quote"] * 2
++    assert result.counts == counts_of(windows=4, signals=3, bets=2, no_price=1, unresolved=1)
++
++
++def test_trades_fill_prices_the_synced_windows(tmp_path):
++    s = trades_settings(tmp_path)
++
++    result = run_backtest(s, tmp_path)
++
++    win, loss = result.bets.to_dict("records")
++    # 10 Up shares at 0.60, then the last $4 of the stake at 0.62: the buy before the latency,
++    # the one before the decision, the Down buy and the Up sell are not read
++    assert win["start_ts"] == WIN_T0
++    assert win["entry"] == pytest.approx(10 / (10 + 4 / 0.62))
++    assert (win["quote_ts"], win["entry_delay_s"]) == (WIN_T0 + 5, 5)
++    assert win["fee_ps"] == pytest.approx(fee_per_share(win["entry"], FEE_RATE, FEE_EXPONENT, True))
++    assert win["pnl"] == pytest.approx(bet_result(10, win["entry"], win["fee_ps"], True))
++    assert loss["start_ts"] == LOSS_T0
++    assert loss["entry"] == pytest.approx(0.30)
++    assert (loss["quote_ts"], loss["entry_delay_s"]) == (LOSS_T0 + 4, 4)
++    assert list(result.bets["fill"]) == ["trades", "trades"]
++    assert result.counts["no_fill"] == 1  # NO_PRICE: $2 of Up buys, short of the $10 stake
++    assert result.counts["no_trades"] == 0
++    assert result.counts == counts_of(windows=4, signals=3, bets=2, no_fill=1, unresolved=1)
++
++
++def test_trades_fill_adds_no_premium(tmp_path):
++    result = run_backtest(trades_settings(tmp_path, premium=0.05), tmp_path)
++
++    assert list(result.bets["entry"]) == pytest.approx([10 / (10 + 4 / 0.62), 0.30])
++
++
++@pytest.mark.parametrize(
++    ("overrides", "win_fill", "no_fill"),
++    [
++        ({"stake": 5.0}, (0.60, WIN_T0 + 3), 1),  # the 0.60 buys alone cover $5
++        ({"latency_s": 4}, (0.62, WIN_T0 + 5), 1),  # from +4 s: only the 0.62 buys
++        ({"fill_window_s": 2}, None, 2),  # up to +4 s: WIN's $6 fall short too
++    ],
++)
++def test_trades_fill_reads_stake_latency_and_fill_window(tmp_path, overrides, win_fill, no_fill):
++    result = run_backtest(trades_settings(tmp_path, **overrides), tmp_path)
++
++    bets = result.bets.set_index("start_ts")
++    assert (bets.loc[LOSS_T0, "entry"], bets.loc[LOSS_T0, "quote_ts"]) == (
++        pytest.approx(0.30), LOSS_T0 + 4
++    )  # fmt: skip
++    if win_fill is None:
++        assert WIN_T0 not in bets.index
++    else:
++        assert (bets.loc[WIN_T0, "entry"], bets.loc[WIN_T0, "quote_ts"]) == (
++            pytest.approx(win_fill[0]), win_fill[1]
++        )  # fmt: skip
++    assert result.counts["no_fill"] == no_fill
++
++
++def test_window_without_synced_trades_counts_no_trades(tmp_path):
++    s = trades_settings(tmp_path)
++    unsync_trades(tmp_path, LOSS_T0)  # its trades are still stored, but not marked synced
++
++    result = run_backtest(s, tmp_path)
++
++    assert list(result.bets["start_ts"]) == [WIN_T0]
++    assert result.counts["no_trades"] == 1
++    assert result.counts == counts_of(
++        windows=4, signals=3, bets=1, no_fill=1, no_trades=1, unresolved=1
++    )
++
++
++def test_trades_fill_without_any_synced_trades_counts_every_signal_no_trades(tmp_path, settings):
++    s = dataclasses.replace(settings, fill="trades")  # the cache has no trades
++
++    result = run_backtest(s, tmp_path)
++
++    assert result.bets.empty
++    assert result.counts == counts_of(windows=4, signals=3, no_trades=3, unresolved=1)
++
++
++@pytest.mark.parametrize(
++    ("fill", "unsynced", "expected"),
++    [
++        # LOSS (10:20 in New York) is filtered out; WIN's 0.91 is above the 0.90 cap
++        ("next_quote", (), {"bets": 1, "above_cap": 1}),
++        ("last_quote", (), {"bets": 1, "no_price": 1}),
++        ("trades", (), {"bets": 1, "no_fill": 1}),
++        ("trades", (NO_PRICE_T0,), {"bets": 1, "no_trades": 1}),
++        ("trades", (WIN_T0, NO_PRICE_T0), {"no_trades": 2}),
++    ],
++)
++def test_signal_outcomes_sum_to_the_signals(tmp_path, fill, unsynced, expected):
++    s = trades_settings(tmp_path, fill=fill, price_cap=0.90, hours=frozenset({9}))
++    unsync_trades(tmp_path, *unsynced)
++
++    result = run_backtest(s, tmp_path)
++
++    counts = result.counts
++    assert counts == counts_of(windows=4, signals=3, filtered=1, unresolved=1, **expected)
++    assert counts["signals"] == sum(counts[outcome] for outcome in SIGNAL_OUTCOMES)
++    assert sum(counts[outcome] for outcome in OUTCOMES) == counts["windows"]
++    assert len(result.bets) == counts["bets"]
++
++
++def test_fee_rate_and_exponent_columns(tmp_path, settings):
++    markets = load_markets(tmp_path, ASSET, DURATION)
++    markets.loc[markets["start_ts"] == LOSS_T0, "fees_enabled"] = False  # rate and exponent kept
++    save_markets(tmp_path, ASSET, DURATION, markets)
++
++    result = run_backtest(settings, tmp_path)
++
++    win, loss = result.bets.to_dict("records")
++    assert (win["fee_rate"], win["fee_exponent"]) == (FEE_RATE, FEE_EXPONENT)
++    assert win["fee_ps"] == pytest.approx(
++        fee_per_share(win["entry"], win["fee_rate"], win["fee_exponent"], True)
++    )
++    assert (loss["fee_rate"], loss["fee_exponent"], loss["fee_ps"]) == (0.0, 1.0, 0.0)
++    assert (loss["fee_regime"], win["fee_regime"]) == ("none", "0.072^1.0")
++    dtypes = result.bets.dtypes.astype(str)
++    assert dtypes["fee_rate"] == dtypes["fee_exponent"] == "float64"
++
++
+ def test_two_timeframes_firing_together_join_in_length_order_and_read_the_largest(
+     tmp_path, settings
+ ):
+     s = dataclasses.replace(settings, tfs=("5m", "1m"))
+ 
+     result = run_backtest(s, tmp_path)
+ 
+     win = result.bets.iloc[0]  # 1m fires +1 on FCL 4158, 5m +1 on RHRL 4131
+     assert (win["dir"], win["tfs"], win["kind"], win["mid"]) == (1, "1m+5m", "RHRL", 4131.0)
+     assert result.bets.iloc[1]["tfs"] == "5m"
+@@ -673,21 +875,26 @@ def test_scaling_the_candles_before_the_open_does_change_the_bet(tmp_path, setti
+ 
+ 
+ @pytest.mark.parametrize("bet", [15, 50])
+ @pytest.mark.parametrize("overrides", [{}, {"tfs": ("1m", "3m", "5m")}], ids=["default", "3tfs"])
+ def test_auto_po3_decisions_up_to_a_bet_survive_dropping_every_candle_from_its_open(
+     tmp_path, overrides, bet
+ ):
+     start_ts = MONTH_START_TS + 2 * 86400  # keeps the warm-up of 300 5m bars inside the month
+     random_walk_cache(tmp_path, start_ts, start_ts + 86400)
+     s = BacktestSettings(
+-        asset=ASSET, duration=DURATION, start_ts=start_ts, end_ts=start_ts + 86400, **overrides
++        asset=ASSET,
++        duration=DURATION,
++        start_ts=start_ts,
++        end_ts=start_ts + 86400,
++        fill="last_quote",  # random_walk_cache quotes each window 30 s before its open only
++        **overrides,
+     )
+     assert s.po3 == "Auto"
+     before = run_backtest(s, tmp_path).bets
+     t0 = int(before["start_ts"].iloc[bet])
+ 
+     path = one_minute_path(tmp_path)
+     candles = pd.read_parquet(path)
+     candles[candles["ts"] < t0].to_parquet(path, index=False)
+     after = run_backtest(s, tmp_path).bets
+ 
+@@ -781,22 +988,26 @@ def test_mid_signal_results_unchanged(tmp_path):
+         {
+             "slug": [slug_for(ASSET, DURATION, WIN_T0), slug_for(ASSET, DURATION, LOSS_T0)],
+             "start_ts": [WIN_T0, LOSS_T0],
+             "decision_ts": [WIN_T0, LOSS_T0],
+             "minute": [0, 0],
+             "dir": [1, -1],
+             "tfs": ["5m", "5m"],
+             "kind": ["RHRL", "RHRL"],
+             "mid": [4131.0, 4212.0],
+             "entry": [ENTRY, ENTRY],
+-            "entry_age_s": [30, 20],
++            "entry_delay_s": [-30, -20],
++            "quote_ts": [WIN_T0 - 30, LOSS_T0 - 20],
++            "fill": ["last_quote", "last_quote"],
+             "fee_ps": [FEE_PS, FEE_PS],
++            "fee_rate": [FEE_RATE, FEE_RATE],
++            "fee_exponent": [FEE_EXPONENT, FEE_EXPONENT],
+             "outcome": [1, 1],
+             "won": [True, False],
+             "pnl": [bet_result(10, ENTRY, FEE_PS, True), bet_result(10, ENTRY, FEE_PS, False)],
+             "stake": [10.0, 10.0],
+             "session": ["NY", "NY"],
+             "hour": [9, 10],
+             "weekday": [4, 4],
+             "regime": ["single-price", "single-price"],
+             "fee_regime": ["0.072^1.0", "0.072^1.0"],
+             "holdout": [False, True],
+diff --git a/tests/sim/test_intrabar_mode.py b/tests/sim/test_intrabar_mode.py
+index e93c24d..d7fecbc 100644
+--- a/tests/sim/test_intrabar_mode.py
++++ b/tests/sim/test_intrabar_mode.py
+@@ -67,33 +67,34 @@ SMT_X1 = START_TS + WIN_OFFSET
+ SMT_LINE_MINUTE_1 = (SMT_X1, 4162.0, LOSS_T0, 4201.0)
+ SMT_LINE_MINUTE_2 = (SMT_X1, 4162.0, LOSS_T0, 4213.0)
+ SMT_FIELDS = ["cycles", "smt_cycle", "overlap", "smt_x1", "smt_y1", "smt_x2", "smt_y2"]
+ WALK_LEVELS = {SYMBOL: 95_000.0, **dict(zip(CORRELATE_SYMBOLS, CORRELATE_LEVELS, strict=True))}
+ # The walk's SMT: one cycle, as with several bull and bear SMTs stand at once in most windows
+ # of independent walks. Every warm-up here stays inside the month.
+ WALK_SMT = SmtCfg(cycles=frozenset({"30M"}))
+ 
+ COUNT_KEYS = {
+     "expected", "missing", "windows", "signals", "bets", "no_signal", "conflict", "no_data",
+-    "no_price", "above_cap", "unresolved", "fee_unknown", "filtered", "overlap",
++    "no_price", "no_fill", "no_trades", "above_cap", "unresolved", "fee_unknown", "filtered",
++    "overlap",
+ }  # fmt: skip
+ # every stored window lands in exactly one of these; overlap counts bets, so it is not one
+ OUTCOMES = (
+     "unresolved", "fee_unknown", "no_signal", "conflict", "no_data", "filtered", "no_price",
+-    "above_cap", "bets",
++    "no_fill", "no_trades", "above_cap", "bets",
+ )  # fmt: skip
+ WINDOWS_IN_AN_HOUR = 12
+ WALK_START_TS = MONTH_START_TS + 4 * 86400  # keeps a 15m warm-up (300 bars, 75 h) in the month
+ WALK_END_TS = WALK_START_TS + 86400
+ DECISION_FIELDS = [
+     "slug", "start_ts", "decision_ts", "minute", "dir", "tfs", "kind", "mid", "entry",
+-    "entry_age_s",
++    "entry_delay_s", "quote_ts",
+ ]  # fmt: skip
+ 
+ 
+ @pytest.fixture(autouse=True)
+ def no_network(monkeypatch):
+     def refuse(*args, **kwargs):
+         raise AssertionError("the backtest must read the cache, never the network")
+ 
+     monkeypatch.setattr(requests, "get", refuse)
+ 
+@@ -227,21 +228,26 @@ def chosen_bets(bets, largest_tf):
+     for direction in (1, -1):
+         side = fired_by_largest[fired_by_largest["dir"] == direction]
+         assert len(side) >= 3, f"too few {direction:+d} bets fired by {largest_tf}"
+         chosen += [side.iloc[len(side) // 3], side.iloc[2 * len(side) // 3]]
+     return chosen
+ 
+ 
+ def assert_partition(counts):
+     assert sum(counts[outcome] for outcome in OUTCOMES) == counts["windows"]
+     assert counts["signals"] == (
+-        counts["bets"] + counts["filtered"] + counts["no_price"] + counts["above_cap"]
++        counts["bets"]
++        + counts["filtered"]
++        + counts["no_price"]
++        + counts["no_fill"]
++        + counts["no_trades"]
++        + counts["above_cap"]
+     )
+ 
+ 
+ def random_walk_candles(rng, level, step=30.0, wick=12.0):
+     ts = np.arange(MONTH_START_TS, MONTH_END_TS, 60)
+     close = level + np.cumsum(rng.normal(0, step, len(ts)))
+     open_ = np.concatenate(([close[0]], close[:-1]))
+     wicks = np.abs(rng.normal(0, wick, (2, len(ts))))
+     return pd.DataFrame(
+         {
+@@ -279,28 +285,30 @@ def random_walk_cache(cache_dir, seed=3, correlates=False):
+     save_markets(cache_dir, ASSET, DURATION, markets_frame(markets))
+     points = [
+         (market.slug, market.start_ts - 30 + 60 * j, float(rng.uniform(0.3, 0.7)))
+         for market in markets
+         for j in range(6)
+     ]
+     save_prices(cache_dir, ASSET, DURATION, prices_frame(points))
+ 
+ 
+ def walk_settings(cache_dir, correlates=False, **overrides):
++    # priced by the last quote before the decision, so a decision and its entry read nothing
++    # from the decision on, as the lookahead tests here check
+     random_walk_cache(cache_dir, correlates=correlates)
+     return BacktestSettings(
+         asset=ASSET,
+         duration=DURATION,
+         start_ts=WALK_START_TS,
+         end_ts=WALK_END_TS,
+         mode="intrabar",
+-        **overrides,
++        **{"fill": "last_quote", **overrides},
+     )
+ 
+ 
+ # --- first_signal and max_minute_for -------------------------------------------------------
+ 
+ 
+ def reading(direction, minute):
+     return TfReading(direction, {"minute": minute})
+ 
+ 
+@@ -405,34 +413,69 @@ def test_max_minute_default_and_clamp(duration, max_minute, expected):
+ def test_intrabar_bets_this_window_at_minute_k(tmp_path, settings):
+     result = run_backtest(settings, tmp_path)
+ 
+     assert settings.mode == "intrabar"
+     assert result.counts == counts_of(windows=4, signals=3, bets=2, no_price=1, unresolved=1)
+     win, loss = result.bets.to_dict("records")
+     assert (win["slug"], win["start_ts"]) == (slug_for(ASSET, DURATION, WIN_T0), WIN_T0)
+     assert (win["decision_ts"], win["minute"]) == (WIN_DECISION_TS, SIGNAL_MINUTE)
+     assert (win["dir"], win["tfs"], win["kind"], win["mid"]) == (1, "5m", "RHRL", 4131.0)
+     assert win["entry"] == pytest.approx(WIN_ENTRY)  # the 0.90 quote after minute 2 is ignored
+-    assert win["entry_age_s"] == 30
++    assert (win["entry_delay_s"], win["quote_ts"]) == (-30, WIN_DECISION_TS - 30)
+     assert win["fee_ps"] == pytest.approx(fee_of(WIN_ENTRY))
+     assert (win["outcome"], win["won"]) == (1, True)
+     assert win["pnl"] == pytest.approx(bet_result(10, WIN_ENTRY, fee_of(WIN_ENTRY), True))
+     assert (loss["start_ts"], loss["decision_ts"], loss["minute"]) == (
+         LOSS_T0, LOSS_T0 + 60 * SIGNAL_MINUTE, SIGNAL_MINUTE
+     )  # fmt: skip
+     assert (loss["dir"], loss["tfs"], loss["kind"], loss["mid"]) == (-1, "5m", "RHRL", 4212.0)
+     assert loss["entry"] == pytest.approx(LOSS_ENTRY)  # a quote over 60 s old is still used
+-    assert loss["entry_age_s"] == 100
++    assert loss["entry_delay_s"] == -100
+     assert (loss["outcome"], loss["won"]) == (1, False)
+     assert loss["pnl"] == pytest.approx(bet_result(10, LOSS_ENTRY, fee_of(LOSS_ENTRY), False))
+ 
+ 
++def test_intrabar_next_quote_waits_for_the_point_after_the_minute(tmp_path, settings):
++    s = dataclasses.replace(settings, fill="next_quote")
++
++    result = run_backtest(s, tmp_path)
++
++    bets = result.bets.set_index("start_ts")
++    win, loss = bets.loc[WIN_T0], bets.loc[LOSS_T0]
++    # not the 0.55 and 0.40 quotes before minute 2 ends, but the first ones 2 s or more after
++    assert (win["decision_ts"], win["minute"]) == (WIN_DECISION_TS, SIGNAL_MINUTE)
++    assert win["entry"] == pytest.approx(0.91)  # Up at 0.90 + 0.01, on the +150 s point
++    assert (win["entry_delay_s"], win["quote_ts"]) == (30, WIN_T0 + 150)
++    assert loss["entry"] == pytest.approx(0.91)  # Down at 1 - 0.10 + 0.01, on the +130 s point
++    assert (loss["entry_delay_s"], loss["quote_ts"]) == (10, LOSS_T0 + 130)
++    assert win["fee_ps"] == pytest.approx(fee_of(0.91))
++    assert set(bets["fill"]) == {"next_quote"}
++    assert_partition(result.counts)
++
++
++def test_intrabar_trades_fill_walks_the_buys_after_the_minute(tmp_path):
++    s = dataclasses.replace(
++        build_synthetic_cache(tmp_path, intrabar=True, trades=True), fill="trades"
++    )
++
++    result = run_backtest(s, tmp_path)
++
++    win, loss = result.bets.to_dict("records")
++    assert win["start_ts"] == WIN_T0
++    assert win["entry"] == pytest.approx(10 / (10 + 4 / 0.62))
++    assert (win["entry_delay_s"], win["quote_ts"]) == (5, WIN_DECISION_TS + 5)
++    assert loss["start_ts"] == LOSS_T0
++    assert loss["entry"] == pytest.approx(0.30)
++    assert (loss["entry_delay_s"], loss["minute"]) == (4, SIGNAL_MINUTE)
++    assert result.counts == counts_of(windows=4, signals=3, bets=2, no_fill=1, unresolved=1)
++
++
+ def test_intrabar_bets_have_the_mode_1_columns_and_dtypes(tmp_path, settings):
+     after_close = build_synthetic_cache(tmp_path / "after_close")
+     expected = run_backtest(after_close, tmp_path / "after_close").bets
+ 
+     bets = run_backtest(settings, tmp_path).bets
+ 
+     assert list(bets.columns) == list(expected.columns)
+     assert bets.dtypes.to_dict() == expected.dtypes.to_dict()
+ 
+ 
+@@ -592,21 +635,21 @@ def test_intrabar_minute_missing_from_1m_lets_5m_decide_alone(tmp_path, settings
+ 
+     assert at_gap == [
+         None, TfReading(1, {"kind": "RHRL", "mid": 4131.0})
+     ]  # fmt: skip
+     assert decision == expected
+     assert_partition(result.counts)
+     if rule == "any":
+         win = result.bets.iloc[0]
+         assert (win["start_ts"], win["decision_ts"]) == (WIN_T0, WIN_T0 + 60 * GAP_MINUTE)
+         assert (win["minute"], win["dir"], win["tfs"]) == (GAP_MINUTE, 1, "5m")
+-        assert (win["entry"], win["entry_age_s"]) == (pytest.approx(0.91), 30)  # the 0.90 quote
++        assert (win["entry"], win["entry_delay_s"]) == (pytest.approx(0.91), -30)  # the 0.90
+         assert result.counts == counts_of(windows=4, signals=3, bets=2, no_price=1, unresolved=1)
+     else:
+         assert WIN_T0 not in set(result.bets["start_ts"])
+         assert result.counts == counts_of(
+             windows=4, signals=2, bets=1, no_price=1, conflict=1, unresolved=1
+         )
+ 
+ 
+ def test_intrabar_counts_partition_the_windows_of_a_gappy_random_walk(tmp_path):
+     s = walk_settings(
+@@ -847,21 +890,21 @@ def test_smt_intrabar_bets_at_the_first_minute_the_smt_forms(tmp_path, smt_setti
+ 
+     assert result.counts == counts_of(windows=4, signals=1, bets=1, no_signal=2, unresolved=1)
+     bet = result.bets.iloc[0]
+     assert (bet["start_ts"], bet["decision_ts"], bet["minute"]) == (LOSS_T0, LOSS_T0 + 60, 1)
+     assert (bet["dir"], bet["signal"], bet["tfs"], bet["cycles"]) == (-1, "smt", "5m", "30M")
+     assert bet["kind"] is None
+     assert math.isnan(bet["mid"])
+     assert (bet["smt_x1"], bet["smt_y1"], bet["smt_x2"], bet["smt_y2"]) == SMT_LINE_MINUTE_1
+     assert not bet["overlap"]
+     assert bet["entry"] == pytest.approx(LOSS_ENTRY)  # 1 - the 0.40 quote 40 s before + 0.01
+-    assert bet["entry_age_s"] == 40
++    assert bet["entry_delay_s"] == -40
+ 
+ 
+ def test_smt_intrabar_bets_have_the_mode_1_columns_and_dtypes(tmp_path, smt_settings):
+     after_close = dataclasses.replace(
+         build_synthetic_cache(tmp_path / "after_close", correlates=True), signal="smt"
+     )
+     expected = run_backtest(after_close, tmp_path / "after_close").bets
+ 
+     bets = run_backtest(smt_settings, tmp_path).bets
+ 
+@@ -919,21 +962,21 @@ def test_confluence_intrabar_bets_where_a_and_b_agree_at_the_same_minute(tmp_pat
+     result = run_backtest(s, tmp_path)
+ 
+     assert result.counts == counts_of(windows=4, signals=1, bets=1, no_signal=2, unresolved=1)
+     bet = result.bets.iloc[0]
+     # B forms at minute 1 already, but A fires only at minute 2
+     assert (bet["start_ts"], bet["minute"], bet["dir"]) == (LOSS_T0, SIGNAL_MINUTE, -1)
+     assert (bet["signal"], bet["tfs"]) == ("confluence", "A:5m|B:5m")
+     assert (bet["kind"], bet["mid"]) == ("RHRL", 4212.0)
+     assert bet["cycles"] == "30M"
+     assert (bet["smt_x1"], bet["smt_y1"], bet["smt_x2"], bet["smt_y2"]) == SMT_LINE_MINUTE_2
+-    assert (bet["entry"], bet["entry_age_s"]) == (pytest.approx(LOSS_ENTRY), 100)
++    assert (bet["entry"], bet["entry_delay_s"]) == (pytest.approx(LOSS_ENTRY), -100)
+ 
+ 
+ def test_confluence_intrabar_counts_a_against_b_as_conflict(tmp_path, smt_settings):
+     s = dataclasses.replace(
+         smt_settings, signal="confluence", mid=MidReactionCfg(direction="continuation")
+     )
+ 
+     result = run_backtest(s, tmp_path)
+ 
+     # A turned around: Up on LOSS at minute 2, against B's Down
+diff --git a/tests/test_ui_model.py b/tests/test_ui_model.py
+index 5f6bea2..3b2e4fa 100644
+--- a/tests/test_ui_model.py
++++ b/tests/test_ui_model.py
+@@ -373,52 +373,56 @@ def test_conflict_note_is_worded_per_signal_and_only_for_a_conflict(signal, conf
+ def test_empty_breakdown_note_explains_the_level_tab_of_smt_bets(synthetic_smt):
+     _, result, _ = synthetic_smt
+ 
+     assert empty_breakdown_note(result.bets, "kind") == (
+         "These bets carry no PO3 level (SMT bets have none)."
+     )
+     assert empty_breakdown_note(result.bets, "tfs") == "No bets in this sample."
+     assert empty_breakdown_note(result.bets.iloc[0:0], "kind") == "No bets in this sample."
+ 
+ 
+-def bets_with_ages(*ages):
+-    return pd.DataFrame({"entry_age_s": list(ages)}, dtype="int64")
++def bets_with_delays(*delays):
++    return pd.DataFrame({"entry_delay_s": list(delays)}, dtype="int64")
+ 
+ 
+ def test_stale_quote_share_counts_quotes_older_than_sixty_seconds():
+-    bets = bets_with_ages(30, 60, 61, 100)
++    bets = bets_with_delays(-30, -60, -61, -100)
+ 
+     assert stale_quote_share(bets) == 0.5
+ 
+ 
++def test_stale_quote_share_does_not_count_fills_after_the_decision():
++    assert stale_quote_share(bets_with_delays(61, 90, 30)) == 0.0
++
++
+ def test_stale_quote_share_without_bets_is_nan():
+-    assert math.isnan(stale_quote_share(bets_with_ages()))
++    assert math.isnan(stale_quote_share(bets_with_delays()))
+ 
+ 
+ def test_stale_quote_share_of_the_after_close_fixture_is_zero(synthetic):
+     _, result, _ = synthetic
+ 
+     assert stale_quote_share(result.bets) == 0.0
+ 
+ 
+ def test_stale_quote_share_of_the_intrabar_fixture_is_half(synthetic_intrabar):
+     _, result, _ = synthetic_intrabar
+ 
+     assert stale_quote_share(result.bets) == 0.5
+ 
+ 
+ def test_approximation_note_appears_only_above_the_warning_share():
+     assert APPROX_WARN_ABOVE == 0.2
+ 
+-    assert approximation_note(bets_with_ages(61, 1, 1, 1, 1)) is None
+-    assert approximation_note(bets_with_ages()) is None
+-    assert approximation_note(bets_with_ages(61, 90, 1, 1, 1)) == (
++    assert approximation_note(bets_with_delays(-61, -1, -1, -1, -1)) is None
++    assert approximation_note(bets_with_delays()) is None
++    assert approximation_note(bets_with_delays(-61, -90, -1, -1, -1)) == (
+         "Entry prices are approximate: 40.0% of bets use a quote older than 60 s"
+     )
+ 
+ 
+ # --- tables -------------------------------------------------------------------------------
+ 
+ 
+ def test_skip_table_gives_every_window_exactly_one_row(synthetic):
+     _, result, _ = synthetic
+ 
+@@ -578,73 +582,73 @@ def test_trade_labels_tell_time_side_timeframes_entry_and_result(synthetic):
+         "2025-01-03 15:20Z | Down | 5m | entry 0.505 | Loss",
+     ]
+ 
+ 
+ def test_trades_view_is_one_readable_row_per_bet(synthetic):
+     _, result, _ = synthetic
+ 
+     view = trades_view(ordered_trades(result.bets))
+ 
+     assert list(view.columns) == [
+-        "Start (UTC)", "Minute", "Side", "Timeframes", "Level", "Mid", "Entry", "Quote age (s)",
++        "Start (UTC)", "Minute", "Side", "Timeframes", "Level", "Mid", "Entry", "Fill delay (s)",
+         "Fee/share", "Result", "PnL", "Session", "Hour (NY)", "Weekday (NY)", "Regime",
+         "Fee regime", "Sample", "Market",
+     ]  # fmt: skip
+     first = view.iloc[0]
+     assert first["Start (UTC)"] == "2025-01-03 14:45"
+     assert (first["Side"], first["Result"]) == ("Up", "Win")
+     assert first["Weekday (NY)"] == "Fri"
+     assert first["Sample"] == "In-sample"
+     assert view.iloc[1]["Side"] == "Down"
+     assert view.iloc[1]["Result"] == "Loss"
+     assert view["Minute"].tolist() == [0, 0]
+-    assert view["Quote age (s)"].tolist() == [30, 20]
++    assert view["Fill delay (s)"].tolist() == [-30, -20]  # last_quote: before the decision
+ 
+ 
+ def test_trades_view_of_smt_bets_adds_the_smt_cycles_and_the_overlap(synthetic_smt):
+     _, result, _ = synthetic_smt
+     ordered = ordered_trades(result.bets)
+ 
+     view = trades_view(ordered)
+     repeated = trades_view(ordered.assign(overlap=True))
+ 
+     # an SMT-only run has no PO3 level, so its empty Level and Mid columns are left out
+     assert list(view.columns) == [
+         "Start (UTC)", "Minute", "Side", "Timeframes", "SMT cycles", "Overlap", "Entry",
+-        "Quote age (s)", "Fee/share", "Result", "PnL", "Session", "Hour (NY)", "Weekday (NY)",
++        "Fill delay (s)", "Fee/share", "Result", "PnL", "Session", "Hour (NY)", "Weekday (NY)",
+         "Regime", "Fee regime", "Sample", "Market",
+     ]  # fmt: skip
+     assert view["SMT cycles"].tolist() == ["30M"]
+     assert view["Overlap"].tolist() == [""]
+     assert repeated["Overlap"].tolist() == ["yes"]
+ 
+ 
+ def test_trades_view_of_confluence_bets_keeps_the_level_and_the_mid(synthetic_smt):
+     _, result, _ = synthetic_smt
+     ordered = ordered_trades(result.bets).assign(signal="confluence", kind="RHRL", mid=4212.0)
+ 
+     view = trades_view(ordered)
+ 
+     assert list(view.columns)[3:8] == ["Timeframes", "Level", "Mid", "SMT cycles", "Overlap"]
+     assert (view["Level"].tolist(), view["Mid"].tolist()) == (["RHRL"], [4212.0])
+ 
+ 
+-def test_trades_view_of_intrabar_bets_gives_the_decision_minute_and_the_quote_age(
++def test_trades_view_of_intrabar_bets_gives_the_decision_minute_and_the_fill_delay(
+     synthetic_intrabar,
+ ):
+     _, result, _ = synthetic_intrabar
+ 
+     view = trades_view(ordered_trades(result.bets))
+ 
+     assert view["Start (UTC)"].tolist() == ["2025-01-03 14:45", "2025-01-03 15:20"]
+     assert view["Minute"].tolist() == [2, 2]
+-    assert view["Quote age (s)"].tolist() == [30, 100]
++    assert view["Fill delay (s)"].tolist() == [-30, -100]
+ 
+ 
+ def test_trades_csv_keeps_the_raw_bets_with_a_utc_time_column(synthetic):
+     _, result, _ = synthetic
+     ordered = ordered_trades(result.bets)
+ 
+     exported = pd.read_csv(io.BytesIO(trades_csv(ordered)))
+ 
+     assert list(exported.columns) == ["start_utc", *ordered.columns]
+     assert exported["start_utc"].tolist() == ["2025-01-03T14:45:00Z", "2025-01-03T15:20:00Z"]
+diff --git a/tests/test_app.py b/tests/test_app.py
+index f992787..15bd30a 100644
+--- a/tests/test_app.py
++++ b/tests/test_app.py
+@@ -350,27 +350,30 @@ def widget(elements, label: str):
+ 
+ def texts(elements) -> list[str]:
+     return [element.value for element in elements]
+ 
+ 
+ def run_button(at: AppTest):
+     return at.sidebar.button(key="run")
+ 
+ 
+ def fixture_form(cache_dir: Path, correlates: bool = False, **changes) -> BacktestSettings:
+-    """The synthetic cache's settings widened to the whole fixture day, as the sidebar sets them."""
++    """The synthetic cache's settings widened to the whole fixture day, as the sidebar sets them.
++
++    The form does not carry a fill yet, so the app prices by the default, next_quote.
++    """
+     fixture = build_synthetic_cache(cache_dir, correlates=correlates)
+     return replace(
+         fixture,
+         start_ts=utc_ts(FIXTURE_DAY),
+         end_ts=utc_ts(FIXTURE_DAY + timedelta(days=1)),
+-        **changes,
++        **{"fill": "next_quote", **changes},
+     )
+ 
+ 
+ def set_fixture_range(at: AppTest, holdout_pct: int = 30) -> AppTest:
+     widget(at.sidebar.date_input, "Start date (UTC)").set_value(FIXTURE_DAY)
+     widget(at.sidebar.date_input, "End date (UTC, exclusive)").set_value(
+         FIXTURE_DAY + timedelta(days=1)
+     )
+     widget(at.sidebar.selectbox, "PO3 number").select(81)
+     widget(at.sidebar.slider, "Holdout (% of the range)").set_value(holdout_pct)
+@@ -409,41 +412,41 @@ def test_app_run_on_synthetic_cache_shows_split_metrics_of_the_engine(monkeypatc
+     settings = fixture_form(tmp_path, holdout_frac=0.5)
+     expected = split_summary(run_backtest(settings, tmp_path).bets)
+     at = open_app(monkeypatch, tmp_path)
+     set_fixture_range(at, holdout_pct=50)
+ 
+     run_button(at).click().run()
+ 
+     assert not at.exception
+     shown = metrics(at)
+     assert "Holdout win rate" in shown
+-    assert shown["Holdout n"] == str(expected["holdout"]["n"]) == "2"
+-    assert shown["Holdout win rate"] == "50.0%"
++    assert shown["Holdout n"] == str(expected["holdout"]["n"]) == "3"
++    assert shown["Holdout win rate"] == "33.3%"  # next_quote: WIN wins, NO_PRICE and LOSS lose
+     assert shown["Holdout break-even"] == f"{expected['holdout']['break_even'] * 100:.1f}%"
+     pnl = expected["holdout"]["pnl"]
+     assert shown["Holdout PnL"] == (f"${pnl:,.2f}" if pnl >= 0 else f"-${-pnl:,.2f}")
+     assert shown["In-sample n"] == "0"
+     assert shown["In-sample win rate"] == "n/a"
+     assert shown["In-sample p-value"] == "n/a"
+ 
+ 
+ def test_app_run_puts_the_bets_in_the_in_sample_column_by_default(monkeypatch, tmp_path):
+     build_synthetic_cache(tmp_path)
+     at = open_app(monkeypatch, tmp_path)
+     set_fixture_range(at)
+ 
+     run_button(at).click().run()
+ 
+     assert not at.exception
+     shown = metrics(at)
+-    assert shown["In-sample n"] == "2"
+-    assert shown["In-sample win rate"] == "50.0%"
++    assert shown["In-sample n"] == "3"
++    assert shown["In-sample win rate"] == "33.3%"
+     assert shown["Holdout n"] == "0"
+     assert shown["Holdout win rate"] == "n/a"
+ 
+ 
+ def test_app_run_shows_the_fixed_holdout_caption_under_the_tiles(monkeypatch, tmp_path):
+     build_synthetic_cache(tmp_path)
+     at = open_app(monkeypatch, tmp_path)
+     set_fixture_range(at)
+ 
+     run_button(at).click().run()
+@@ -562,21 +565,21 @@ def test_app_run_on_a_range_ending_at_todays_midnight_needs_no_network(monkeypat
+     build_synthetic_cache(tmp_path)
+     today = datetime(2025, 1, 4, 10, 0, tzinfo=timezone.utc)
+     network_calls = use_daily_candles_for_today(tmp_path, monkeypatch, today)
+     at = open_app(monkeypatch, tmp_path)
+     set_fixture_range(at)
+ 
+     run_button(at).click().run()
+ 
+     assert not at.exception
+     assert texts(at.error) == []
+-    assert metrics(at)["In-sample n"] == "2"
++    assert metrics(at)["In-sample n"] == "3"
+     assert "Holdout win rate" in metrics(at)
+     assert len(at.get("plotly_chart")) == 2
+     assert network_calls == []
+     log = run_log(tmp_path).read_text(encoding="utf-8").splitlines()
+     assert len(log) == 1
+ 
+ 
+ def test_app_loads_candles_for_the_proxy_only_up_to_the_last_window_and_once_per_range(
+     monkeypatch, tmp_path
+ ):
+@@ -618,21 +621,21 @@ def test_app_loads_candles_for_the_proxy_only_up_to_the_last_window_and_once_per
+ def test_app_keeps_the_last_results_and_flags_a_changed_sidebar(monkeypatch, tmp_path):
+     build_synthetic_cache(tmp_path)
+     at = open_app(monkeypatch, tmp_path)
+     set_fixture_range(at)
+     run_button(at).click().run()
+     assert not any("sidebar differs" in text for text in texts(at.caption))
+ 
+     widget(at.sidebar.number_input, "Stake ($)").set_value(20.0)
+     at.run()
+ 
+-    assert metrics(at)["In-sample n"] == "2"
++    assert metrics(at)["In-sample n"] == "3"
+     assert any("sidebar differs" in text for text in texts(at.caption))
+ 
+ 
+ def test_app_at_least_rule_asks_for_n_up_to_the_selected_timeframes(monkeypatch, tmp_path):
+     at = open_app(monkeypatch, tmp_path)
+     assert not [n for n in at.sidebar.number_input if n.label.startswith("N ")]
+ 
+     widget(at.sidebar.multiselect, "Timeframes").set_value(["1m", "3m", "5m"])
+     widget(at.sidebar.selectbox, "Rule").select("atleast")
+     at.run()
+@@ -683,23 +686,23 @@ def test_app_run_keeps_counting_after_the_range_moves_by_a_day(monkeypatch, tmp_
+ def test_app_run_lists_the_skips_and_the_proxy_disagreement(monkeypatch, tmp_path):
+     build_synthetic_cache(tmp_path)
+     at = open_app(monkeypatch, tmp_path)
+     set_fixture_range(at)
+ 
+     run_button(at).click().run()
+ 
+     assert not at.exception
+     tables = [frame.value for frame in at.dataframe]
+     outcomes = next(t for t in tables if "Outcome" in t.columns).set_index("Outcome")["Windows"]
+-    assert outcomes["Bet placed"] == 2
++    assert outcomes["Bet placed"] == 3  # next_quote prices NO_PRICE on its point after the open
+     assert outcomes["Unresolved market"] == 1
+-    assert outcomes["No price within 120 s"] == 1
++    assert outcomes["No price within 120 s"] == 0
+     assert outcomes.sum() == 4
+     assert outcomes["Fee schedule unknown"] == 0
+     proxy = next(t for t in tables if "Resolved windows" in t.columns).set_index("Regime")
+     assert proxy.loc["single-price", "Resolved windows"] == 3
+     assert proxy.loc["single-price", "Binance disagrees"] == 1
+ 
+ 
+ def test_app_run_shows_the_coverage_of_the_range_and_warns_when_it_is_low(monkeypatch, tmp_path):
+     build_synthetic_cache(tmp_path)
+     at = open_app(monkeypatch, tmp_path)
+@@ -733,21 +736,21 @@ def test_app_run_offers_one_breakdown_tab_per_dimension(monkeypatch, tmp_path):
+ def test_app_run_draws_the_equity_curve_and_the_trade_drilldown(monkeypatch, tmp_path):
+     build_synthetic_cache(tmp_path)
+     at = open_app(monkeypatch, tmp_path)
+     set_fixture_range(at)
+ 
+     run_button(at).click().run()
+ 
+     assert not at.exception
+     assert len(at.get("plotly_chart")) == 2
+     assert any("PO3 81" in text for text in texts(at.caption))
+-    assert len(widget(at.selectbox, "Trade").options) == 2
++    assert len(widget(at.selectbox, "Trade").options) == 3
+     assert [button.label for button in at.get("download_button")] == ["Download trades (CSV)"]
+ 
+ 
+ def test_app_drilldown_follows_the_chosen_trade_and_timeframe(monkeypatch, tmp_path):
+     build_synthetic_cache(tmp_path)
+     at = open_app(monkeypatch, tmp_path)
+     set_fixture_range(at)
+     widget(at.sidebar.multiselect, "Timeframes").set_value(["1m", "5m"])
+     run_button(at).click().run()
+ 
+@@ -779,21 +782,21 @@ def run_intrabar_fixture(monkeypatch, tmp_path) -> AppTest:
+     build_synthetic_cache(tmp_path, intrabar=True)
+     at = open_app(monkeypatch, tmp_path)
+     set_fixture_range(at)
+     widget(at.sidebar.radio, "Decision mode").set_value("intrabar")
+     at.run()
+     run_button(at).click().run()
+     return at
+ 
+ 
+ def trades_table(at: AppTest) -> pd.DataFrame:
+-    return next(frame.value for frame in at.dataframe if "Quote age (s)" in frame.value.columns)
++    return next(frame.value for frame in at.dataframe if "Fill delay (s)" in frame.value.columns)
+ 
+ 
+ def test_app_decision_mode_radio_shows_the_minute_input_only_for_intrabar(monkeypatch, tmp_path):
+     at = open_app(monkeypatch, tmp_path)
+     mode = widget(at.sidebar.radio, "Decision mode")
+     assert mode.options == ["After close", "Intrabar"]
+     assert mode.value == "after_close"
+     assert not [n for n in at.sidebar.number_input if n.label == MINUTE_LABEL]
+ 
+     mode.set_value("intrabar")
+@@ -817,58 +820,56 @@ def test_app_minute_input_is_bounded_by_the_window_and_defaults_to_half_of_it(
+     widget(at.sidebar.selectbox, "Duration").select(duration)
+     widget(at.sidebar.radio, "Decision mode").set_value("intrabar")
+ 
+     at.run()
+ 
+     minute = widget(at.sidebar.number_input, MINUTE_LABEL)
+     assert (minute.min, minute.max, minute.value) == (1, last, default)
+     assert not at.exception
+ 
+ 
+-def test_app_trades_table_shows_minute_and_quote_age_after_close(monkeypatch, tmp_path):
++def test_app_trades_table_shows_minute_and_fill_delay_after_close(monkeypatch, tmp_path):
+     build_synthetic_cache(tmp_path)
+     at = open_app(monkeypatch, tmp_path)
+     set_fixture_range(at)
+ 
+     run_button(at).click().run()
+ 
+     assert not at.exception
+     table = trades_table(at)
+-    assert table["Minute"].tolist() == [0, 0]
+-    assert table["Quote age (s)"].tolist() == [30, 20]
++    assert table["Minute"].tolist() == [0, 0, 0]
++    assert table["Fill delay (s)"].tolist() == [30, 10, 20]  # next_quote: after the decision
++    assert table["Entry"].tolist() == pytest.approx([0.91, 0.51, 0.91])
+     assert "SMT cycles" not in table.columns
+     assert "Overlap" not in table.columns
+     assert not any(text.startswith("Entry prices are approximate") for text in texts(at.info))
+ 
+ 
+-def test_app_intrabar_run_bets_at_the_decision_minute_on_the_quote_of_that_minute(
++def test_app_intrabar_run_bets_at_the_decision_minute_on_the_next_quote_after_it(
+     monkeypatch, tmp_path
+ ):
+     at = run_intrabar_fixture(monkeypatch, tmp_path)
+ 
+     assert not at.exception
+-    assert metrics(at)["In-sample n"] == "2"
++    assert metrics(at)["In-sample n"] == "3"
+     table = trades_table(at)
+-    assert table["Minute"].tolist() == [2, 2]
+-    assert table["Quote age (s)"].tolist() == [30, 100]
+-    assert table["Entry"].tolist() == pytest.approx([0.56, 0.61])
++    assert table["Minute"].tolist() == [2, 2, 2]
++    assert table["Fill delay (s)"].tolist() == [30, 10, 10]
++    assert table["Entry"].tolist() == pytest.approx([0.91, 0.51, 0.91])
+     assert any("intrabar" in text for text in texts(at.caption))
+ 
+ 
+-def test_app_intrabar_run_says_prices_are_approximate_when_over_a_fifth_use_stale_quotes(
+-    monkeypatch, tmp_path
+-):
++def test_app_intrabar_next_quote_run_uses_no_stale_quote(monkeypatch, tmp_path):
+     at = run_intrabar_fixture(monkeypatch, tmp_path)
+ 
+-    assert (
+-        "Entry prices are approximate: 50.0% of bets use a quote older than 60 s" in texts(at.info)
+-    )
++    # the quotes come after the decision, so none is stale: no approximation note
++    assert not any(text.startswith("Entry prices are approximate") for text in texts(at.info))
+ 
+ 
+ def test_app_intrabar_drilldown_draws_a_vertical_line_at_the_decision_minute(
+     monkeypatch, tmp_path
+ ):
+     at = run_intrabar_fixture(monkeypatch, tmp_path)
+ 
+     assert not at.exception
+     figure = json.loads(at.get("plotly_chart")[1].proto.spec)
+     lines = [
+@@ -919,35 +920,38 @@ def run_smt_fixture(monkeypatch, tmp_path, signal: str = "smt") -> AppTest:
+     set_fixture_range(at)
+     choose_signal(at, signal)
+     run_button(at).click().run()
+     return at
+ 
+ 
+ def add_windows_that_repeat_the_smt(cache_dir: Path, count: int) -> None:
+     """Flat candles and quoted markets for the count windows after the LOSS one.
+ 
+     The bear SMT of the LOSS window keeps forming until 15:30Z, so these windows bet on the
+-    same SMT line again.
++    same SMT line again. Each is quoted at an even price 30 s before and 30 s after its open,
++    so it is priced under the last and the next quote alike.
+     """
+     t0s = [START_TS + LOSS_OFFSET + 300 * i for i in range(1, count + 1)]
+     for path in sorted((cache_dir / "binance").glob("*/*.parquet")):
+         frame = pd.read_parquet(path)
+         flat = pd.DataFrame({"ts": range(int(frame["ts"].iloc[-1]) + 60, t0s[-1], 60)})
+         for column in ("open", "high", "low", "close"):
+             flat[column] = frame["close"].iloc[-1]
+         flat["volume"] = 1.0
+         pd.concat([frame, flat], ignore_index=True).to_parquet(path, index=False)
+ 
+     markets = markets_frame([synthetic_market(t0, outcome=0) for t0 in t0s])
+     stored_markets = load_markets(cache_dir, "btc", "5m")
+     save_markets(cache_dir, "btc", "5m", pd.concat([stored_markets, markets], ignore_index=True))
+-    quotes = prices_frame([(slug_for("btc", "5m", t0), t0 - 30, 0.5) for t0 in t0s])
++    quotes = prices_frame(
++        [(slug_for("btc", "5m", t0), t0 + delta, 0.5) for t0 in t0s for delta in (-30, 30)]
++    )
+     stored_prices = load_prices(cache_dir, "btc", "5m")
+     save_prices(cache_dir, "btc", "5m", pd.concat([stored_prices, quotes], ignore_index=True))
+ 
+ 
+ def skip_outcomes(at: AppTest) -> pd.Series:
+     tables = [frame.value for frame in at.dataframe]
+     return next(t for t in tables if "Outcome" in t.columns).set_index("Outcome")["Windows"]
+ 
+ 
+ def smt_lines(at: AppTest) -> list[tuple]:
+@@ -1390,21 +1394,22 @@ def test_app_intrabar_smt_run_bets_at_the_first_minute_the_smt_forms(monkeypatch
+     set_fixture_range(at)
+     widget(at.sidebar.radio, "Decision mode").set_value("intrabar")
+     choose_signal(at, "smt")
+ 
+     run_button(at).click().run()
+ 
+     assert not at.exception
+     assert metrics(at)["In-sample n"] == "1"
+     table = trades_table(at)
+     assert (table["Minute"].tolist(), table["Side"].tolist()) == ([1], ["Down"])
+-    assert (table["SMT cycles"].tolist(), table["Quote age (s)"].tolist()) == (["30M"], [40])
++    # next_quote: the +130 s point, 70 s after the decision at minute 1
++    assert (table["SMT cycles"].tolist(), table["Fill delay (s)"].tolist()) == (["30M"], [70])
+     assert any("decided intrabar, up to minute 2" in text for text in texts(at.caption))
+     assert len(smt_lines(at)) == 1
+ 
+ 
+ def test_app_intrabar_confluence_run_bets_where_a_and_b_agree(monkeypatch, tmp_path):
+     build_synthetic_cache(tmp_path, intrabar=True, correlates=True)
+     at = open_app(monkeypatch, tmp_path)
+     set_fixture_range(at)
+     widget(at.sidebar.radio, "Decision mode").set_value("intrabar")
+     choose_signal(at, "confluence")
+@@ -1514,21 +1519,21 @@ def test_app_sync_warns_when_fees_are_unknown_or_suspect(monkeypatch, tmp_path):
+     assert "2 markets charge fees but have no usable feeSchedule" in warning
+     assert "1 markets are marked fee-free" in warning
+ 
+ 
+ def test_app_sync_clears_the_results_of_the_last_run(monkeypatch, tmp_path):
+     build_synthetic_cache(tmp_path)
+     fake_syncs(monkeypatch, SyncReport(fetched=4, skipped_existing=0, missing=0, unresolved=0))
+     at = open_app(monkeypatch, tmp_path)
+     set_fixture_range(at)
+     run_button(at).click().run()
+-    assert metrics(at)["In-sample n"] == "2"
++    assert metrics(at)["In-sample n"] == "3"
+ 
+     at.sidebar.button(key="sync").click().run()
+ 
+     assert not at.exception
+     assert not at.metric
+     assert any("press Run" in text for text in texts(at.info))
+ 
+ 
+ def test_app_sync_failure_is_reported_and_keeps_the_app_alive(monkeypatch, tmp_path):
+     def failing_polymarket(*args, **kwargs):
+@@ -1537,11 +1542,11 @@ def test_app_sync_failure_is_reported_and_keeps_the_app_alive(monkeypatch, tmp_p
+     monkeypatch.setattr("po3bt.data.sync.sync_polymarket", failing_polymarket)
+     build_synthetic_cache(tmp_path)
+     at = open_app(monkeypatch, tmp_path)
+     set_fixture_range(at)
+     run_button(at).click().run()
+ 
+     at.sidebar.button(key="sync").click().run()
+ 
+     assert not at.exception
+     assert any("429 Too Many Requests" in text for text in texts(at.error))
+-    assert metrics(at)["In-sample n"] == "2"  # a failed sync keeps the last results
++    assert metrics(at)["In-sample n"] == "3"  # a failed sync keeps the last results

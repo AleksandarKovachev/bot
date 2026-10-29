@@ -1,0 +1,317 @@
+# Review package: snapshot t2-fix2-base..t2-fix2-head
+
+## Stat
+ src/po3bt/search/runner.py | 16 ++++++++++++----
+ 1 file changed, 12 insertions(+), 4 deletions(-)
+ src/po3bt/sim/backtest.py | 4 ++--
+ 1 file changed, 2 insertions(+), 2 deletions(-)
+ tests/sim/test_memo.py | 70 ++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++
+ 1 file changed, 70 insertions(+)
+ tests/search/test_finder_runner.py | 26 ++++++++++++++++++++++++++
+ 1 file changed, 26 insertions(+)
+
+## Diff
+diff --git a/src/po3bt/search/runner.py b/src/po3bt/search/runner.py
+index ff0f2fd..43510c2 100644
+--- a/src/po3bt/search/runner.py
++++ b/src/po3bt/search/runner.py
+@@ -4,26 +4,33 @@ import math
+ import os
+ import time
+ from collections.abc import Callable, Sequence
+ from concurrent.futures import ProcessPoolExecutor, as_completed
+ from pathlib import Path
+ 
+ import pandas as pd
+ 
+ from po3bt.data.binance import load_1m
+ from po3bt.settings import BacktestSettings, settings_from_dict
+-from po3bt.sim.backtest import BET_DTYPES, COUNT_KEYS, candle_symbols, loaded_range, run_backtest
++from po3bt.sim.backtest import (
++    BET_DTYPES,
++    COUNT_KEYS,
++    candle_symbols,
++    check_supported,
++    loaded_range,
++    run_backtest,
++)
+ from po3bt.sim.memo import SeriesMemo
+ 
+ REPLACE_ATTEMPTS = 20
+ CHUNKS_PER_WORKER = 4
+-MEMO_ENTRIES = 16
++MEMO_ENTRIES = 48  # above the working set of a run: ~25 entries for confluence on 3+3 tfs
+ ENGINE_VERSION = 1  # bump when a change to the engine alters bets without altering their schema
+ 
+ 
+ def bets_cache_dir(runs_root: Path, asset: str, duration: str, stamp: tuple) -> Path:
+     # the engine fingerprint keeps bets of another schema or engine version from being reused
+     fingerprint = (stamp, tuple(BET_DTYPES.items()), COUNT_KEYS, ENGINE_VERSION)
+     digest = hashlib.sha1(repr(fingerprint).encode("utf-8")).hexdigest()[:12]
+     return runs_root / "search" / "cache" / f"{asset}_{duration}_{digest}"
+ 
+ 
+@@ -87,42 +94,43 @@ def run_configs(
+                 future.cancel()
+             raise
+     return paths
+ 
+ 
+ def _warm_candles(configs: Sequence[BacktestSettings], cache_dir: Path) -> None:
+     # Load, once per symbol, the union of the ranges the configurations load, so the monthly
+     # candle files exist before the workers read them.
+     ranges: dict[str, tuple[int, int]] = {}
+     for s in configs:
++        check_supported(s)  # the ValueError run_backtest gives, not a KeyError from the lookups
+         start, end = loaded_range(s)
+         for symbol in candle_symbols(s):
+             low, high = ranges.get(symbol, (start, end))
+             ranges[symbol] = (min(low, start), max(high, end))
+     for symbol, (start, end) in ranges.items():
+         load_1m(symbol, start, end, cache_dir)
+ 
+ 
+ def _run_chunk(settings_json: list[str], cache_dir: str, bets_dir: str) -> list[str]:
+     # Module-level with plain arguments so a spawned worker can run it. One memo per chunk:
+     # the configurations of a chunk are grouped by group_key and share its series.
+     memo = SeriesMemo(max_entries=MEMO_ENTRIES)
+     previous = None
+     out = Path(bets_dir)
+     out.mkdir(parents=True, exist_ok=True)
+     hashes = []
+     for text in settings_json:
+         s = settings_from_dict(json.loads(text))
+         key = group_key(s)
+         if previous is not None and key != previous:
+-            # the series of the old group will not be asked for again; candles and bars may be
+-            memo.discard(lambda entry: entry[1] in ("mid", "smt"))
++            # the old group's bars and series will not be asked for again; candles may be
++            memo.discard(lambda entry: entry[1] in ("bars", "mid", "smt"))
+         previous = key
+         result = run_backtest(s, Path(cache_dir), memo)
+         digest = s.settings_hash()
+         _write_atomic(
+             _bets_path(out, digest),
+             lambda tmp, bets=result.bets: bets.to_parquet(tmp, index=False),
+         )
+         _write_atomic(
+             _counts_path(out, digest),
+             lambda tmp, counts=result.counts: tmp.write_text(json.dumps(counts), encoding="utf-8"),
+diff --git a/src/po3bt/sim/backtest.py b/src/po3bt/sim/backtest.py
+index 4d0f4cf..a3468ed 100644
+--- a/src/po3bt/sim/backtest.py
++++ b/src/po3bt/sim/backtest.py
+@@ -214,21 +214,21 @@ def run_backtest(
+     since a bull and a bear line created on one bar share an id) already triggered an
+     earlier bet of the run; such a bet is flagged overlap. This goes by the line in every
+     SMT state and mode: a forming line fires on the windows of its cycle window, a carried
+     one on the windows after it, and only a new one never repeats. Bets from one line are
+     not independent. A bet without B never overlaps.
+ 
+     memo, when given, caches the candles, bars and per-timeframe series across calls (see
+     _Series for the keys); the result is the same with or without it. Its values are shared,
+     so nothing here mutates them.
+     """
+-    _check_supported(s)
++    check_supported(s)
+     markets = load_markets(cache_dir, s.asset, s.duration)
+     in_range = markets[(markets["start_ts"] >= s.start_ts) & (markets["start_ts"] < s.end_ts)]
+     windows = in_range.sort_values("start_ts", kind="stable").to_dict("records")
+     counts = dict.fromkeys(COUNT_KEYS, 0)
+     starts = window_starts(s.duration, s.start_ts, s.end_ts)
+     counts["expected"] = len({slug_for(s.asset, s.duration, ts) for ts in starts})
+     counts["windows"] = len(windows)
+     counts["missing"] = counts["expected"] - counts["windows"]
+     rows: list[dict] = []
+     triggered: set[tuple[str, str, int, int]] = set()  # the SMT lines that placed a bet so far
+@@ -640,21 +640,21 @@ def _trades(s: BacktestSettings, cache_dir: Path, slugs: Collection[str]) -> Pri
+ def _before_end(fill: Fill | None, end_ts: int) -> Fill | None:
+     # The fill, or None when it comes at or after the window's end. Its quote_ts is the time
+     # of the quote, or of the last trade the stake needed: trades are taken in time order.
+     return fill if fill is not None and fill.quote_ts < end_ts else None
+ 
+ 
+ # each fill model builds, once per run, the price of a bet on one of the windows in slugs
+ PRICERS = {"next_quote": _next_quote, "trades": _trades, "last_quote": _last_quote}
+ 
+ 
+-def _check_supported(s: BacktestSettings) -> None:
++def check_supported(s: BacktestSettings) -> None:
+     if s.asset not in SYMBOLS:
+         raise ValueError(f"unsupported asset {s.asset!r}, expected one of {list(SYMBOLS)}")
+     if s.duration not in WINDOW_S:
+         raise ValueError(f"unsupported duration {s.duration!r}, expected one of {list(WINDOW_S)}")
+     _check_timeframes(s.tfs, "")
+     _check_timeframes(s.smt_tfs, "SMT ")
+     correlates = CORRELATES[s.asset]
+     if s.signal in _SMT_SIGNALS and s.smt.min_corr > len(correlates):
+         raise ValueError(
+             f"min_corr {s.smt.min_corr} is more than the {len(correlates)} correlates of "
+diff --git a/tests/sim/test_memo.py b/tests/sim/test_memo.py
+index 1b7c048..0bec132 100644
+--- a/tests/sim/test_memo.py
++++ b/tests/sim/test_memo.py
+@@ -19,20 +19,21 @@ from fixtures.synthetic_cache import (
+ from po3bt.data.polymarket import window_starts
+ from po3bt.data.store import (
+     data_stamp,
+     markets_frame,
+     prices_frame,
+     save_markets,
+     save_prices,
+     save_trades,
+     trades_frame,
+ )
++from po3bt.search import runner
+ from po3bt.settings import BacktestSettings
+ from po3bt.signals.mid_reaction import MidReactionCfg
+ from po3bt.signals.smt_signal import SmtCfg
+ from po3bt.sim import backtest
+ from po3bt.sim.backtest import run_backtest
+ from po3bt.sim.memo import SeriesMemo
+ 
+ 
+ def test_get_computes_once_per_key():
+     memo = SeriesMemo()
+@@ -206,20 +207,24 @@ def test_configs_differing_in_one_key_field_each_equal_their_plain_run_through_o
+         ("asset", dataclasses.replace(base, asset="eth")),
+         ("intrabar", dataclasses.replace(base, mode="intrabar", max_minute=3)),
+         ("baseline", dataclasses.replace(base, signal="baseline", baseline_n=2)),
+         ("baseline warm-up", dataclasses.replace(base, signal="baseline", baseline_n=6)),
+         ("smt", smt),
+         ("smt cycles", dataclasses.replace(smt, smt=SmtCfg(cycles=frozenset({"10M", "30M"})))),
+         (
+             "smt tol",
+             dataclasses.replace(smt, smt=SmtCfg(cycles=frozenset({"10M", "30M"}), tol_pct=0.5)),
+         ),
++        (
++            "smt asset",
++            dataclasses.replace(smt, asset="eth", smt=SmtCfg(cycles=frozenset({"10M", "30M"}))),
++        ),
+         ("smt tf", dataclasses.replace(smt, smt_tfs=("3m",))),
+         ("confluence", dataclasses.replace(base, signal="confluence")),
+     ]
+     memo = SeriesMemo()
+     plains = []
+ 
+     for name, s in steps:
+         plain = run_backtest(s, walk_cache)
+         shared = run_backtest(s, walk_cache, memo)
+ 
+@@ -243,10 +248,75 @@ def test_a_longer_warm_up_recomputes_the_series_on_the_longer_bars(walk_cache, m
+         return real(bars, *args)
+ 
+     monkeypatch.setattr(backtest, "mid_reaction_series", spy)
+     memo = SeriesMemo()
+ 
+     run_backtest(base, walk_cache, memo)
+     run_backtest(gated, walk_cache, memo)
+ 
+     assert len(lengths) == 2
+     assert lengths[1] > lengths[0]
++
++
++TFS3 = ("1m", "3m", "5m")
++
++
++@pytest.fixture
++def computations(monkeypatch):
++    seen = {"load": [], "resample": [], "mid": [], "smt": []}
++    for name, attr, key in (
++        ("load_1m", "load", lambda symbol, *a: symbol),
++        ("resample", "resample", lambda frame, tf: (len(frame), tf)),
++        ("mid_reaction_series", "mid", lambda bars, tf_secs, *a: tf_secs),
++        ("smt_series", "smt", lambda chart, corr, tf_secs, *a: tf_secs),
++    ):
++        real = getattr(backtest, name)
++
++        def spy(*args, real=real, attr=attr, key=key):
++            seen[attr].append(key(*args))
++            return real(*args)
++
++        monkeypatch.setattr(backtest, name, spy)
++    return seen
++
++
++@pytest.mark.parametrize(
++    ("signal", "loads", "resamples", "mids", "smts"),
++    [("smt", 4, 12, 0, 3), ("confluence", 4, 12, 3, 3)],
++)
++def test_a_chunk_of_one_group_computes_each_series_once(
++    walk_cache, computations, signal, loads, resamples, mids, smts
++):
++    base = walk_base(signal=signal, tfs=TFS3, smt_tfs=TFS3)
++    chunk = [dataclasses.replace(base, stake=10.0 + i).canonical_json() for i in range(4)]
++
++    runner._run_chunk(chunk, str(walk_cache), str(walk_cache / "bets"))
++
++    assert len(computations["load"]) == loads
++    assert len(computations["resample"]) == resamples
++    assert len(computations["mid"]) == mids
++    assert len(computations["smt"]) == smts
++
++
++def test_run_chunk_uses_the_memo_cap_and_drops_bars_and_series_on_a_group_change(
++    walk_cache, computations, monkeypatch
++):
++    made = []
++
++    class Spy(SeriesMemo):
++        def __init__(self, max_entries=64):
++            super().__init__(max_entries)
++            made.append(max_entries)
++
++    monkeypatch.setattr(runner, "SeriesMemo", Spy)
++    mid = walk_base()
++    smt = walk_base(signal="smt")
++    assert runner.group_key(mid) != runner.group_key(smt)
++    chunk = [mid.canonical_json(), smt.canonical_json()]
++
++    runner._run_chunk(chunk, str(walk_cache), str(walk_cache / "bets"))
++
++    assert made == [runner.MEMO_ENTRIES] == [48]
++    btc_bars = [call for call in computations["resample"] if call[1] == "5m"]
++    assert computations["load"].count("BTCUSDT") == 1  # the candles are kept
++    assert len(btc_bars) == 1 + 4  # the chart's 5m bars twice (dropped), the 3 correlates once
++    assert len(computations["mid"]) == 1
+diff --git a/tests/search/test_finder_runner.py b/tests/search/test_finder_runner.py
+index f691201..e18b78d 100644
+--- a/tests/search/test_finder_runner.py
++++ b/tests/search/test_finder_runner.py
+@@ -181,10 +181,36 @@ class InlinePool:
+     def __enter__(self):
+         return self
+ 
+     def __exit__(self, *exc):
+         return False
+ 
+     def submit(self, fn, *args):
+         future = Future()
+         future.set_result(fn(*args))
+         return future
++
++
++def test_warm_range_is_the_union_of_every_configs_loaded_range(tmp_path, configs, monkeypatch):
++    base = configs[0]
++    longer = dataclasses.replace(base, vol_filter="low", end_ts=base.end_ts + 3600)
++    warmed = []
++    monkeypatch.setattr(
++        runner, "load_1m", lambda symbol, start, end, _: warmed.append((symbol, start, end))
++    )
++    monkeypatch.setattr(runner, "ProcessPoolExecutor", InlinePool)
++    monkeypatch.setattr(runner, "_run_chunk", lambda chunk, *a: [None] * len(chunk))
++    ranges = [backtest.loaded_range(s) for s in (base, longer)]
++
++    run_configs([base, longer], tmp_path / "cache", tmp_path / "bets", workers=2)
++
++    assert ranges[0] != ranges[1]
++    assert warmed == [("BTCUSDT", min(r[0] for r in ranges), max(r[1] for r in ranges))]
++
++
++def test_run_configs_with_workers_rejects_an_unsupported_asset_as_run_backtest_does(
++    tmp_path, configs
++):
++    bad = dataclasses.replace(configs[0], asset="nope")
++
++    with pytest.raises(ValueError, match="unsupported asset"):
++        run_configs([bad], tmp_path / "cache", tmp_path / "bets", workers=2)

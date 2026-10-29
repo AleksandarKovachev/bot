@@ -1,0 +1,499 @@
+# Review package: snapshot t1-base..t1-head
+
+## Stat
+ /dev/null => src/po3bt/search/__init__.py | 0
+ 1 file changed, 0 insertions(+), 0 deletions(-)
+ /dev/null => src/po3bt/search/spec.py | 76 ++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++
+ 1 file changed, 76 insertions(+)
+ /dev/null => src/po3bt/search/space.py | 154 +++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++
+ 1 file changed, 154 insertions(+)
+ /dev/null => tests/search/test_finder_spec.py | 112 ++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++
+ 1 file changed, 112 insertions(+)
+ /dev/null => tests/search/test_finder_space.py | 115 +++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++
+ 1 file changed, 115 insertions(+)
+
+## Diff
+diff --git a/src/po3bt/search/__init__.py b/src/po3bt/search/__init__.py
+new file mode 100644
+index 0000000..e69de29
+diff --git a/src/po3bt/search/spec.py b/src/po3bt/search/spec.py
+new file mode 100644
+index 0000000..8f10e94
+--- /dev/null
++++ b/src/po3bt/search/spec.py
+@@ -0,0 +1,76 @@
++import json
++import math
++from dataclasses import asdict, dataclass
++
++from po3bt.settings import FILLS, MODES, SIGNALS
++from po3bt.timeutil import REGIME_CUTOVER_1, REGIME_CUTOVER_2
++
++REGIMES = ("current", "all")
++
++
++class FinderError(Exception):
++    pass
++
++
++@dataclass(frozen=True)
++class FinderSpec:
++    asset: str
++    duration: str
++    start_ts: int
++    end_ts: int
++    regime: str = "current"
++    holdout_frac: float = 0.2
++    families: tuple[str, ...] = ("mid", "smt", "confluence", "baseline")
++    modes: tuple[str, ...] = ("after_close",)
++    budget: int = 300
++    fill: str = "next_quote"
++    premium: float = 0.01
++    latency_s: int = 2
++    seed: int = 0
++    min_bets_per_fold: int = 20
++    stake: float = 10.0
++
++    def __post_init__(self):
++        if self.regime not in REGIMES:
++            raise ValueError(f"unknown regime {self.regime!r}, expected one of {list(REGIMES)}")
++        if self.fill == "last_quote" or self.fill not in FILLS:
++            allowed = [f for f in FILLS if f != "last_quote"]
++            raise ValueError(f"unknown fill {self.fill!r}, expected one of {allowed}")
++        if not self.families or not set(self.families) <= set(SIGNALS):
++            raise ValueError(f"families must be a non-empty subset of {list(SIGNALS)}")
++        if not self.modes or not set(self.modes) <= set(MODES):
++            raise ValueError(f"modes must be a non-empty subset of {list(MODES)}")
++        if self.budget < 1:
++            raise ValueError(f"budget must be at least 1, got {self.budget}")
++        if not 0 < self.holdout_frac < 1:
++            raise ValueError(f"holdout_frac must be in (0, 1), got {self.holdout_frac}")
++        if self.end_ts <= self.start_ts:
++            raise ValueError("end_ts must be after start_ts")
++
++    def to_json(self) -> str:
++        return json.dumps(asdict(self), sort_keys=True)
++
++    @classmethod
++    def from_json(cls, text: str) -> "FinderSpec":
++        data = json.loads(text)
++        for name in ("families", "modes"):
++            if name in data:
++                data[name] = tuple(data[name])
++        return cls(**data)
++
++
++def effective_start(spec: FinderSpec) -> int:
++    start = spec.start_ts
++    if spec.regime == "current":
++        if spec.duration == "5m":
++            start = max(start, REGIME_CUTOVER_2)
++        elif spec.duration == "15m":
++            start = max(start, REGIME_CUTOVER_1)
++    if start >= spec.end_ts:
++        raise ValueError("the range has no data in the current regime")
++    return start
++
++
++def holdout_start(spec: FinderSpec) -> int:
++    start = effective_start(spec)
++    return math.ceil(start + (1 - spec.holdout_frac) * (spec.end_ts - start))
+diff --git a/src/po3bt/search/space.py b/src/po3bt/search/space.py
+new file mode 100644
+index 0000000..cddad41
+--- /dev/null
++++ b/src/po3bt/search/space.py
+@@ -0,0 +1,154 @@
++import random
++from dataclasses import dataclass
++
++from po3bt.data.bars import TF_SECONDS
++from po3bt.indicator.cycles import DEFAULT_CYCLES, runs_on
++from po3bt.indicator.po3 import DR_WIDTH
++from po3bt.indicator.smt import CORRELATES
++from po3bt.search.spec import FinderSpec, effective_start
++from po3bt.settings import BacktestSettings
++from po3bt.signals.mid_reaction import (
++    BAND_KINDS,
++    CLOSE_RULES,
++    DIRECTIONS,
++    TOUCHES,
++    MidReactionCfg,
++)
++from po3bt.signals.smt_signal import SMT_STATES, SmtCfg
++from po3bt.ui_model import available_tfs, window_minutes
++
++SESSION_SETS = (
++    ("all", None),
++    ("Asia", frozenset({"Asia"})),
++    ("London", frozenset({"London"})),
++    ("NY", frozenset({"NY"})),
++    ("no-none", frozenset({"Asia", "London", "NY"})),
++)
++PRICE_CAPS = (0.99, 0.60, 0.55, 0.52)
++TOL_PCTS = (0.0, 0.01, 0.05)
++CONFLUENCE_KS = (0, 1, 2)
++RULE_KINDS = ("any", "all", "atleast")
++MAX_TFS = 3
++ATTEMPTS_PER_BUDGET = 50
++
++
++@dataclass(frozen=True)
++class Filter:
++    id: str
++    sessions: frozenset[str] | None
++    price_cap: float
++
++
++FILTERS = tuple(
++    Filter(f"{name}|{cap:.2f}", sessions, cap)
++    for name, sessions in SESSION_SETS
++    for cap in PRICE_CAPS
++)
++
++
++def _base(spec: FinderSpec, **overrides) -> BacktestSettings:
++    return BacktestSettings(
++        asset=spec.asset,
++        duration=spec.duration,
++        start_ts=effective_start(spec),
++        end_ts=spec.end_ts,
++        holdout_frac=spec.holdout_frac,
++        fill=spec.fill,
++        premium=spec.premium,
++        latency_s=spec.latency_s,
++        stake=spec.stake,
++        price_cap=0.99,
++        **overrides,
++    )
++
++
++def fixed_configs(spec: FinderSpec) -> list[BacktestSettings]:
++    configs = [_base(spec, signal=f) for f in spec.families if f != "baseline"]
++    if "baseline" in spec.families:
++        for name, ns in (("up", (1,)), ("down", (1,)), ("drift", (1,))):
++            configs += [_base(spec, signal="baseline", baseline=name, baseline_n=n) for n in ns]
++        for name in ("momentum", "mean_reversion"):
++            configs += [_base(spec, signal="baseline", baseline=name, baseline_n=n) for n in (1, 2, 3)]
++    return configs
++
++
++def _draw_tfs(rng: random.Random, available: list[str]) -> tuple[str, ...]:
++    size = rng.randint(1, min(MAX_TFS, len(available)))
++    return tuple(rng.sample(available, size))
++
++
++def _draw_rule(rng: random.Random, tfs: tuple[str, ...]) -> tuple[str, int]:
++    if len(tfs) == 1:
++        return "any", 1
++    rule = rng.choice(RULE_KINDS)
++    return rule, rng.randint(2, len(tfs)) if rule == "atleast" else 1
++
++
++def _draw_smt(rng: random.Random, spec: FinderSpec, available: list[str]):
++    while True:
++        tfs = _draw_tfs(rng, available)
++        runnable = sorted(
++            c for c in DEFAULT_CYCLES if any(runs_on(c, TF_SECONDS[tf]) for tf in tfs)
++        )
++        if runnable:
++            break
++    cycles = frozenset(rng.sample(runnable, rng.randint(1, min(3, len(runnable)))))
++    cfg = SmtCfg(
++        cycles=cycles,
++        state=rng.choice(SMT_STATES),
++        min_corr=rng.randint(1, len(CORRELATES[spec.asset])),
++        tol_pct=rng.choice(TOL_PCTS),
++    )
++    rule, rule_n = _draw_rule(rng, tfs)
++    return cfg, tfs, rule, rule_n
++
++
++def _draw(rng: random.Random, spec: FinderSpec) -> BacktestSettings:
++    families = [f for f in spec.families if f != "baseline"]
++    family = rng.choice(families)
++    mode = rng.choice(spec.modes)
++    available = available_tfs(spec.duration)
++    fields: dict = {"signal": family, "mode": mode}
++
++    if family in ("mid", "confluence"):
++        tfs = _draw_tfs(rng, available)
++        rule, rule_n = _draw_rule(rng, tfs)
++        kinds = frozenset(rng.sample(sorted(BAND_KINDS), rng.randint(1, len(BAND_KINDS))))
++        fields.update(
++            tfs=tfs,
++            rule=rule,
++            rule_n=rule_n,
++            mid=MidReactionCfg(
++                kinds=kinds,
++                touch=rng.choice(sorted(TOUCHES)),
++                close_rule=rng.choice(sorted(CLOSE_RULES)),
++                direction=rng.choice(sorted(DIRECTIONS)),
++            ),
++            po3="Auto",
++            dr_width=rng.choice(list(DR_WIDTH)),
++        )
++    if family in ("smt", "confluence"):
++        cfg, tfs, rule, rule_n = _draw_smt(rng, spec, available)
++        fields.update(smt=cfg, smt_tfs=tfs, smt_rule=rule, smt_rule_n=rule_n)
++    if family == "confluence" and mode == "after_close":
++        fields["confluence_k"] = rng.choice(CONFLUENCE_KS)
++    if mode == "intrabar":
++        fields["max_minute"] = rng.randint(1, window_minutes(spec.duration) - 1)
++    return _base(spec, **fields)
++
++
++def sample_configs(spec: FinderSpec) -> list[BacktestSettings]:
++    configs = fixed_configs(spec)
++    seen = {c.settings_hash() for c in configs}
++    target = max(spec.budget, len(configs))
++    rng = random.Random(spec.seed)
++    non_baseline = [f for f in spec.families if f != "baseline"]
++    attempts = 0
++    while non_baseline and len(configs) < target and attempts < ATTEMPTS_PER_BUDGET * spec.budget:
++        attempts += 1
++        config = _draw(rng, spec)
++        digest = config.settings_hash()
++        if digest not in seen:
++            seen.add(digest)
++            configs.append(config)
++    return configs
+diff --git a/tests/search/test_finder_spec.py b/tests/search/test_finder_spec.py
+new file mode 100644
+index 0000000..6d67d8f
+--- /dev/null
++++ b/tests/search/test_finder_spec.py
+@@ -0,0 +1,112 @@
++import dataclasses
++
++import pytest
++from fixtures.synthetic_cache import build_synthetic_cache
++
++from po3bt.search.spec import FinderError, FinderSpec, effective_start, holdout_start
++from po3bt.sim.backtest import run_backtest
++from po3bt.timeutil import REGIME_CUTOVER_1, REGIME_CUTOVER_2
++
++END = REGIME_CUTOVER_2 + 30 * 86400
++
++
++def make(**overrides):
++    base = {"asset": "btc", "duration": "5m", "start_ts": 1000, "end_ts": END}
++    return FinderSpec(**{**base, **overrides})
++
++
++def test_defaults_match_the_brief():
++    spec = make()
++
++    assert spec.regime == "current"
++    assert spec.holdout_frac == 0.2
++    assert spec.families == ("mid", "smt", "confluence", "baseline")
++    assert spec.modes == ("after_close",)
++    assert spec.budget == 300
++    assert (spec.fill, spec.premium, spec.latency_s) == ("next_quote", 0.01, 2)
++    assert (spec.seed, spec.min_bets_per_fold, spec.stake) == (0, 20, 10.0)
++
++
++def test_json_round_trip():
++    spec = make(families=("mid", "smt"), modes=("after_close", "intrabar"), seed=7)
++
++    assert FinderSpec.from_json(spec.to_json()) == spec
++
++
++def test_finder_error_is_an_exception():
++    assert issubclass(FinderError, Exception)
++
++
++@pytest.mark.parametrize(
++    "overrides",
++    [
++        {"fill": "last_quote"},
++        {"fill": "nope"},
++        {"families": ()},
++        {"families": ("mid", "nope")},
++        {"modes": ()},
++        {"modes": ("nope",)},
++        {"budget": 0},
++        {"holdout_frac": 0.0},
++        {"holdout_frac": 1.0},
++        {"end_ts": 1000},
++        {"end_ts": 999},
++    ],
++)
++def test_invalid_spec_raises_value_error(overrides):
++    with pytest.raises(ValueError):
++        make(**overrides)
++
++
++@pytest.mark.parametrize(
++    ("duration", "start_ts", "expected"),
++    [
++        ("5m", 1000, REGIME_CUTOVER_2),
++        ("5m", REGIME_CUTOVER_2 + 5, REGIME_CUTOVER_2 + 5),
++        ("15m", 1000, REGIME_CUTOVER_1),
++        ("15m", REGIME_CUTOVER_1 + 60, REGIME_CUTOVER_1 + 60),
++        ("1h", 1000, 1000),
++    ],
++)
++def test_effective_start_current_regime(duration, start_ts, expected):
++    spec = make(duration=duration, start_ts=start_ts)
++
++    assert effective_start(spec) == expected
++
++
++def test_effective_start_all_regimes_keeps_the_start():
++    spec = make(regime="all")
++
++    assert effective_start(spec) == 1000
++
++
++def test_effective_start_without_data_in_the_regime_raises():
++    spec = make(end_ts=REGIME_CUTOVER_2)
++
++    with pytest.raises(ValueError, match="no data in the current regime"):
++        effective_start(spec)
++
++
++@pytest.mark.parametrize("frac", [0.2, 0.37, 0.5, 0.83])
++def test_holdout_start_matches_the_backtest_holdout_flag(tmp_path, frac):
++    cfg = dataclasses.replace(build_synthetic_cache(tmp_path), fill="next_quote")
++    spec = FinderSpec(
++        asset=cfg.asset,
++        duration=cfg.duration,
++        start_ts=cfg.start_ts,
++        end_ts=cfg.end_ts,
++        regime="all",
++        holdout_frac=frac,
++    )
++    bets = run_backtest(dataclasses.replace(cfg, holdout_frac=frac), tmp_path).bets
++
++    boundary = holdout_start(spec)
++
++    assert len(bets) > 0
++    assert list(bets["start_ts"] >= boundary) == list(bets["holdout"])
++
++
++def test_holdout_start_is_the_ceiling_of_the_boundary():
++    spec = make(duration="1h", start_ts=0, end_ts=1001, holdout_frac=0.5)
++
++    assert holdout_start(spec) == 501
+diff --git a/tests/search/test_finder_space.py b/tests/search/test_finder_space.py
+new file mode 100644
+index 0000000..12f615c
+--- /dev/null
++++ b/tests/search/test_finder_space.py
+@@ -0,0 +1,115 @@
++from po3bt.data.bars import TF_SECONDS
++from po3bt.indicator.cycles import runs_on
++from po3bt.search.space import FILTERS, fixed_configs, sample_configs
++from po3bt.search.spec import FinderSpec, effective_start
++from po3bt.timeutil import REGIME_CUTOVER_2
++
++END = REGIME_CUTOVER_2 + 30 * 86400
++
++
++def make(**overrides):
++    base = {"asset": "btc", "duration": "15m", "start_ts": REGIME_CUTOVER_2, "end_ts": END}
++    return FinderSpec(**{**base, **overrides})
++
++
++def test_filters_has_twenty_unique_ids():
++    ids = [f.id for f in FILTERS]
++
++    assert len(ids) == 20
++    assert len(set(ids)) == 20
++    assert ids[0] == "all|0.99"
++    assert ids[1] == "all|0.60"
++    assert ids[4] == "Asia|0.99"
++    assert ids[-1] == "no-none|0.52"
++
++
++def test_filters_sessions_and_caps():
++    by_id = {f.id: f for f in FILTERS}
++
++    assert by_id["all|0.99"].sessions is None
++    assert by_id["London|0.55"].sessions == frozenset({"London"})
++    assert by_id["no-none|0.60"].sessions == frozenset({"Asia", "London", "NY"})
++    assert by_id["NY|0.52"].price_cap == 0.52
++
++
++def test_fixed_configs_with_all_families_is_three_plus_nine():
++    configs = fixed_configs(make())
++
++    assert len(configs) == 12
++    assert [c.signal for c in configs[:3]] == ["mid", "smt", "confluence"]
++    baselines = [(c.baseline, c.baseline_n) for c in configs if c.signal == "baseline"]
++    assert len(baselines) == 9
++    assert ("up", 1) in baselines
++    assert ("down", 1) in baselines
++    assert ("drift", 1) in baselines
++    assert {("momentum", n) for n in (1, 2, 3)} <= set(baselines)
++    assert {("mean_reversion", n) for n in (1, 2, 3)} <= set(baselines)
++
++
++def test_fixed_configs_respects_the_families():
++    assert [c.signal for c in fixed_configs(make(families=("smt",)))] == ["smt"]
++
++
++def test_sample_configs_is_deterministic_per_seed():
++    spec = make(budget=40, seed=3)
++
++    first = [c.settings_hash() for c in sample_configs(spec)]
++    second = [c.settings_hash() for c in sample_configs(spec)]
++    other = [c.settings_hash() for c in sample_configs(make(budget=40, seed=4))]
++
++    assert first == second
++    assert first != other
++
++
++def test_sample_configs_are_distinct_and_fill_the_budget():
++    configs = sample_configs(make(budget=40))
++
++    assert len({c.settings_hash() for c in configs}) == len(configs) == 40
++
++
++def test_sample_configs_budget_below_fixed_returns_the_fixed():
++    assert len(sample_configs(make(budget=1))) == 12
++
++
++def test_sample_configs_take_range_and_fill_from_the_spec():
++    spec = make(budget=40, start_ts=1000, fill="trades", premium=0.02, latency_s=5, stake=7.0)
++
++    for c in sample_configs(spec):
++        assert c.asset == "btc"
++        assert c.duration == "15m"
++        assert c.start_ts == effective_start(spec)
++        assert c.end_ts == spec.end_ts
++        assert c.holdout_frac == spec.holdout_frac
++        assert (c.fill, c.premium, c.latency_s, c.stake) == ("trades", 0.02, 5, 7.0)
++        assert c.price_cap == 0.99
++        assert c.sessions is None
++        assert c.hours is None
++        assert c.weekdays is None
++
++
++def test_sample_configs_draw_intrabar_only_when_asked():
++    after_close = sample_configs(make(budget=60))
++    both = sample_configs(make(budget=120, modes=("after_close", "intrabar")))
++
++    assert {c.mode for c in after_close} == {"after_close"}
++    assert {c.mode for c in both} == {"after_close", "intrabar"}
++    assert all(c.signal != "baseline" for c in both if c.mode == "intrabar")
++    assert all(c.confluence_k == 0 for c in both if c.mode == "intrabar")
++
++
++def test_sample_configs_smt_cycles_run_on_a_drawn_timeframe():
++    drawn = sample_configs(make(budget=80, families=("smt", "confluence")))[2:]  # after the fixed
++
++    assert len(drawn) == 78
++    for c in drawn:
++        secs = [TF_SECONDS[tf] for tf in c.smt_tfs]
++        assert all(any(runs_on(cy, s) for s in secs) for cy in c.smt.cycles)
++        assert 1 <= c.smt.min_corr <= 3
++
++
++def test_sample_configs_respect_ranges():
++    for c in sample_configs(make(budget=80, modes=("after_close", "intrabar"))):
++        assert 1 <= len(c.tfs) <= 3
++        assert len(c.tfs) > 1 or c.rule == "any"
++        if c.max_minute is not None:
++            assert 1 <= c.max_minute <= 14

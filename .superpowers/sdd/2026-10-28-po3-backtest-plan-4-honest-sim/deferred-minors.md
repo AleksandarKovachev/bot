@@ -1,0 +1,42 @@
+### 2026-10-28-po3-backtest-plan-4-honest-sim
+- Task 1: minor (deferred): fees.py trades_fill window comprehension ~100 chars (line length)
+- Task 1: minor (deferred): trades_fill has no stake <= 0 guard (callers pass stake > 0)
+- Task 1: minor (deferred): no test for trades_fill same-second input-order tie / invalid direction / last_quote_fill None
+- Task 2: minor (deferred): no test that sync_trades calls progress / data bucket paces at max_rps_data
+- Task 2: minor (deferred): sync_trades CLI main untested; read_text() without encoding (sync_trades.py)
+- Task 2: minor (deferred): synced-but-not-in-markets slug counts skipped_existing (unspecified)
+- Task 9a: minor (deferred): test_metrics day_bets docstring says "1 h spacing" (is 1 day); rng_won misnamed; speed test doesn't assert 250 days / exercise summary
+- Task 9a: minor (deferred): edge_at loops in Python over fee_per_share/bet_result (fine now; vectorise if the finder calls it a lot)
+- Task 6a: minor (deferred): parent pid read-modify-write can clobber a very fast child's finish; stop_job overwrites a just-finished job / raises on unreadable file
+- Task 6a: minor (deferred): POSIX zombie keeps lock until reaped; temp name per pid only (two threads)
+- Task 6a: minor (deferred): sync CLI: no progress during Binance phase; non-FetchError leaves job running (reads stopped, no fail()); reporter write error crashes sync
+- Task 6a: minor (deferred): test_jobs cosmetics (long import, inline import os, ignored wait_for result, uncleaned "other" job)
+- Task 6a: minor (deferred): stop_job during "starting" (pid 0) marks stopped but the later-spawned child keeps running (starter should re-check state before writing pid / kill if stopped) — narrow race
+- Task 6a: minor (deferred): PermissionError killpg test has no assertion (exercises except only)
+- Task 3: minor (deferred): LateSource fixture assumes 5m; no explicit test that last_quote ignores the end bound (provably no-op)
+- Task 4: minor (deferred): smt_minute_trades silently ignored without intrabar (documented); redundant ids lambda
+- Task 9b+5b (ui1): minor (deferred): share 0.0 with nothing expected yet blocks with the Sync copy (Sync can't help) — brief fixes the copy; blocked run drops last_run (deliberate)
+- Task 8b: minor (deferred): describe_settings repeats "signal: Baseline | Baseline: …"; mode_controls returns default max_minute for baseline (None clearer)
+- Task 10a: minor (deferred): case-only lookalike names coexist; unreadable built-in skipped lets a user take its name; _scan re-reads per call; TOCTOU (accepted, single-user, atomic writer)
+- Task 6b: minor (deferred): Stop shows on the next 2 s poll (no fragment rerun; AppTest limitation)
+- Task 10b: minor (deferred → final review): hidden-section suffix wording for mode/rule-hidden fields; follow_bound defaults repeat each widget's value= expression; '.*name' regexes in tests; Streamlit "default value but also set via Session State" log line
+- Task 11: minor (deferred → final review): slug-join via chr(10); slugs files never cleaned after success; redundant `not texts(at.info) or` assertion; brittle [2:5] slice in the skip-table test; no test for the button hidden without bets
+### 2026-10-28-po3-backtest-plan-5-strategy-finder
+- Task 1: minor (deferred): {"asset": "nope"} case has no match=
+- Task 3: minor (deferred): NaN entry/fee_ps propagates through cumsum differently from pandas (unreachable: BET_DTYPES, backtest never emits NaN entry); integer bincount for wins optional
+- Task 5: minor (deferred → final review): no unit test with different filters per fold in _baselines (probe confirmed correct); the finder page must label baseline "pre" (all|0.99) vs "oos" (picks' filters)
+- Task 2: minor (deferred → final review): `end` in memo keys correct by construction but unpinned (cheap pin: different end_ts → different keys)
+### 2026-10-28-po3-backtest-plan-6-diagnostics
+- Task 3: minor (deferred): accuracy synthesises pnl (only for fixtures) — require the real bet schema, add pnl to make_bets
+- Task 3: minor (deferred): strength_bucket duplicate "all" fallback; TABLE_COLUMNS[:6] cryptic; CI pinned only as bracket; no k=3 n>0 horizon case; no bh tie case
+- Task 3: minor (deferred): group values keep numpy dtypes — JSON/UI callers (T5 run report, T7 UI) must convert
+- Task 4: minor (deferred): local _edge mirrors metrics break-even (keep; docstring says so)
+- Task 4: minor (deferred): message literals ("minimum 95%", "200+", 60, 10) not built from constants — accepted as exact brief text
+- Task 4: minor (deferred): no test for NaN first_touch (fillna(True)) — add when Task 1b produces the column
+- Task 1a: minor (deferred): TREND_BARS/VOL_LOOKBACK count bars, not time (gaps stretch them) — docstring note; test_intrabar.py lines >100 cols; trend_rel comprehension one-liner
+- Task 5a: minor (deferred → final review): run_report atomic write duplicates jobs._write (shared atomic_write_text helper)
+- Task 5a: minor (deferred): same-second same-hash overwrite (cosmetic); '|' not escaped in table cells; np.float32 NaN; make_bets imported from sibling test_metrics (move to tests/fixtures); no exact-cell/NaN-row/missing-column assertions
+- Task 2: minor (deferred → final review): run_backtest docstring paragraph reflow; two ~101-104-col lines (test_intrabar_mode OUTCOMES, test_backtest BET_COLUMNS)
+- Task 2c: minor (deferred): START_TS + 3 d constant duplicated (finder_cache owned by the T6 implementer now); quote-corruption variant redundant for gates
+- Task 6 + 5b: minor (deferred → final review): no direct _fmt unit test with a large value
+- Task 7: minor (deferred → final review): cached_tables error overwrites the features' problem text; README Health table lacks a features_unavailable row (and its message casing differs); dead partial_data_banner branch in show_results; fill_delay warning + late-fill info both show at the same thresholds

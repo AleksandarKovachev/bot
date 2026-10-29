@@ -1,0 +1,743 @@
+# Review package: snapshot t2-base..t2-head
+
+## Stat
+ src/po3bt/data/polymarket.py  |  47 +++++++++++++++++++++++++++++++++++++++++++++++
+ src/po3bt/data/store.py       |  36 ++++++++++++++++++++++++++++++++++++
+ src/po3bt/data/sync.py        | 103 +++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++
+ /dev/null => src/po3bt/data/sync_trades.py |  57 +++++++++++++++++++++++++++++++++++++++++++++++++++++++++
+ tests/data/test_polymarket.py |  72 ++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++
+ tests/data/test_sync.py       |  82 +++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++-
+ /dev/null => tests/data/test_trades.py     |  35 +++++++++++++++++++++++++++++++++++
+ 7 files changed, 431 insertions(+), 1 deletion(-)
+
+## Diff
+diff --git a/src/po3bt/data/polymarket.py b/src/po3bt/data/polymarket.py
+index e620fb5..898b880 100644
+--- a/src/po3bt/data/polymarket.py
++++ b/src/po3bt/data/polymarket.py
+@@ -5,20 +5,22 @@ import time
+ from collections.abc import Callable
+ from dataclasses import dataclass
+ from datetime import datetime, timezone
+ 
+ import requests
+ 
+ from po3bt.timeutil import NY
+ 
+ GAMMA_URL = "https://gamma-api.polymarket.com/events"
+ CLOB_URL = "https://clob.polymarket.com/prices-history"
++DATA_API_URL = "https://data-api.polymarket.com/trades"
++TRADES_PAGE = 500
+ 
+ REQUEST_TIMEOUT_S = 30
+ USER_AGENT = "po3bt/0.1 (+polymarket backtester)"
+ BACKOFF_S = (1, 2, 4, 8, 16)  # waits before retry 1..5; the first attempt is not delayed
+ RETRYABLE_ERRORS = (
+     requests.exceptions.Timeout,
+     requests.exceptions.ConnectionError,
+     requests.exceptions.ChunkedEncodingError,  # connection dropped while reading the body
+     requests.exceptions.ContentDecodingError,
+ )
+@@ -193,20 +195,36 @@ def parse_event(event: dict) -> Market | None:
+     slug = event.get("slug")
+     try:
+         markets = event.get("markets") or []
+         if not markets:
+             return None
+         return _build_market(event, markets[0])
+     except (AttributeError, KeyError, IndexError, TypeError, ValueError) as exc:
+         raise MalformedEvent(f"malformed event {slug!r}: {exc!r}") from exc
+ 
+ 
++_TRADE_OUTCOMES = {"Up": 1, "Down": 0}
++
++
++def _parse_trade(item: object, condition_id: str) -> tuple[int, int, str, float, float]:
++    try:
++        return (
++            int(item["timestamp"]),
++            _TRADE_OUTCOMES[item["outcome"]],
++            str(item["side"]),
++            float(item["price"]),
++            float(item["size"]),
++        )
++    except (KeyError, TypeError, ValueError, OverflowError) as exc:
++        raise PermanentFetchError(f"trades of {condition_id!r}: unreadable trade") from exc
++
++
+ class _TokenBucket:
+     """Spaces requests at least 1/rate seconds apart.
+ 
+     It holds at most one token, so an idle spell never banks a burst above the rate.
+     """
+ 
+     def __init__(
+         self, rate: float, clock: Callable[[], float], sleep: Callable[[float], None]
+     ) -> None:
+         self._rate = rate
+@@ -228,47 +246,76 @@ class _TokenBucket:
+             else:
+                 self._tokens -= 1.0
+ 
+ 
+ class PolymarketClient:
+     def __init__(
+         self,
+         session: requests.Session | None = None,
+         max_rps_gamma: float = 35,  # 70% of the documented 500 req/10s
+         max_rps_clob: float = 70,  # 70% of 1000 req/10s
++        max_rps_data: float = 10,
+         sleep: Callable[[float], None] = time.sleep,
+         clock: Callable[[], float] = time.monotonic,
+     ) -> None:
+         self._session = session if session is not None else requests.Session()
+         self._sleep = sleep
+         self._gamma_bucket = _TokenBucket(max_rps_gamma, clock, sleep)
+         self._clob_bucket = _TokenBucket(max_rps_clob, clock, sleep)
++        self._data_bucket = _TokenBucket(max_rps_data, clock, sleep)
+ 
+     def fetch_event(self, slug: str) -> dict | None:
+         """The Gamma event with this slug, or None when no such event exists."""
+         events = self._get_json(self._gamma_bucket, GAMMA_URL, {"slug": slug})
+         if not isinstance(events, list) or (events and not isinstance(events[0], dict)):
+             raise PermanentFetchError(f"events for {slug!r}: expected a list of events")
+         return events[0] if events else None
+ 
+     def fetch_prices(self, up_token: str, start_ts: int, end_ts: int) -> list[tuple[int, float]]:
+         """The Up token's price points (unix seconds, price) in [start_ts, end_ts]."""
+         params = {"market": up_token, "startTs": start_ts, "endTs": end_ts, "fidelity": 1}
+         payload = self._get_json(self._clob_bucket, CLOB_URL, params)
+         history = payload.get("history") if isinstance(payload, dict) else None
+         if not isinstance(history, list):
+             raise PermanentFetchError(f"prices of {up_token!r}: expected a history list")
+         try:
+             return [(int(point["t"]), float(point["p"])) for point in history]
+         except (KeyError, TypeError, ValueError, OverflowError) as exc:
+             raise PermanentFetchError(f"prices of {up_token!r}: unreadable point") from exc
+ 
++    def fetch_trades(
++        self, condition_id: str, since_ts: int, page_size: int = TRADES_PAGE
++    ) -> list[tuple[int, int, str, float, float]]:
++        """The taker trades (t, outcome 1 Up / 0 Down, side, price, size) with t >= since_ts.
++
++        The Data API lists trades newest first, so pages are read until one is empty, short, or
++        reaches back before since_ts. The result is sorted by t.
++        """
++        trades: list[tuple[int, int, str, float, float]] = []
++        offset = 0
++        while True:
++            params = {
++                "market": condition_id,
++                "takerOnly": "true",
++                "limit": page_size,
++                "offset": offset,
++            }
++            page = self._get_json(self._data_bucket, DATA_API_URL, params)
++            if not isinstance(page, list):
++                raise PermanentFetchError(f"trades of {condition_id!r}: expected a list")
++            rows = [_parse_trade(item, condition_id) for item in page]
++            trades.extend(row for row in rows if row[0] >= since_ts)
++            if len(rows) < page_size or min(row[0] for row in rows) < since_ts:
++                break
++            offset += page_size
++        return sorted(trades, key=lambda row: row[0])
++
+     def _get_json(self, bucket: _TokenBucket, url: str, params: dict) -> object:
+         """GET url and decode the JSON body, retrying 429, 5xx and RETRYABLE_ERRORS.
+ 
+         Waits BACKOFF_S between attempts, then raises FetchError once they are used up.
+         Any other 4xx, or a body that is not JSON, raises PermanentFetchError at once.
+         """
+         reason = ""
+         cause: Exception | None = None
+         for delay in (None, *BACKOFF_S):
+             if delay is not None:
+diff --git a/src/po3bt/data/store.py b/src/po3bt/data/store.py
+index 9ee08f3..1352bad 100644
+--- a/src/po3bt/data/store.py
++++ b/src/po3bt/data/store.py
+@@ -2,58 +2,73 @@ import os
+ from collections.abc import Iterable
+ from dataclasses import asdict, fields
+ from pathlib import Path
+ 
+ import pandas as pd
+ 
+ from po3bt.data.polymarket import Market
+ 
+ MARKET_COLUMNS = [field.name for field in fields(Market)]
+ PRICE_COLUMNS = ["slug", "t", "p_up"]
++TRADE_COLUMNS = ["slug", "t", "outcome", "side", "price", "size"]
+ 
+ _MARKET_DTYPES = {
+     "start_ts": "int64",
+     "end_ts": "int64",
+     "outcome": "int64",
+     "price_to_beat": "float64",
+     "final_price": "float64",
+     "fee_rate": "float64",
+     "fee_exponent": "float64",
+     "fees_enabled": "bool",
+     "fee_known": "bool",
+ }
+ _PRICE_DTYPES = {"t": "int64", "p_up": "float64"}
++_TRADE_DTYPES = {"t": "int64", "outcome": "int64", "price": "float64", "size": "float64"}
+ 
+ 
+ def _directory(cache_dir: Path, asset: str, duration: str) -> Path:
+     return cache_dir / "polymarket" / f"{asset}_{duration}"
+ 
+ 
+ def markets_path(cache_dir: Path, asset: str, duration: str) -> Path:
+     return _directory(cache_dir, asset, duration) / "markets.parquet"
+ 
+ 
+ def prices_path(cache_dir: Path, asset: str, duration: str) -> Path:
+     return _directory(cache_dir, asset, duration) / "prices.parquet"
+ 
+ 
++def trades_path(cache_dir: Path, asset: str, duration: str) -> Path:
++    return _directory(cache_dir, asset, duration) / "trades.parquet"
++
++
++def trade_slugs_path(cache_dir: Path, asset: str, duration: str) -> Path:
++    return _directory(cache_dir, asset, duration) / "trades_synced.parquet"
++
++
+ def markets_frame(markets: Iterable[Market]) -> pd.DataFrame:
+     """One row per Market, with the stored column order and dtypes."""
+     rows = [asdict(market) for market in markets]
+     return pd.DataFrame(rows, columns=MARKET_COLUMNS).astype(_MARKET_DTYPES)
+ 
+ 
+ def prices_frame(rows: Iterable[tuple[str, int, float]]) -> pd.DataFrame:
+     """One row per (slug, unix seconds, Up price) triple."""
+     return pd.DataFrame(list(rows), columns=PRICE_COLUMNS).astype(_PRICE_DTYPES)
+ 
+ 
++def trades_frame(rows: Iterable[tuple[str, int, int, str, float, float]]) -> pd.DataFrame:
++    """One row per (slug, unix seconds, outcome 1 Up / 0 Down, side, price, size) tuple."""
++    return pd.DataFrame(list(rows), columns=TRADE_COLUMNS).astype(_TRADE_DTYPES)
++
++
+ def load_markets(cache_dir: Path, asset: str, duration: str) -> pd.DataFrame:
+     """The stored markets, or an empty frame with the stored columns when nothing is synced.
+ 
+     Raises ValueError for a file that lacks a column, as one written by an older version does.
+     """
+     path = markets_path(cache_dir, asset, duration)
+     if not path.exists():
+         return markets_frame([])
+     frame = pd.read_parquet(path)
+     if not set(MARKET_COLUMNS) <= set(frame.columns):
+@@ -63,28 +78,49 @@ def load_markets(cache_dir: Path, asset: str, duration: str) -> pd.DataFrame:
+         )
+     return frame
+ 
+ 
+ def load_prices(cache_dir: Path, asset: str, duration: str) -> pd.DataFrame:
+     """The stored Up-token prices, or an empty frame with the stored columns."""
+     path = prices_path(cache_dir, asset, duration)
+     return pd.read_parquet(path) if path.exists() else prices_frame([])
+ 
+ 
++def load_trades(cache_dir: Path, asset: str, duration: str) -> pd.DataFrame:
++    """The stored taker trades, or an empty frame with the stored columns."""
++    path = trades_path(cache_dir, asset, duration)
++    return pd.read_parquet(path) if path.exists() else trades_frame([])
++
++
++def load_trade_slugs(cache_dir: Path, asset: str, duration: str) -> set[str]:
++    """The slugs whose trades have been synced."""
++    path = trade_slugs_path(cache_dir, asset, duration)
++    return set(pd.read_parquet(path)["slug"]) if path.exists() else set()
++
++
+ def _write_atomic(frame: pd.DataFrame, path: Path) -> None:
+     """Write to a temp file, then os.replace it over path, so readers never see a partial file."""
+     path.parent.mkdir(parents=True, exist_ok=True)
+     tmp_path = path.with_name(path.name + ".tmp")
+     try:
+         frame.to_parquet(tmp_path, index=False)
+         os.replace(tmp_path, path)
+     except BaseException:
+         tmp_path.unlink(missing_ok=True)
+         raise
+ 
+ 
+ def save_markets(cache_dir: Path, asset: str, duration: str, frame: pd.DataFrame) -> None:
+     _write_atomic(frame, markets_path(cache_dir, asset, duration))
+ 
+ 
+ def save_prices(cache_dir: Path, asset: str, duration: str, frame: pd.DataFrame) -> None:
+     _write_atomic(frame, prices_path(cache_dir, asset, duration))
++
++
++def save_trades(cache_dir: Path, asset: str, duration: str, frame: pd.DataFrame) -> None:
++    _write_atomic(frame, trades_path(cache_dir, asset, duration))
++
++
++def save_trade_slugs(cache_dir: Path, asset: str, duration: str, slugs: set[str]) -> None:
++    frame = pd.DataFrame({"slug": sorted(slugs)}, columns=["slug"]).astype({"slug": "object"})
++    _write_atomic(frame, trade_slugs_path(cache_dir, asset, duration))
+diff --git a/src/po3bt/data/sync.py b/src/po3bt/data/sync.py
+index fed8c34..ea1501c 100644
+--- a/src/po3bt/data/sync.py
++++ b/src/po3bt/data/sync.py
+@@ -172,20 +172,123 @@ def sync_polymarket(
+         skipped_existing=len(slugs) - len(todo),
+         missing=counts["missing"],
+         unresolved=counts["unresolved"],
+         malformed=counts["malformed"],
+         failed=counts["failed"],
+         fee_unknown=counts["fee_unknown"],
+         fee_suspect=counts["fee_suspect"],
+     )
+ 
+ 
++@dataclass(frozen=True)
++class TradesReport:
++    fetched: int  # slugs whose trades were stored by this run
++    skipped_existing: int  # slugs already synced
++    missing: int  # slugs with no stored market
++    failed: int  # slugs the API refused for good (PermanentFetchError); retried next run
++
++
++TRADES_LEAD_S = 120  # trades are fetched from this long before the window opens
++TRADES_WORKERS = 4
++
++
++class _PendingTrades:
++    """The stored trades and synced slugs, plus the slugs fetched since the last flush."""
++
++    def __init__(self, cache_dir: Path, asset: str, duration: str) -> None:
++        self._where = (cache_dir, asset, duration)
++        self._trades = store.load_trades(*self._where)
++        self.synced = store.load_trade_slugs(*self._where)
++        self._new_slugs: set[str] = set()
++        self._new_rows: list[tuple[str, int, int, str, float, float]] = []
++
++    def add(self, slug: str, trades: list[tuple[int, int, str, float, float]]) -> None:
++        self._new_slugs.add(slug)
++        self._new_rows.extend((slug, *trade) for trade in trades)
++
++    def flush(self) -> None:
++        """Replace the stored trades of the pending slugs, then mark the slugs synced.
++
++        Trades are saved first, so a crash in between leaves slugs the next run fetches again.
++        """
++        if not self._new_slugs:
++            return
++        self._trades = _replace_slugs(
++            self._trades, self._new_slugs, store.trades_frame(self._new_rows)
++        )
++        store.save_trades(*self._where, self._trades)
++        self.synced |= self._new_slugs
++        store.save_trade_slugs(*self._where, self.synced)
++        self._new_slugs, self._new_rows = set(), []
++
++
++def _fetch_trades(
++    client: PolymarketClient, market: Market
++) -> tuple[str, list[tuple[int, int, str, float, float]]]:
++    try:
++        trades = client.fetch_trades(market.condition_id, market.start_ts - TRADES_LEAD_S)
++    except PermanentFetchError:
++        return "failed", []
++    return "fetched", [trade for trade in trades if trade[0] <= market.end_ts]
++
++
++def sync_trades(
++    asset: str,
++    duration: str,
++    slugs: Sequence[str],
++    cache_dir: Path,
++    client: PolymarketClient,
++    workers: int = TRADES_WORKERS,
++    progress: Callable[[int, int], None] | None = None,
++) -> TradesReport:
++    """Fetch the taker trades of each slug's stored market, up to the market's end.
++
++    Synced slugs are skipped and slugs without a stored market counted missing. A fetched slug
++    replaces its stored trades. Results are stored every BATCH_SIZE slugs, and
++    progress(done, total) is called after each batch. A slug the API refuses for good is counted
++    failed and not marked synced. Any other FetchError aborts the sync after a flush.
++    """
++    pending = _PendingTrades(cache_dir, asset, duration)
++    stored = store.load_markets(cache_dir, asset, duration)
++    markets = {
++        row["slug"]: Market(**row) for row in stored[store.MARKET_COLUMNS].to_dict("records")
++    }
++    unique = list(dict.fromkeys(slugs))
++    skipped = [slug for slug in unique if slug in pending.synced]
++    todo = [slug for slug in unique if slug in markets and slug not in pending.synced]
++    counts = Counter()
++    with ThreadPoolExecutor(max_workers=workers) as pool:
++        futures = [pool.submit(_fetch_trades, client, markets[slug]) for slug in todo]
++        try:
++            for done, (slug, future) in enumerate(zip(todo, futures), start=1):
++                outcome, trades = future.result()
++                counts[outcome] += 1
++                if outcome == "fetched":
++                    pending.add(slug, trades)
++                if done % BATCH_SIZE == 0 and done < len(todo):
++                    pending.flush()
++                    if progress is not None:
++                        progress(done, len(todo))
++        finally:
++            for future in futures:
++                future.cancel()
++            pending.flush()
++    if progress is not None:
++        progress(len(todo), len(todo))
++    return TradesReport(
++        fetched=counts["fetched"],
++        skipped_existing=len(skipped),
++        missing=len(unique) - len(skipped) - len(todo),
++        failed=counts["failed"],
++    )
++
++
+ def sync_warning(report: SyncReport) -> str | None:
+     problems = []
+     if report.failed:
+         problems.append(
+             f"{report.failed} slugs were refused by the API and not stored; "
+             "they are retried on the next sync (failed)"
+         )
+     if report.fee_unknown:
+         problems.append(
+             f"{report.fee_unknown} markets charge fees but have no usable feeSchedule, "
+diff --git a/src/po3bt/data/sync_trades.py b/src/po3bt/data/sync_trades.py
+new file mode 100644
+index 0000000..9dfc188
+--- /dev/null
++++ b/src/po3bt/data/sync_trades.py
+@@ -0,0 +1,57 @@
++import argparse
++import sys
++from collections.abc import Sequence
++from pathlib import Path
++
++from po3bt.data.polymarket import FetchError, PolymarketClient
++from po3bt.data.sync import BINANCE_SYMBOLS, CACHE_ENV, DURATIONS, default_cache_dir, sync_trades
++
++
++def _build_parser() -> argparse.ArgumentParser:
++    parser = argparse.ArgumentParser(
++        prog="python -m po3bt.data.sync_trades",
++        description="Download Polymarket taker trades of already-synced markets into the cache.",
++    )
++    parser.add_argument("--asset", required=True, choices=sorted(BINANCE_SYMBOLS))
++    parser.add_argument("--duration", required=True, choices=DURATIONS)
++    parser.add_argument("--slugs-file", required=True, type=Path, help="one market slug per line")
++    parser.add_argument(
++        "--cache-dir", type=Path, help=f"default: ${CACHE_ENV} if set, else ./data"
++    )
++    return parser
++
++
++def _print_progress(done: int, total: int) -> None:
++    print(f"fetched {done}/{total} slugs", flush=True)
++
++
++def main(argv: Sequence[str] | None = None) -> int:
++    args = _build_parser().parse_args(argv)
++    cache_dir = args.cache_dir or default_cache_dir()
++    lines = args.slugs_file.read_text().splitlines()
++    slugs = [line.strip() for line in lines if line.strip()]
++
++    try:
++        report = sync_trades(
++            args.asset,
++            args.duration,
++            slugs,
++            cache_dir,
++            PolymarketClient(),
++            progress=_print_progress,
++        )
++    except FetchError as exc:
++        print(f"Trades sync aborted, rerun to resume: {exc}", file=sys.stderr)
++        return 1
++    print(report)
++    if report.failed:
++        print(
++            f"WARNING: {report.failed} slugs were refused by the API and not stored; "
++            "they are retried on the next sync (failed).",
++            file=sys.stderr,
++        )
++    return 0
++
++
++if __name__ == "__main__":
++    raise SystemExit(main())
+diff --git a/tests/data/test_polymarket.py b/tests/data/test_polymarket.py
+index adcda86..87f34a6 100644
+--- a/tests/data/test_polymarket.py
++++ b/tests/data/test_polymarket.py
+@@ -1,20 +1,21 @@
+ import copy
+ import json
+ import threading
+ import time
+ from pathlib import Path
+ 
+ import pytest
+ import requests
+ 
+ from po3bt.data.polymarket import (
++    DATA_API_URL,
+     FetchError,
+     MalformedEvent,
+     Market,
+     PermanentFetchError,
+     PolymarketClient,
+     parse_event,
+     slug_for,
+     window_starts,
+ )
+ 
+@@ -750,10 +751,81 @@ def test_threads_sharing_a_client_share_its_rate_limit():
+ 
+     threads = [threading.Thread(target=fetch_five) for _ in range(4)]
+     started = time.monotonic()
+     for thread in threads:
+         thread.start()
+     for thread in threads:
+         thread.join()
+ 
+     assert len(session.calls) == 20
+     assert time.monotonic() - started >= 19 / 100 - 0.005  # only the first request is free
++
++
++# fetch_trades
++
++
++def trade(t, outcome="Up", side="BUY", price=0.5, size=10.0):
++    return {"timestamp": t, "outcome": outcome, "side": side, "price": price, "size": size}
++
++
++def test_fetch_trades_pages_until_older_than_since():
++    session = FakeSession(
++        FakeResponse(200, [trade(110, "Up"), trade(105, "Down")]),
++        FakeResponse(200, [trade(101, "Up"), trade(95, "Up")]),
++    )
++    client = make_client(session, FakeTime())
++
++    trades = client.fetch_trades("0xcond", 100, page_size=2)
++
++    assert trades == [
++        (101, 1, "BUY", 0.5, 10.0),
++        (105, 0, "BUY", 0.5, 10.0),
++        (110, 1, "BUY", 0.5, 10.0),
++    ]
++    assert len(session.calls) == 2
++    assert [call["params"]["offset"] for call in session.calls] == [0, 2]
++    assert all(call["params"]["takerOnly"] == "true" for call in session.calls)
++    assert session.calls[0]["params"]["market"] == "0xcond"
++    assert session.calls[0]["params"]["limit"] == 2
++    assert session.calls[0]["url"] == DATA_API_URL
++
++
++def test_fetch_trades_stops_on_a_short_or_empty_page():
++    short = FakeSession(FakeResponse(200, [trade(110), trade(105), trade(104)]))
++    empty = FakeSession(
++        FakeResponse(200, [trade(110), trade(105)]),
++        FakeResponse(200, []),
++    )
++
++    from_short = make_client(short, FakeTime()).fetch_trades("0xc", 0, page_size=5)
++    from_empty = make_client(empty, FakeTime()).fetch_trades("0xc", 0, page_size=2)
++
++    assert [row[0] for row in from_short] == [104, 105, 110]
++    assert len(short.calls) == 1
++    assert [row[0] for row in from_empty] == [105, 110]
++    assert len(empty.calls) == 2
++
++
++@pytest.mark.parametrize("bad", [trade(100, "Maybe"), {"timestamp": 100, "outcome": "Up"}])
++def test_fetch_trades_rejects_an_unknown_outcome(bad):
++    client = make_client(FakeSession(FakeResponse(200, [bad])), FakeTime())
++
++    with pytest.raises(PermanentFetchError):
++        client.fetch_trades("0xc", 0)
++
++
++def test_fetch_trades_rejects_a_non_list_body():
++    client = make_client(FakeSession(FakeResponse(200, {"error": "x"})), FakeTime())
++
++    with pytest.raises(PermanentFetchError):
++        client.fetch_trades("0xc", 0)
++
++
++def test_fetch_trades_deep_offset_refusal_is_permanent():
++    session = FakeSession(
++        FakeResponse(200, [trade(110), trade(105)]),
++        FakeResponse(400, {"error": "offset too deep"}),
++    )
++    client = make_client(session, FakeTime())
++
++    with pytest.raises(PermanentFetchError):
++        client.fetch_trades("0xc", 0, page_size=2)
+diff --git a/tests/data/test_sync.py b/tests/data/test_sync.py
+index 723e3c4..e03cc12 100644
+--- a/tests/data/test_sync.py
++++ b/tests/data/test_sync.py
+@@ -7,24 +7,32 @@ from datetime import datetime, timezone
+ from pathlib import Path
+ 
+ import pandas as pd
+ import pytest
+ 
+ from po3bt.data import store, sync
+ from po3bt.data.polymarket import (
+     WINDOW_S,
+     FetchError,
+     PermanentFetchError,
++    parse_event,
+     slug_for,
+     window_starts,
+ )
+-from po3bt.data.sync import SyncReport, main, sync_binance, sync_polymarket
++from po3bt.data.sync import (
++    SyncReport,
++    TradesReport,
++    main,
++    sync_binance,
++    sync_polymarket,
++    sync_trades,
++)
+ 
+ FIXTURE = Path(__file__).parent.parent / "fixtures" / "event_btc_5m_closed.json"
+ 
+ START = 1792575000  # 2026-10-21 09:30Z, a multiple of 300
+ FIVE_MIN = 300
+ HOUR = 3600
+ NY_DAY_START = 1793505600  # 2026-11-01 00:00 EDT, the fall-back day (25 hours)
+ NY_DAY_END = 1793595600  # 2026-11-02 00:00 EST
+ 
+ 
+@@ -699,10 +707,82 @@ def test_cli_fetch_error_returns_nonzero(tmp_path, monkeypatch, capsys):
+     assert code == 1
+     assert "retries exhausted" in capsys.readouterr().err
+ 
+ 
+ def test_cli_rejects_an_empty_range(tmp_path):
+     with pytest.raises(SystemExit):
+         main(
+             ["--asset", "btc", "--duration", "5m", "--start", "2026-10-21", "--end", "2026-10-21",
+              "--cache-dir", str(tmp_path)]
+         )  # fmt: skip
++
++
++# sync_trades
++
++
++class FakeTradesClient:
++    def __init__(self, trades, refuse=(), abort=()):
++        self.trades = trades
++        self.refuse = set(refuse)
++        self.abort = set(abort)
++        self.calls = []
++
++    def fetch_trades(self, condition_id, since_ts, page_size=500):
++        self.calls.append((condition_id, since_ts))
++        if condition_id in self.refuse:
++            raise PermanentFetchError("HTTP 400")
++        if condition_id in self.abort:
++            raise FetchError("retries exhausted")
++        return self.trades[condition_id]
++
++
++def store_markets(tmp_path, slugs):
++    markets = [
++        parse_event(make_event(slug, START + FIVE_MIN * i, FIVE_MIN))
++        for i, slug in enumerate(slugs)
++    ]
++    store.save_markets(tmp_path, "btc", "5m", store.markets_frame(markets))
++    return markets
++
++
++def test_sync_trades_counts_and_stores(tmp_path):
++    slugs = [slug_for("btc", "5m", START + FIVE_MIN * i) for i in range(3)]
++    done, fetched, refused = store_markets(tmp_path, slugs)
++    store.save_trade_slugs(tmp_path, "btc", "5m", {done.slug})
++    client = FakeTradesClient(
++        {
++            fetched.condition_id: [
++                (fetched.start_ts - 100, 1, "BUY", 0.5, 2.0),
++                (fetched.end_ts, 0, "SELL", 0.4, 3.0),
++                (fetched.end_ts + 1, 1, "BUY", 0.6, 4.0),
++            ]
++        },
++        refuse={refused.condition_id},
++    )
++
++    report = sync_trades(
++        "btc", "5m", [done.slug, "unknown", fetched.slug, refused.slug], tmp_path, client
++    )
++
++    assert report == TradesReport(fetched=1, skipped_existing=1, missing=1, failed=1)
++    assert (fetched.condition_id, fetched.start_ts - 120) in client.calls
++    stored = store.load_trades(tmp_path, "btc", "5m")
++    assert stored["slug"].tolist() == [fetched.slug, fetched.slug]
++    assert stored["t"].tolist() == [fetched.start_ts - 100, fetched.end_ts]
++    assert store.load_trade_slugs(tmp_path, "btc", "5m") == {done.slug, fetched.slug}
++
++
++def test_sync_trades_replaces_a_slugs_trades_and_flushes_before_aborting(tmp_path):
++    slugs = [slug_for("btc", "5m", START + FIVE_MIN * i) for i in range(2)]
++    first, second = store_markets(tmp_path, slugs)
++    ok = {first.condition_id: [(first.start_ts, 1, "BUY", 0.5, 1.0)]}
++    sync_trades("btc", "5m", [first.slug], tmp_path, FakeTradesClient(ok))
++    ok[first.condition_id] = [(first.start_ts + 5, 0, "SELL", 0.4, 2.0)]
++    store.save_trade_slugs(tmp_path, "btc", "5m", set())
++    client = FakeTradesClient(ok, abort={second.condition_id})
++
++    with pytest.raises(FetchError):
++        sync_trades("btc", "5m", [first.slug, second.slug], tmp_path, client, workers=1)
++
++    stored = store.load_trades(tmp_path, "btc", "5m")
++    assert stored["t"].tolist() == [first.start_ts + 5]
++    assert store.load_trade_slugs(tmp_path, "btc", "5m") == {first.slug}
+diff --git a/tests/data/test_trades.py b/tests/data/test_trades.py
+new file mode 100644
+index 0000000..b2a9ff4
+--- /dev/null
++++ b/tests/data/test_trades.py
+@@ -0,0 +1,35 @@
++import pandas as pd
++
++from po3bt.data import store
++
++
++def test_trades_store_round_trip_and_synced_slugs(tmp_path):
++    rows = [("a", 100, 1, "BUY", 0.55, 24.0), ("a", 101, 0, "SELL", 0.45, 3.5)]
++
++    store.save_trades(tmp_path, "btc", "5m", store.trades_frame(rows))
++    store.save_trade_slugs(tmp_path, "btc", "5m", {"a", "b"})
++
++    loaded = store.load_trades(tmp_path, "btc", "5m")
++    assert list(loaded.columns) == store.TRADE_COLUMNS
++    assert loaded.to_dict("records") == [dict(zip(store.TRADE_COLUMNS, row)) for row in rows]
++    assert loaded["t"].dtype == "int64"
++    assert loaded["outcome"].dtype == "int64"
++    assert loaded["price"].dtype == "float64"
++    assert store.load_trade_slugs(tmp_path, "btc", "5m") == {"a", "b"}
++    assert (tmp_path / "polymarket" / "btc_5m" / "trades.parquet").exists()
++    assert (tmp_path / "polymarket" / "btc_5m" / "trades_synced.parquet").exists()
++
++
++def test_trades_store_is_empty_when_nothing_is_synced(tmp_path):
++    loaded = store.load_trades(tmp_path, "btc", "5m")
++
++    assert isinstance(loaded, pd.DataFrame)
++    assert loaded.empty
++    assert list(loaded.columns) == store.TRADE_COLUMNS
++    assert store.load_trade_slugs(tmp_path, "btc", "5m") == set()
++
++
++def test_save_empty_trade_slugs_round_trips(tmp_path):
++    store.save_trade_slugs(tmp_path, "btc", "5m", set())
++
++    assert store.load_trade_slugs(tmp_path, "btc", "5m") == set()

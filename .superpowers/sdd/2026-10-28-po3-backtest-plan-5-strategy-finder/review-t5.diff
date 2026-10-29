@@ -1,0 +1,409 @@
+# Review package: snapshot t5-base..t5-head
+
+## Stat
+ /dev/null => src/po3bt/search/job.py | 73 +++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++
+ 1 file changed, 73 insertions(+)
+ /dev/null => src/po3bt/search/__main__.py | 59 +++++++++++++++++++++++++++++++++++++++++++++++++++++++++++
+ 1 file changed, 59 insertions(+)
+ /dev/null => tests/fixtures/finder_cache.py | 117 +++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++
+ 1 file changed, 117 insertions(+)
+ /dev/null => tests/search/test_finder_cli.py | 123 +++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++
+ 1 file changed, 123 insertions(+)
+
+## Diff
+diff --git a/src/po3bt/search/job.py b/src/po3bt/search/job.py
+new file mode 100644
+index 0000000..7a1538d
+--- /dev/null
++++ b/src/po3bt/search/job.py
+@@ -0,0 +1,73 @@
++"""The strategy finder job: sample configurations, backtest them, walk forward, write the report."""
++
++import json
++from pathlib import Path
++
++import pandas as pd
++
++from po3bt.data.coverage import COVERAGE_MIN, coverage_by_month, range_share
++from po3bt.data.store import data_stamp
++from po3bt.jobs import JobReporter
++from po3bt.search.evaluate import candidates, make_folds, recommend, walk_forward
++from po3bt.search.report import _write_json, build_report
++from po3bt.search.runner import bets_cache_dir, run_configs
++from po3bt.search.space import sample_configs
++from po3bt.search.spec import FinderError, FinderSpec, effective_start, holdout_start
++
++MIN_FOLDS = 3
++
++
++def run_finder(
++    spec: FinderSpec,
++    cache_dir: Path,
++    run_dir: Path,
++    runs_root: Path,
++    workers: int = 1,
++    reporter: JobReporter | None = None,
++) -> dict:
++    """Run the finder for spec, write run_dir/spec.json and report.json and return the report."""
++
++    def step(message: str, done: int = 0, total: int = 0) -> None:
++        if reporter is not None:
++            reporter.progress(done, total, message)
++
++    step("coverage")
++    start = effective_start(spec)
++    share = range_share(
++        coverage_by_month(cache_dir, spec.asset, spec.duration, start, spec.end_ts)
++    )
++    if share < COVERAGE_MIN:
++        raise FinderError(f"Only {share:.0%} of the range is synced; sync it first.")
++    holdout = holdout_start(spec)
++    folds = make_folds(start, holdout)
++    if len(folds) < MIN_FOLDS:
++        raise FinderError(f"need at least {MIN_FOLDS} folds before the holdout, got {len(folds)}")
++
++    step("sampling")
++    configs = sample_configs(spec)
++    settings_by_hash = {s.settings_hash(): s for s in configs}
++
++    stamp = data_stamp(cache_dir, spec.asset, spec.duration)
++    bets_dir = bets_cache_dir(runs_root, spec.asset, spec.duration, stamp)
++    paths = run_configs(
++        configs,
++        cache_dir,
++        bets_dir,
++        workers=workers,
++        progress=lambda done, total: step(f"backtests {done}/{total}", done, total),
++    )
++
++    step("walk-forward")
++    cands = candidates({digest: pd.read_parquet(path) for digest, path in paths.items()}, holdout)
++    wf = walk_forward(cands, folds, spec.min_bets_per_fold)
++    recommendation = recommend(cands, len(folds), spec.min_bets_per_fold)
++
++    step("report")
++    report = build_report(spec, settings_by_hash, cands, folds, wf, recommendation)
++    report["bets_dir"] = str(bets_dir)
++    run_dir.mkdir(parents=True, exist_ok=True)
++    _write_json(run_dir / "spec.json", json.loads(spec.to_json()))
++    _write_json(run_dir / "report.json", report)
++    if reporter is not None:
++        reporter.finish("done")
++    return report
+diff --git a/src/po3bt/search/__main__.py b/src/po3bt/search/__main__.py
+new file mode 100644
+index 0000000..27ddd08
+--- /dev/null
++++ b/src/po3bt/search/__main__.py
+@@ -0,0 +1,59 @@
++"""python -m po3bt.search --spec PATH --run-dir DIR [--cache-dir DIR] [--workers N] [--job-file PATH]"""
++
++import argparse
++import os
++import sys
++from pathlib import Path
++
++from po3bt.data.sync import CACHE_ENV, default_cache_dir
++from po3bt.jobs import REPO_DIR, JobReporter
++from po3bt.search.job import run_finder
++from po3bt.search.spec import FinderError, FinderSpec
++
++
++def _build_parser() -> argparse.ArgumentParser:
++    parser = argparse.ArgumentParser(prog="python -m po3bt.search", description=__doc__)
++    parser.add_argument("--spec", type=Path, required=True, help="a FinderSpec JSON file")
++    parser.add_argument("--run-dir", type=Path, required=True, help="where report.json goes")
++    parser.add_argument(
++        "--cache-dir", type=Path, help=f"default: ${CACHE_ENV} if set, else ./data"
++    )
++    parser.add_argument(
++        "--runs-root",
++        type=Path,
++        default=REPO_DIR / "runs",
++        help="holds search/cache, the backtested bets shared by finder runs",
++    )
++    parser.add_argument("--workers", type=int, default=max(1, (os.cpu_count() or 2) - 1))
++    parser.add_argument("--job-file", type=Path, help="job state file to report progress to")
++    return parser
++
++
++def main(argv: list[str] | None = None) -> int:
++    args = _build_parser().parse_args(argv)
++    reporter = JobReporter(args.job_file) if args.job_file else None
++    try:
++        spec = FinderSpec.from_json(args.spec.read_text(encoding="utf-8"))
++        run_finder(
++            spec,
++            args.cache_dir or default_cache_dir(),
++            args.run_dir,
++            args.runs_root,
++            workers=args.workers,
++            reporter=reporter,
++        )
++    except FinderError as error:
++        print(error, file=sys.stderr)
++        if reporter is not None:
++            reporter.fail(str(error))
++        return 1
++    except Exception as error:
++        print(f"{type(error).__name__}: {error}", file=sys.stderr)
++        if reporter is not None:
++            reporter.fail(f"{type(error).__name__}: {error}")
++        return 2
++    return 0
++
++
++if __name__ == "__main__":
++    sys.exit(main())
+diff --git a/tests/fixtures/finder_cache.py b/tests/fixtures/finder_cache.py
+new file mode 100644
+index 0000000..52df782
+--- /dev/null
++++ b/tests/fixtures/finder_cache.py
+@@ -0,0 +1,117 @@
++"""A cache for the finder's end-to-end tests: BTC 5m markets over four weeks on a seeded walk.
++
++Every 5m window is a market with fees 0.07^1 and p_up = 0.5 at 30 s before and after its open.
++The outcome is window close >= window open on the 1m candles. The walk is pure noise, or with
++edge="momentum" each window moves the way the previous one did with probability PERSISTENCE.
++The 1m candles start WARMUP_S before the range, in the monthly parquets 2025-01 and 2025-02.
++"""
++
++from datetime import datetime, timezone
++from pathlib import Path
++
++import numpy as np
++import pandas as pd
++
++from po3bt.data.polymarket import Market, slug_for
++from po3bt.data.store import markets_frame, prices_frame, save_markets, save_prices
++from po3bt.search.spec import FinderSpec
++
++ASSET = "btc"
++DURATION = "5m"
++SYMBOL = "BTCUSDT"
++START_TS = 1736121600  # Monday 2025-01-06 00:00Z
++DAYS = 28
++END_TS = START_TS + DAYS * 86_400
++WARMUP_S = 26 * 3600
++BAR_S = 300
++MINUTE_S = 60
++PERSISTENCE = 0.7
++FEE_RATE = 0.07
++FEE_EXPONENT = 1.0
++START_PRICE = 40_000.0
++STEP = 4.0
++
++
++def build_finder_cache(cache_dir: Path, edge: str | None = None, seed: int = 0) -> FinderSpec:
++    """Write the cache under cache_dir and return the spec that covers it."""
++    if edge not in (None, "momentum"):
++        raise ValueError(f"unknown edge {edge!r}")
++    rng = np.random.default_rng(seed)
++    candles = _candles(rng, edge)
++    _save_candles(cache_dir, candles)
++
++    markets, prices = [], []
++    for t0 in range(START_TS, END_TS, BAR_S):
++        window = candles[(candles["ts"] >= t0) & (candles["ts"] < t0 + BAR_S)]
++        up = window["close"].iloc[-1] >= window["open"].iloc[0]
++        slug = slug_for(ASSET, DURATION, t0)
++        markets.append(
++            Market(
++                slug=slug,
++                condition_id=f"0x{t0}",
++                up_token=f"token-{t0}",
++                start_ts=t0,
++                end_ts=t0 + BAR_S,
++                outcome=int(up),
++                price_to_beat=float(window["open"].iloc[0]),
++                final_price=float(window["close"].iloc[-1]),
++                fee_rate=FEE_RATE,
++                fee_exponent=FEE_EXPONENT,
++                fees_enabled=True,
++                fee_known=True,
++            )
++        )
++        prices += [(slug, t0 - 30, 0.5), (slug, t0 + 30, 0.5)]
++    save_markets(cache_dir, ASSET, DURATION, markets_frame(markets))
++    save_prices(cache_dir, ASSET, DURATION, prices_frame(prices))
++    return FinderSpec(
++        asset=ASSET,
++        duration=DURATION,
++        start_ts=START_TS,
++        end_ts=END_TS,
++        regime="all",
++        families=("mid", "baseline"),
++        budget=12,
++        seed=0,
++        min_bets_per_fold=20,
++    )
++
++
++def _candles(rng: np.random.Generator, edge: str | None) -> pd.DataFrame:
++    first = START_TS - WARMUP_S
++    windows = (END_TS - first) // BAR_S
++    persistence = PERSISTENCE if edge == "momentum" else 0.5
++    steps = np.empty((windows, 5))
++    sign = 1.0
++    for i in range(windows):
++        # the window moves the way the previous one did with probability `persistence`
++        want = sign if rng.random() < persistence else -sign
++        while True:
++            # each minute drifts with the window but is noisy, so the last minute is only a
++            # weak read of the window: the drift baseline is not the momentum one in disguise
++            row = want * STEP * 0.5 + rng.normal(0.0, STEP, 5)
++            if np.sign(row.sum()) == want:
++                break
++        steps[i] = row
++        sign = want
++    closes = START_PRICE + np.cumsum(steps.ravel())
++    opens = np.concatenate(([START_PRICE], closes[:-1]))
++    wick = STEP * rng.random(windows * 5) * 0.25
++    return pd.DataFrame(
++        {
++            "ts": first + MINUTE_S * np.arange(windows * 5),
++            "open": opens,
++            "high": np.maximum(opens, closes) + wick,
++            "low": np.minimum(opens, closes) - wick,
++            "close": closes,
++            "volume": 1.0,
++        }
++    )
++
++
++def _save_candles(cache_dir: Path, candles: pd.DataFrame) -> None:
++    months = candles["ts"].map(lambda ts: datetime.fromtimestamp(ts, timezone.utc).strftime("%Y-%m"))
++    for month, frame in candles.groupby(months):
++        path = cache_dir / "binance" / SYMBOL / f"{month}.parquet"
++        path.parent.mkdir(parents=True, exist_ok=True)
++        frame.reset_index(drop=True).to_parquet(path, index=False)
+diff --git a/tests/search/test_finder_cli.py b/tests/search/test_finder_cli.py
+new file mode 100644
+index 0000000..78fc91f
+--- /dev/null
++++ b/tests/search/test_finder_cli.py
+@@ -0,0 +1,123 @@
++import dataclasses
++import json
++import os
++import subprocess
++import sys
++from pathlib import Path
++
++import pytest
++from fixtures.finder_cache import START_TS, build_finder_cache
++
++from po3bt.data.store import load_markets, save_markets
++from po3bt.jobs import JOBS_ENV, read_job
++from po3bt.search import runner
++from po3bt.search.job import run_finder
++from po3bt.search.report import REVEALS_ENV, reveal_holdout
++from po3bt.search.spec import FinderError
++
++DAY_S = 86_400
++
++
++@pytest.fixture(scope="module")
++def noise(tmp_path_factory):
++    root = tmp_path_factory.mktemp("noise")
++    spec = build_finder_cache(root / "cache")
++    report = run_finder(spec, root / "cache", root / "run", root / "runs")
++    return spec, report, root
++
++
++@pytest.fixture(scope="module")
++def momentum(tmp_path_factory):
++    root = tmp_path_factory.mktemp("momentum")
++    spec = build_finder_cache(root / "cache", edge="momentum")
++    report = run_finder(spec, root / "cache", root / "run", root / "runs")
++    return spec, report, root
++
++
++def test_run_finder_on_a_random_walk_finds_no_edge(noise):
++    _, report, root = noise
++
++    assert json.loads((root / "run" / "report.json").read_text()) == report
++    assert report["verdict"]["status"] == "no_edge"
++    assert len(report["folds"]) == 4
++    assert [pick[:2] for pick in report["walk_forward"]["picks"]] == report["folds"][2:]
++    assert len(report["baselines"]) == 9
++    assert report["bets_dir"].startswith(str(root / "runs" / "search" / "cache"))
++    assert (root / "run" / "spec.json").exists()
++
++
++def test_run_finder_on_a_momentum_walk_recommends_the_momentum_baseline(momentum):
++    _, report, _ = momentum
++
++    row = next(r for r in report["leaderboard"] if r["key"] == report["recommendation"])
++    assert row["settings"]["signal"] == "baseline"
++    assert row["settings"]["baseline"] == "momentum"
++    assert row["settings"]["baseline_n"] == 1
++    assert report["verdict"] == {"status": "pre_holdout_pass", "failed": []}
++
++
++def test_reveal_holdout_makes_the_momentum_walk_tradeable(momentum, tmp_path):
++    _, report, root = momentum
++
++    result = reveal_holdout(root / "run", Path(report["bets_dir"]), tmp_path / "reveals.jsonl")
++
++    revealed = json.loads((root / "run" / "report.json").read_text())
++    assert result["reveals"] == 1
++    assert revealed["verdict"]["status"] == "tradeable"
++
++
++def test_run_finder_rejects_a_half_synced_range(tmp_path):
++    spec = build_finder_cache(tmp_path / "cache")
++    markets = load_markets(tmp_path / "cache", spec.asset, spec.duration)
++    save_markets(tmp_path / "cache", spec.asset, spec.duration, markets.iloc[::2])
++
++    with pytest.raises(FinderError, match="sync it first"):
++        run_finder(spec, tmp_path / "cache", tmp_path / "run", tmp_path / "runs")
++
++
++def test_run_finder_rejects_a_range_with_fewer_than_three_folds(tmp_path):
++    spec = build_finder_cache(tmp_path / "cache")
++    short = dataclasses.replace(spec, end_ts=START_TS + 10 * DAY_S)
++
++    with pytest.raises(FinderError, match="need at least 3 folds"):
++        run_finder(short, tmp_path / "cache", tmp_path / "run", tmp_path / "runs")
++
++
++def test_run_finder_rerun_computes_no_new_backtests(noise, monkeypatch):
++    spec, report, root = noise
++    chunks = []
++    monkeypatch.setattr(runner, "_run_chunk", lambda *args: chunks.append(args) or [])
++
++    again = run_finder(spec, root / "cache", root / "run2", root / "runs")
++
++    assert chunks == []
++    assert again == report
++
++
++def test_cli_ends_the_job_done(tmp_path):
++    spec = build_finder_cache(tmp_path / "cache")
++    spec_path = tmp_path / "spec.json"
++    spec_path.write_text(spec.to_json())
++    job_file = tmp_path / "job.json"
++    job_file.write_text(
++        json.dumps(
++            dict(id="j", kind="finder", argv=[], state="running", done=0, total=0, message="",
++                 pid=0, started="", finished=None, error=None, lock=None)
++        )
++    )
++    env = {
++        **os.environ,
++        JOBS_ENV: str(tmp_path / "jobs"),
++        REVEALS_ENV: str(tmp_path / "reveals.jsonl"),
++    }
++
++    done = subprocess.run(
++        [sys.executable, "-m", "po3bt.search", "--spec", str(spec_path),
++         "--run-dir", str(tmp_path / "run"), "--cache-dir", str(tmp_path / "cache"),
++         "--runs-root", str(tmp_path / "runs"), "--workers", "1", "--job-file", str(job_file)],
++        capture_output=True, text=True, env=env, timeout=600,
++    )  # fmt: skip
++
++    assert done.returncode == 0, done.stderr
++    assert read_job(job_file).state == "done"
++    assert (tmp_path / "run" / "report.json").exists()

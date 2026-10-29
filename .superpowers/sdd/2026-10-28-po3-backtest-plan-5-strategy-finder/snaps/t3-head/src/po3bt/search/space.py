@@ -1,0 +1,155 @@
+import random
+from dataclasses import dataclass
+
+from po3bt.data.bars import TF_SECONDS
+from po3bt.indicator.cycles import DEFAULT_CYCLES, runs_on
+from po3bt.indicator.po3 import DR_WIDTH
+from po3bt.indicator.smt import CORRELATES
+from po3bt.search.spec import FinderSpec, effective_start
+from po3bt.settings import BacktestSettings
+from po3bt.signals.mid_reaction import (
+    BAND_KINDS,
+    CLOSE_RULES,
+    DIRECTIONS,
+    TOUCHES,
+    MidReactionCfg,
+)
+from po3bt.signals.smt_signal import SMT_STATES, SmtCfg
+from po3bt.ui_model import available_tfs, window_minutes
+
+SESSION_SETS = (
+    ("all", None),
+    ("Asia", frozenset({"Asia"})),
+    ("London", frozenset({"London"})),
+    ("NY", frozenset({"NY"})),
+    ("no-none", frozenset({"Asia", "London", "NY"})),
+)
+PRICE_CAPS = (0.99, 0.60, 0.55, 0.52)
+TOL_PCTS = (0.0, 0.01, 0.05)
+CONFLUENCE_KS = (0, 1, 2)
+RULE_KINDS = ("any", "all", "atleast")
+MAX_TFS = 3
+ATTEMPTS_PER_BUDGET = 50
+
+
+@dataclass(frozen=True)
+class Filter:
+    id: str
+    sessions: frozenset[str] | None
+    price_cap: float
+
+
+FILTERS = tuple(
+    Filter(f"{name}|{cap:.2f}", sessions, cap)
+    for name, sessions in SESSION_SETS
+    for cap in PRICE_CAPS
+)
+
+
+def _base(spec: FinderSpec, **overrides) -> BacktestSettings:
+    return BacktestSettings(
+        asset=spec.asset,
+        duration=spec.duration,
+        start_ts=effective_start(spec),
+        end_ts=spec.end_ts,
+        holdout_frac=spec.holdout_frac,
+        fill=spec.fill,
+        premium=spec.premium,
+        latency_s=spec.latency_s,
+        stake=spec.stake,
+        price_cap=0.99,
+        **overrides,
+    )
+
+
+def fixed_configs(spec: FinderSpec) -> list[BacktestSettings]:
+    configs = [_base(spec, signal=f) for f in spec.families if f != "baseline"]
+    if "baseline" in spec.families:
+        for name, ns in (("up", (1,)), ("down", (1,)), ("drift", (1,))):
+            configs += [_base(spec, signal="baseline", baseline=name, baseline_n=n) for n in ns]
+        for name in ("momentum", "mean_reversion"):
+            configs += [_base(spec, signal="baseline", baseline=name, baseline_n=n) for n in (1, 2, 3)]
+    return configs
+
+
+def _draw_tfs(rng: random.Random, available: list[str]) -> tuple[str, ...]:
+    size = rng.randint(1, min(MAX_TFS, len(available)))
+    return tuple(sorted(rng.sample(available, size), key=TF_SECONDS.__getitem__))
+
+
+def _draw_rule(rng: random.Random, tfs: tuple[str, ...]) -> tuple[str, int]:
+    if len(tfs) == 1:
+        return "any", 1
+    # atleast with rule_n == size is "all", so it needs at least three timeframes
+    rule = rng.choice(RULE_KINDS if len(tfs) >= 3 else ("any", "all"))
+    return rule, rng.randint(2, len(tfs) - 1) if rule == "atleast" else 1
+
+
+def _draw_smt(rng: random.Random, spec: FinderSpec, available: list[str]):
+    while True:
+        tfs = _draw_tfs(rng, available)
+        runnable = sorted(
+            c for c in DEFAULT_CYCLES if any(runs_on(c, TF_SECONDS[tf]) for tf in tfs)
+        )
+        if runnable:
+            break
+    cycles = frozenset(rng.sample(runnable, rng.randint(1, min(3, len(runnable)))))
+    cfg = SmtCfg(
+        cycles=cycles,
+        state=rng.choice(SMT_STATES),
+        min_corr=rng.randint(1, len(CORRELATES[spec.asset])),
+        tol_pct=rng.choice(TOL_PCTS),
+    )
+    rule, rule_n = _draw_rule(rng, tfs)
+    return cfg, tfs, rule, rule_n
+
+
+def _draw(rng: random.Random, spec: FinderSpec) -> BacktestSettings:
+    families = [f for f in spec.families if f != "baseline"]
+    family = rng.choice(families)
+    mode = rng.choice(spec.modes)
+    available = available_tfs(spec.duration)
+    fields: dict = {"signal": family, "mode": mode}
+
+    if family in ("mid", "confluence"):
+        tfs = _draw_tfs(rng, available)
+        rule, rule_n = _draw_rule(rng, tfs)
+        kinds = frozenset(rng.sample(sorted(BAND_KINDS), rng.randint(1, len(BAND_KINDS))))
+        fields.update(
+            tfs=tfs,
+            rule=rule,
+            rule_n=rule_n,
+            mid=MidReactionCfg(
+                kinds=kinds,
+                touch=rng.choice(sorted(TOUCHES)),
+                close_rule=rng.choice(sorted(CLOSE_RULES)),
+                direction=rng.choice(sorted(DIRECTIONS)),
+            ),
+            po3="Auto",
+            dr_width=rng.choice(list(DR_WIDTH)),
+        )
+    if family in ("smt", "confluence"):
+        cfg, tfs, rule, rule_n = _draw_smt(rng, spec, available)
+        fields.update(smt=cfg, smt_tfs=tfs, smt_rule=rule, smt_rule_n=rule_n)
+    if family == "confluence" and mode == "after_close":
+        fields["confluence_k"] = rng.choice(CONFLUENCE_KS)
+    if mode == "intrabar":
+        fields["max_minute"] = rng.randint(1, window_minutes(spec.duration) - 1)
+    return _base(spec, **fields)
+
+
+def sample_configs(spec: FinderSpec) -> list[BacktestSettings]:
+    configs = fixed_configs(spec)
+    seen = {c.settings_hash() for c in configs}
+    target = max(spec.budget, len(configs))
+    rng = random.Random(spec.seed)
+    non_baseline = [f for f in spec.families if f != "baseline"]
+    attempts = 0
+    while non_baseline and len(configs) < target and attempts < ATTEMPTS_PER_BUDGET * spec.budget:
+        attempts += 1
+        config = _draw(rng, spec)
+        digest = config.settings_hash()
+        if digest not in seen:
+            seen.add(digest)
+            configs.append(config)
+    return configs

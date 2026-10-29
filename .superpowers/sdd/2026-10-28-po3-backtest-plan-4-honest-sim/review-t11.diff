@@ -1,0 +1,1294 @@
+# Review package: snapshot t11-base..t11-head
+
+## Stat
+ src/po3bt/ui_model.py | 66 ++++++++++++++++++++++++++++++++++++++++++++++++++----------------
+ 1 file changed, 50 insertions(+), 16 deletions(-)
+ app/streamlit_app.py | 90 ++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++------
+ 1 file changed, 84 insertions(+), 6 deletions(-)
+ README.md | 74 +++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++---------
+ 1 file changed, 65 insertions(+), 9 deletions(-)
+ tests/test_ui_model.py | 84 +++++++++++++++++++++++++++++++++++++++++++++++++++++++++---------------------------
+ 1 file changed, 57 insertions(+), 27 deletions(-)
+ tests/test_app.py | 166 +++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++----------------
+ 1 file changed, 149 insertions(+), 17 deletions(-)
+
+## Diff
+diff --git a/src/po3bt/ui_model.py b/src/po3bt/ui_model.py
+index 0a3c99d..01d7742 100644
+--- a/src/po3bt/ui_model.py
++++ b/src/po3bt/ui_model.py
+@@ -60,33 +60,42 @@ PREMIUM_MAX = 0.2
+ PRICE_CAP_RANGE = (0.5, 0.99)
+ FORM_FROM_BASE = ("asset", "duration", "start_date", "end_date", "holdout_pct")
+ MID_FORM_KEYS = (
+     "tfs", "rule", "rule_n", "kinds", "touch", "close_rule", "direction", "po3", "dr_width"
+ )  # fmt: skip
+ BASELINE_FORM_KEYS = ("baseline", "baseline_n")
+ SMT_FORM_KEYS = (
+     "smt_tfs", "smt_rule", "smt_rule_n", "smt_cycles", "smt_state", "smt_min_corr", "smt_tol_pct"
+ )  # fmt: skip
+ NO_CONTROL = (
+-    "fill", "latency_s", "max_wait_s", "fill_window_s",
+     "trend_filter", "vol_filter", "min_strength", "first_touch_only",
+ )  # fmt: skip  # settings the sidebar has no widget for yet
+ WIDGETS_OF = {
+     "mid": ("kinds", "touch", "close_rule", "direction"),
+     "smt": ("smt_cycles", "smt_state", "smt_min_corr", "smt_tol_pct"),
+ }  # settings fields that several widgets set; any other field is its own widget
+ ALWAYS_SHOWN_KEYS = ("signal", "stake", "premium", "price_cap", "sessions", "hours", "weekdays")
+ 
+ DEFAULT_RANGE_DAYS = 7
+ TRIED_WARN_ABOVE = 20
+-STALE_QUOTE_S = 60
+-APPROX_WARN_ABOVE = 0.2
++LATE_FILL_S = 60
++LATE_FILL_WARN_ABOVE = 0.2
++LAST_QUOTE_NOTE = (
++    "These prices predate the decision. Since the TWAP rule (5m from 2026-08-14, "
++    "15m from 2026-08-07) and in intrabar mode they are not tradable."
++)
++FILL_LABELS = {
++    "next_quote": "Next quote after the decision",
++    "trades": "Real trades (Data API)",
++    "last_quote": "Last quote before the decision (optimistic, invalid for TWAP and intrabar)",
++}
++FILL_NAMES = {"next_quote": "next quote", "trades": "real trades", "last_quote": "last quote"}
+ 
+ BREAKDOWN_TABS = (
+     ("tfs", "Timeframes"),
+     ("kind", "Level kind"),
+     ("session", "Session"),
+     ("hour", "Hour (NY)"),
+     ("weekday", "Weekday (NY)"),
+     ("regime", "Regime"),
+     ("fee_regime", "Fee regime"),
+     ("entry_bucket", "Entry price"),
+@@ -94,21 +103,24 @@ BREAKDOWN_TABS = (
+     ("smt_cycle", "SMT cycle"),
+     ("month", "Month"),
+ )
+ OUTCOME_LABELS = (
+     ("unresolved", "Unresolved market"),
+     ("fee_unknown", "Fee schedule unknown"),
+     ("no_signal", "No signal"),
+     ("conflict", "Signals disagree"),
+     ("no_data", "No candle data"),
+     ("filtered", "Filtered out"),
+-    ("no_price", "No price within 120 s"),
++    ("gated", "Gated by a signal filter"),
++    ("no_price", "No quote in time (max wait)"),
++    ("no_fill", "Not enough real trades in the fill window"),
++    ("no_trades", "Real trades not synced"),
+     ("above_cap", "Entry above price cap"),
+     ("bets", "Bet placed"),
+ )
+ SHARE_COLUMN = "Share of windows (%)"
+ NO_SMT_CYCLE = "none"
+ NO_LEVEL_NOTE = "These bets carry no PO3 level (SMT bets have none)."
+ NO_BETS_NOTE = "No bets in this sample."
+ CONFLICT_NOTES = {
+     "smt": (
+         "With several cycles, bull and bear SMTs often stand at once; pick fewer cycles "
+@@ -174,29 +186,34 @@ def default_form(today: date) -> dict:
+         "smt_tfs": list(base.smt_tfs),
+         "smt_rule": base.smt_rule,
+         "smt_rule_n": base.smt_rule_n,
+         "smt_cycles": [cycle for cycle in CYCLES if cycle in base.smt.cycles],
+         "smt_state": base.smt.state,
+         "smt_min_corr": base.smt.min_corr,
+         "smt_tol_pct": base.smt.tol_pct,
+         "confluence_k": base.confluence_k,
+         "baseline": base.baseline,
+         "baseline_n": base.baseline_n,
++        "fill": base.fill,
++        "latency_s": base.latency_s,
++        "max_wait_s": base.max_wait_s,
++        "fill_window_s": base.fill_window_s,
+     }
+ 
+ 
+ def settings_from_form(form: dict) -> BacktestSettings:
+     """Turn the sidebar values into settings, normalised so equal choices hash equally.
+ 
+     Timeframes (A's and B's) are ordered by length without duplicates, rule_n and smt_rule_n
+     only count for "atleast", dr_width only for an Auto PO3, max_minute only for the intrabar
+-    mode (None there means the duration's default), confluence_k only after close, and a
++    mode (None there means the duration's default), max_wait_s only for the next_quote fill,
++    fill_window_s only for the trades fill, confluence_k only after close, and a
+     filter that is empty or lists every value is no filter. The baseline signal is decided
+     after close only, and its kind and n are kept only for it (n only for the kinds that look
+     back). Raises ValueError for a form that
+     cannot run.
+     """
+     start_ts = utc_midnight(form["start_date"])
+     end_ts = utc_midnight(form["end_date"])
+     if end_ts <= start_ts:
+         raise ValueError("The end date must be after the start date.")
+ 
+@@ -205,20 +222,21 @@ def settings_from_form(form: dict) -> BacktestSettings:
+     smt_tfs = _timeframes(form["smt_tfs"], duration, "SMT timeframe")
+     signal = form["signal"]
+     cycles = frozenset(form["smt_cycles"])
+     if signal in ("smt", "confluence") and not cycles:
+         raise ValueError("Pick at least one SMT cycle.")
+ 
+     po3 = _po3(form["po3"])
+     baseline = signal == "baseline"
+     mode = "after_close" if baseline else form["mode"]
+     kind = form["baseline"] if baseline else BacktestSettings.baseline
++    fill = form["fill"]
+     return BacktestSettings(
+         asset=form["asset"],
+         duration=duration,
+         start_ts=start_ts,
+         end_ts=end_ts,
+         tfs=tfs,
+         rule=form["rule"],
+         rule_n=_rule_n(form["rule"], form["rule_n"], tfs, "timeframe"),
+         mid=MidReactionCfg(
+             kinds=frozenset(form["kinds"]),
+@@ -243,27 +261,39 @@ def settings_from_form(form: dict) -> BacktestSettings:
+             state=form["smt_state"],
+             min_corr=int(form["smt_min_corr"]),
+             tol_pct=float(form["smt_tol_pct"]),
+         ),
+         smt_tfs=smt_tfs,
+         smt_rule=form["smt_rule"],
+         smt_rule_n=_rule_n(form["smt_rule"], form["smt_rule_n"], smt_tfs, "SMT timeframe"),
+         confluence_k=int(form["confluence_k"]) if mode == "after_close" else 0,
+         baseline=kind,
+         baseline_n=int(form["baseline_n"]) if baseline and kind in BASELINES_WITH_N else 1,
++        fill=fill,
++        latency_s=int(form["latency_s"]),
++        max_wait_s=int(form["max_wait_s"]) if fill == "next_quote" else BacktestSettings.max_wait_s,
++        fill_window_s=(
++            int(form["fill_window_s"]) if fill == "trades" else BacktestSettings.fill_window_s
++        ),
+     )
+ 
+ 
+ def shown_keys(form: dict) -> set[str]:
+     """The form keys whose widgets the sidebar renders for these values; the rest are hidden."""
+     signal, mode = form["signal"], form["mode"]
+     keys = set(ALWAYS_SHOWN_KEYS)
++    keys.add("fill")
++    keys.add("latency_s")
++    if form["fill"] == "next_quote":
++        keys.add("max_wait_s")
++    if form["fill"] == "trades":
++        keys.add("fill_window_s")
+     if signal == "baseline":
+         keys.add("baseline")
+         if form["baseline"] in BASELINES_WITH_N:
+             keys.add("baseline_n")
+     else:
+         keys.add("mode")
+         if mode == "intrabar":
+             keys.add("max_minute")
+     if signal in ("mid", "confluence"):
+         keys |= set(MID_FORM_KEYS) - {"rule_n"}
+@@ -286,21 +316,21 @@ def widget_bounds(form: dict) -> dict[str, int]:
+         "smt_rule_n": max(len(form["smt_tfs"]), 1),
+     }
+ 
+ 
+ def form_from_settings(s: BacktestSettings, base_form: dict) -> dict:
+     """The sidebar values that make settings_from_form return s again.
+ 
+     asset, duration, start_date, end_date and holdout_pct are the range and the market, which
+     a preset does not hold: they come from base_form. Raises ValueError for settings the form
+     cannot hold: a value outside the widget's options or bounds, or one that settings_from_form
+-    would change (a fill, a gate, a non-default value of a section the signal hides, a filter
++    would change (a gate, a non-default value of a section the signal hides, a filter
+     that lists every value). An intrabar max_minute of None is the duration's default.
+     """
+     _check_options(s, base_form["asset"])
+     defaults = default_form(date(2000, 1, 1))
+     max_minute = s.max_minute
+     if s.mode == "intrabar" and max_minute is None:
+         max_minute = default_max_minute(base_form["duration"])
+         s = replace(s, max_minute=max_minute)
+     form = {
+         **defaults,
+@@ -326,20 +356,24 @@ def form_from_settings(s: BacktestSettings, base_form: dict) -> dict:
+         "smt_tfs": list(s.smt_tfs),
+         "smt_rule": s.smt_rule,
+         "smt_rule_n": s.smt_rule_n,
+         "smt_cycles": [cycle for cycle in CYCLES if cycle in s.smt.cycles],
+         "smt_state": s.smt.state,
+         "smt_min_corr": s.smt.min_corr,
+         "smt_tol_pct": s.smt.tol_pct,
+         "confluence_k": s.confluence_k,
+         "baseline": s.baseline,
+         "baseline_n": s.baseline_n,
++        "fill": s.fill,
++        "latency_s": s.latency_s,
++        "max_wait_s": s.max_wait_s,
++        "fill_window_s": s.fill_window_s,
+     }
+     shown = shown_keys(form)
+     for key in defaults:
+         if key not in shown and key not in FORM_FROM_BASE:
+             form[key] = defaults[key]  # a hidden widget reads as its default
+     probe = settings_from_form(
+         {**form, "start_date": date(2000, 1, 1), "end_date": date(2000, 1, 2)}
+     )
+     expected = replace(
+         s,
+@@ -378,20 +412,21 @@ def _check_options(s: BacktestSettings, asset: str) -> None:
+         "touch": (s.mid.touch, TOUCH_OPTIONS),
+         "close_rule": (s.mid.close_rule, CLOSE_RULE_OPTIONS),
+         "direction": (s.mid.direction, DIRECTION_OPTIONS),
+         "po3": (s.po3, PO3_OPTIONS),
+         "dr_width": (s.dr_width, DR_WIDTH),
+         "signal": (s.signal, SIGNAL_LABELS),
+         "mode": (s.mode, MODE_LABELS),
+         "smt_rule": (s.smt_rule, RULE_LABELS),
+         "smt_state": (s.smt.state, SMT_STATE_LABELS),
+         "baseline": (s.baseline, BASELINE_LABELS),
++        "fill": (s.fill, FILL_LABELS),
+     }
+     for name, (value, options) in choices.items():
+         if value not in options:
+             raise ValueError(f"{name} {value!r} is not one of {list(options)}")
+     lists = {
+         "kinds": (s.mid.kinds, KIND_OPTIONS),
+         "smt_cycles": (s.smt.cycles, CYCLES),
+         "sessions": (s.sessions or (), SESSION_OPTIONS),
+         "hours": (s.hours or (), range(24)),
+         "weekdays": (s.weekdays or (), range(len(WEEKDAY_NAMES))),
+@@ -445,20 +480,21 @@ def describe_settings(s: BacktestSettings) -> str:
+         decided = f"intrabar, up to minute {max_minute_for(s)}"
+     parts = [
+         f"{s.asset.upper()} {s.duration}, {_utc_text(s.start_ts)} to {_utc_text(s.end_ts)} UTC",
+         f"decided {decided}",
+         f"signal: {SIGNAL_LABELS[s.signal]}",
+         *(_mid_parts(s) if s.signal in ("mid", "confluence") else []),
+         *(_smt_parts(s) if s.signal in ("smt", "confluence") else []),
+         *([_baseline_part(s)] if s.signal == "baseline" else []),
+         f"stake ${s.stake:g}, premium {s.premium:g}, price cap {s.price_cap:g}",
+         f"holdout {s.holdout_frac * 100:g}%",
++        f"fill: {FILL_NAMES[s.fill]}, latency {s.latency_s} s",
+     ]
+     filters = []
+     if s.sessions is not None:
+         filters.append("sessions " + ", ".join(sorted(s.sessions)))
+     if s.hours is not None:
+         filters.append("hours " + ", ".join(str(hour) for hour in sorted(s.hours)))
+     if s.weekdays is not None:
+         filters.append("weekdays " + ", ".join(WEEKDAY_NAMES[day] for day in sorted(s.weekdays)))
+     if filters:
+         parts.append("filters: " + ", ".join(filters))
+@@ -586,32 +622,30 @@ def summary_note(summary: dict) -> str:
+         return "No bets in this period."
+     wins = summary["wins"]
+     return (
+         f"{wins} {'win' if wins == 1 else 'wins'} of {n} {'bet' if n == 1 else 'bets'}, "
+         f"95% CI {fmt_pct(summary['ci_low'])} to {fmt_pct(summary['ci_high'])}, "
+         f"longest losing streak {summary['longest_losing_streak']}, "
+         f"average entry {summary['avg_entry']:.3f}"
+     )
+ 
+ 
+-def stale_quote_share(bets: pd.DataFrame) -> float:
++def fill_note(bets: pd.DataFrame, fill: str) -> str | None:
++    if fill == "last_quote":
++        return LAST_QUOTE_NOTE
+     if bets.empty:
+-        return math.nan
+-    return float((bets["entry_delay_s"] < -STALE_QUOTE_S).mean())
+-
+-
+-def approximation_note(bets: pd.DataFrame) -> str | None:
+-    share = stale_quote_share(bets)
+-    if share > APPROX_WARN_ABOVE:
++        return None
++    share = float((bets["entry_delay_s"] > LATE_FILL_S).mean())
++    if share > LATE_FILL_WARN_ABOVE:
+         return (
+-            f"Entry prices are approximate: {fmt_pct(share)} of bets use a quote "
+-            f"older than {STALE_QUOTE_S} s"
++            f"{fmt_pct(share)} of bets were filled more than {LATE_FILL_S} s after the "
++            "decision; their prices include later moves (conservative)."
+         )
+     return None
+ 
+ 
+ def overlap_note(overlap: int) -> str | None:
+     if overlap == 1:
+         return (
+             "1 bet comes from an SMT that already triggered a bet; "
+             "it is not independent, so the p-value overstates certainty"
+         )
+diff --git a/app/streamlit_app.py b/app/streamlit_app.py
+index fafcd45..24b5873 100644
+--- a/app/streamlit_app.py
++++ b/app/streamlit_app.py
+@@ -1,12 +1,13 @@
+ """Backtest PO3 and SMT signals on Polymarket Up/Down markets: settings left, results right."""
+ 
++import secrets
+ from datetime import datetime, timezone
+ from pathlib import Path
+ 
+ import pandas as pd
+ import requests
+ import streamlit as st
+ 
+ from po3bt import jobs, presets
+ from po3bt.data import sync as data_sync
+ from po3bt.data.bars import TF_SECONDS
+@@ -23,51 +24,52 @@ from po3bt.stats.metrics import breakdown, split_summary
+ from po3bt.stats.proxy import proxy_disagreement
+ from po3bt.ui_model import (
+     ASSETS,
+     BASELINE_LABELS,
+     BASELINE_FORM_KEYS,
+     BASELINES_WITH_N,
+     BREAKDOWN_TABS,
+     CLOSE_RULE_OPTIONS,
+     DIRECTION_OPTIONS,
+     DURATIONS,
++    FILL_LABELS,
+     FORM_FROM_BASE,
+     INDEPENDENT_HEADING,
+     KIND_OPTIONS,
+     MID_FORM_KEYS,
+     MODE_LABELS,
+     PO3_OPTIONS,
+     RULE_LABELS,
+     SESSION_OPTIONS,
+     PREMIUM_MAX,
+     PRICE_CAP_RANGE,
+     SHARE_COLUMN,
+     SIGNAL_LABELS,
+     SMT_FORM_KEYS,
+     SMT_STATE_LABELS,
+     STAKE_MIN,
+     TOUCH_OPTIONS,
+     TRIED_WARN_ABOVE,
+     WEEKDAY_NAMES,
+-    approximation_note,
+     available_tfs,
+     breakdown_view,
+     conflict_note,
+     coverage,
+     coverage_block_message,
+     coverage_view,
+     default_form,
+     default_max_minute,
+     describe_settings,
+     drilldown_timeframes,
+     empty_breakdown_note,
+     equity_figure,
++    fill_note,
+     fmt_pct,
+     form_from_settings,
+     grid_at,
+     independent_split,
+     independent_tiles,
+     job_fraction,
+     job_line,
+     ordered_jobs,
+     ordered_trades,
+     overlap_note,
+@@ -475,20 +477,67 @@ def confluence_controls(defaults: dict, signal: str, mode: str) -> dict:
+         step=1,
+         key="confluence_k",
+         help=(
+             "0: the SMT must point the same way when the window opens. "
+             "Above 0: it may have formed up to K windows earlier."
+         ),
+     )
+     return {"confluence_k": k}
+ 
+ 
++def fill_controls(defaults: dict) -> dict:
++    fill = st.selectbox(
++        "Fill model",
++        list(FILL_LABELS),
++        index=index_of(FILL_LABELS, defaults["fill"]),
++        format_func=FILL_LABELS.__getitem__,
++        key="fill",
++        help=(
++            "How the bet is priced. Real trades needs the trades of the markets synced "
++            "(Sync real trades for these bets, after a run)."
++        ),
++    )
++    latency_s = st.number_input(
++        "Latency (s)",
++        min_value=0,
++        value=defaults["latency_s"],
++        step=1,
++        key="latency_s",
++        help="Seconds between the decision and the earliest fill.",
++    )
++    max_wait_s, fill_window_s = defaults["max_wait_s"], defaults["fill_window_s"]
++    if fill == "next_quote":
++        max_wait_s = st.number_input(
++            "Max wait (s)",
++            min_value=1,
++            value=defaults["max_wait_s"],
++            step=1,
++            key="max_wait_s",
++            help="How long after the latency a quote may still come; later, no bet.",
++        )
++    if fill == "trades":
++        fill_window_s = st.number_input(
++            "Fill window (s)",
++            min_value=1,
++            value=defaults["fill_window_s"],
++            step=1,
++            key="fill_window_s",
++            help="How long after the latency the real buys are walked to fill the stake.",
++        )
++    return {
++        "fill": fill,
++        "latency_s": latency_s,
++        "max_wait_s": max_wait_s,
++        "fill_window_s": fill_window_s,
++    }
++
++
+ def sidebar_form(defaults: dict) -> dict:
+     form = {}
+     st.header("Settings")
+ 
+     st.subheader("Market")
+     form["asset"] = st.selectbox(
+         "Asset",
+         ASSETS,
+         index=index_of(ASSETS, defaults["asset"]),
+         format_func=str.upper,
+@@ -518,31 +567,32 @@ def sidebar_form(defaults: dict) -> dict:
+         "Stake ($)", min_value=STAKE_MIN, value=defaults["stake"], step=1.0, key="stake"
+     )
+     form["premium"] = st.number_input(
+         "Entry premium",
+         min_value=0.0,
+         max_value=PREMIUM_MAX,
+         value=defaults["premium"],
+         step=0.005,
+         format="%.3f",
+         key="premium",
+-        help="Added to the last quote before the decision.",
++        help="Added to the fill price.",
+     )
+     form["price_cap"] = st.number_input(
+         "Price cap",
+         min_value=PRICE_CAP_RANGE[0],
+         max_value=PRICE_CAP_RANGE[1],
+         value=defaults["price_cap"],
+         step=0.01,
+         key="price_cap",
+         help="Skip the bet when the entry price is above this.",
+     )
++    form.update(fill_controls(defaults))
+ 
+     with st.expander("Filters (New York time)"):
+         form["sessions"] = st.multiselect(
+             "Sessions",
+             SESSION_OPTIONS,
+             default=defaults["sessions"],
+             key="sessions",
+             help="Empty means all.",
+         )
+         form["hours"] = st.multiselect(
+@@ -684,20 +734,42 @@ def run_sync(form: dict, cache_dir: Path) -> None:
+         "--cache-dir", str(cache_dir),
+     ]  # fmt: skip
+     try:
+         jobs.start_job("sync", argv, jobs.default_jobs_dir(), lock=f"sync-{asset}-{duration}")
+     except jobs.JobBusy:
+         st.warning("A sync of this market is already running.")
+         return
+     st.info("Sync started in the background. Follow it under Jobs in the sidebar.")
+ 
+ 
++def run_sync_trades(s: BacktestSettings, bets: pd.DataFrame, cache_dir: Path) -> None:
++    jobs_dir = jobs.default_jobs_dir()
++    jobs_dir.mkdir(parents=True, exist_ok=True)
++    stamp = f"{datetime.now(timezone.utc):%Y%m%d-%H%M%S}-{secrets.token_hex(3)}"
++    slugs_file = jobs_dir / f"{stamp}-slugs.txt"
++    slugs_file.write_text("".join(f"{slug}" + chr(10) for slug in sorted(set(bets["slug"]))))
++    argv = [
++        "-m", "po3bt.data.sync_trades",
++        "--asset", s.asset,
++        "--duration", s.duration,
++        "--slugs-file", str(slugs_file),
++        "--cache-dir", str(cache_dir),
++    ]  # fmt: skip
++    try:
++        jobs.start_job("trades", argv, jobs_dir, lock=f"trades-{s.asset}-{s.duration}")
++    except jobs.JobBusy:
++        slugs_file.unlink(missing_ok=True)
++        st.warning("A trades sync of this market is already running.")
++        return
++    st.info("Trades sync started in the background. Follow it under Jobs in the sidebar.")
++
++
+ def clear_after_finished_syncs(all_jobs: list[jobs.JobState]) -> bool:
+     """Drop last_run once per finished sync job; True when something was dropped."""
+     # a failed or stopped sync also clears last_run, because it changed the stored data partly
+     handled = st.session_state.get("handled_jobs")
+     if handled is None:  # first look: jobs that finished earlier changed nothing in this session
+         handled = {job.id for job in all_jobs if job.state != jobs.RUNNING}
+         st.session_state["handled_jobs"] = handled
+     cleared = False
+     for job in all_jobs:
+         if job.kind == "sync" and job.state != jobs.RUNNING and job.id not in handled:
+@@ -752,23 +824,27 @@ def show_tiles(split: dict) -> None:
+         with column:
+             st.subheader(title)
+             summary = split[key]
+             slots = [*st.columns(4), *st.columns(4)]
+             for slot, (label, value) in zip(slots, summary_tiles(summary)):
+                 slot.metric(f"{title} {label}", value)
+             st.caption(summary_note(summary))
+     st.caption(HOLDOUT_NOTE)
+ 
+ 
+-def show_approximation(bets: pd.DataFrame) -> None:
+-    note = approximation_note(bets)
+-    if note:
++def show_fill_note(bets: pd.DataFrame, fill: str) -> None:
++    note = fill_note(bets, fill)
++    if note is None:
++        return
++    if fill == "last_quote":
++        st.error(note)
++    else:
+         st.info(note)
+ 
+ 
+ def show_overlap(bets: pd.DataFrame, counts: dict[str, int]) -> None:
+     note = overlap_note(counts["overlap"])
+     if note:
+         st.warning(note)
+     independent = independent_split(bets, counts)
+     if independent is None:
+         return
+@@ -931,22 +1007,24 @@ def show_results(run: dict, current: BacktestSettings | None, cache_dir: Path) -
+     if banner:
+         st.error(banner)
+     st.caption(describe_settings(s))
+     if current != s:
+         st.caption("The sidebar differs from this run. Press Run to refresh.")
+ 
+     if bets.empty:
+         st.info("No bets in this range")
+     else:
+         show_tiles(run["split"])
+-        show_approximation(bets)
++        show_fill_note(bets, s.fill)
+         show_overlap(bets, result.counts)
++        if s.fill != "trades" and st.button("Sync real trades for these bets", key="sync_trades"):
++            run_sync_trades(s, bets, cache_dir)
+     show_tried(run["tried"])
+ 
+     if not bets.empty:
+         st.subheader("Equity curve")
+         st.plotly_chart(equity_figure(bets, s), width="stretch")
+         show_breakdowns(bets)
+     show_skips(result.counts, s.signal)
+     show_coverage(run["coverage"])
+     show_proxy(run["proxy"])
+     if not bets.empty:
+diff --git a/README.md b/README.md
+index 77acd77..a552ec5 100644
+--- a/README.md
++++ b/README.md
+@@ -15,55 +15,108 @@ uv run streamlit run app/streamlit_app.py
+ ## Sync, then run
+ 
+ A backtest reads only the local cache, so download a range before you run it.
+ 
+ 1. Sync the Polymarket markets and prices and the Binance 1m candles of the range:
+ 
+    ```
+    uv run python -m po3bt.data.sync --asset btc --duration 5m --start 2026-10-14 --end 2026-10-21
+    ```
+ 
+-   `--asset` is btc, eth or sol and `--duration` is 5m, 15m or 1h. The dates are UTC days, and
++   `--asset` is btc, eth, sol, xrp or doge and `--duration` is 5m, 15m or 1h. The dates are UTC days, and
+    `--end` is exclusive. The Sync data button in the app does the same for the sidebar range.
+ 
++   Running the same in the app starts a background job, so you can keep working (see Jobs
++   below).
++
+    The first sync of a long range takes a while: tens of minutes for months of 5m markets. It
+    prints `fetched X/Y slugs` as it goes. Stopped or failed syncs resume where they left off when
+    you run them again, and markets already stored as resolved are not fetched again.
+ 
+ 2. Start the app, set the same range in the sidebar and press Run:
+ 
+    ```
+    uv run streamlit run app/streamlit_app.py
+    ```
+ 
+ ## Decision modes
+ 
+ The Decision mode radio in the sidebar sets when a window is decided. Either way there is at
+ most one bet per window, held to resolution.
+ 
+ - **After close** (default): the window is decided when it opens, from the timeframe bars that
+-  have closed by then, and priced from the last Polymarket quote at or before the open.
++  have closed by then, and priced as the Fill model sets (see Fill models).
+ - **Intrabar**: the window is replayed minute by minute. At minute k = 1..N every selected
+   timeframe is read on its bar still forming at the window start plus k minutes, built only
+   from 1m candles that ended before that moment (the chart's, and for the SMT those of the
+-  correlated assets too). The first minute at which the rule fires places the bet, priced
+-  from the last quote at or before that minute. A window where no minute fires has no bet.
++  correlated assets too). The first minute at which the rule fires places the bet, priced as
++  the Fill model sets, from that minute on. A window where no minute fires has no bet.
+   All three signals work in this mode.
+ 
+ N is the Last decision minute. It defaults to half the window (5m: 2, 15m: 7, 1h: 30) and
+ cannot be more than the window length minus 1, so part of the window is always left to run.
+ The session, hour and weekday filters and the holdout go by the window start in both modes.
+ 
+-Polymarket price history is sparse, so the last quote can be old. A quote up to 120 s old is
+-still used, and the Trades table shows its age in the Quote age (s) column. When more than
+-20% of the bets use a quote older than 60 s, the results page says the entry prices are
+-approximate: read the win rate and PnL as estimates.
++## Fill models
++
++The Fill model select in the sidebar's Bet section sets the price a bet is filled at. The
++bet is decided at the decision time, and the order reaches the market Latency (s) later
++(default 2 s).
++
++- **Next quote after the decision** (default): the first Polymarket quote at or after the
++  decision plus the latency, no more than Max wait (s) later (default 90 s). Windows with no
++  such quote have no bet ("No quote in time"). This is conservative: the price may include
++  moves after the decision. When more than 20% of the bets are filled more than 60 s after the
++  decision, the results page says so.
++- **Real trades (Data API)**: the stake walks the real taker buys of the market in the Fill
++  window (s) after the latency (default 10 s). Windows with too few buys have no bet ("Not
++  enough real trades in the fill window"). It needs the trades of the markets in the cache;
++  a window without them is "Real trades not synced". After a run on another fill, press Sync
++  real trades for these bets to download the trades of the markets that run bet on, then run
++  again with this fill. It starts a background job (`po3bt.data.sync_trades`).
++- **Last quote before the decision**: the last quote at or before the decision. It is
++  optimistic and not tradable: those prices predate the decision, and since the TWAP rule
++  (5m markets from 2026-08-14, 15m from 2026-08-07) and in intrabar mode no order could have
++  been filled at them. It is kept only to compare with older results; a run on it shows a red
++  banner.
++
++The Trades table shows the Fill delay (s) of each bet, from the decision to the fill.
++
++## Coverage gate
++
++A run needs the range's markets in the cache. Run refuses when fewer than 95% of the
++range's expected windows are synced, and names the share. Tick Run anyway on partial data to
++run on what is stored: the results then carry a Partial data banner, as they do not represent
++the range.
++
++## Jobs
++
++Sync data and Sync real trades for these bets run in the background, as detached processes
++that survive a closed browser tab. The Jobs panel in the sidebar lists them with progress
++and a Stop button. Only one job of a kind runs per market and duration at a time. Stopped or
++failed jobs resume where they left off when you start them again. A finished sync clears the
++results on the page, as they predate the new data. Job files and logs are in `runs/jobs`
++(`PO3BT_JOBS`).
++
++The trades job can also be run by hand, with one market slug per line in a file:
++
++```
++uv run python -m po3bt.data.sync_trades --asset btc --duration 5m --slugs-file slugs.txt
++```
++
++## Presets
++
++A preset is a named set of strategy settings (everything but the asset, duration, range and
++holdout). Pick one in the sidebar to fill in the controls, or save the current controls under
++a name. Built-in presets are in `strategies/`; those you save go there too, as JSON
++(`PO3BT_STRATEGIES`). A preset the sidebar cannot hold, for example one that sets a signal
++gate the sidebar has no control for yet, shows an error and leaves the sidebar as it was.
+ 
+ ## Signals
+ 
+ The Signal radio in the sidebar sets what a window bets on. Either way there is at most one bet
+ per window, held to resolution, and the mode, filters and holdout work the same.
+ 
+ - **Mid reaction** (default, signal A): a candle reacts at the mid line of a PO3 band. The
+   Indicator timeframes, Rule, Mid reaction and PO3 sections set it.
+ - **SMT** (signal B): the chart makes a new high or low of a New York time cycle that its
+   correlated assets do not confirm. A bullish SMT bets Up and a bearish one Down. The SMT section
+@@ -108,11 +161,14 @@ Reading the results of an SMT or Confluence run:
+ 
+ The SMT engine is a port of the indicator's. [docs/parity.md](docs/parity.md) explains how to
+ check it against a TradingView export.
+ 
+ ## Where files go
+ 
+ - `PO3BT_CACHE`: the data cache. Default `./data`. The sync CLI also takes `--cache-dir`.
+ - `PO3BT_RUNLOG`: the log of backtest runs behind the "configurations tried" count. Default
+   `runs/runs.jsonl` in the repository.
+ 
+-Both default folders are git-ignored.
++- `PO3BT_JOBS`: the job files and logs. Default `runs/jobs` in the repository.
++- `PO3BT_STRATEGIES`: the presets. Default `strategies` in the repository.
++
++The default cache and run folders are git-ignored.
+diff --git a/tests/test_ui_model.py b/tests/test_ui_model.py
+index d3db71c..277224e 100644
+--- a/tests/test_ui_model.py
++++ b/tests/test_ui_model.py
+@@ -8,68 +8,68 @@ from fixtures.synthetic_cache import (
+     LOSS_OFFSET,
+     SMT_LINE,
+     START_TS,
+     SYMBOL,
+     WIN_OFFSET,
+     build_synthetic_cache,
+ )
+ 
+ from po3bt.data.binance import load_1m
+ from po3bt.jobs import JobState
+-from po3bt.settings import BASELINES, MODES, SIGNALS, BacktestSettings
++from po3bt.settings import BASELINES, FILLS, MODES, SIGNALS, BacktestSettings
+ from po3bt.signals.combine import RULES
+ from po3bt.signals.mid_reaction import BAND_KINDS, CLOSE_RULES, DIRECTIONS, TOUCHES
+ from po3bt.signals.smt_signal import SMT_STATES, SmtCfg
+ from po3bt.sim.backtest import COUNT_KEYS, SYMBOLS, run_backtest
+ from po3bt.stats.metrics import BREAKDOWN_BY, breakdown, split_summary, summary
+ from po3bt.ui_model import (
+-    APPROX_WARN_ABOVE,
+     ASSETS,
+     BASELINE_LABELS,
+     BREAKDOWN_TABS,
+     CLOSE_RULE_OPTIONS,
+     DIRECTION_OPTIONS,
++    FILL_LABELS,
+     INDEPENDENT_HEADING,
+     KIND_OPTIONS,
+     MODE_LABELS,
++    OUTCOME_LABELS,
+     RULE_LABELS,
+     SIGNAL_LABELS,
+     SMT_STATE_LABELS,
+     TOUCH_OPTIONS,
+-    approximation_note,
+     available_tfs,
+     breakdown_view,
+     conflict_note,
+     coverage,
+     coverage_block_message,
+     coverage_view,
+     describe_settings,
+     drilldown_timeframes,
+     empty_breakdown_note,
+     equity_figure,
++    fill_note,
+     fmt_money,
+     fmt_p,
+     fmt_pct,
+     grid_at,
+     holdout_from,
+     independent_split,
+     independent_tiles,
+     job_fraction,
+     job_line,
+     ordered_jobs,
+     ordered_trades,
+     overlap_note,
+     partial_data_banner,
+     proxy_view,
+     skip_table,
+     smt_cycles_note,
+-    stale_quote_share,
+     summary_note,
+     summary_tiles,
+     trade_figure,
+     trade_labels,
+     trades_csv,
+     trades_view,
+ )
+ 
+ WIN_T0 = START_TS + WIN_OFFSET
+ LOSS_T0 = START_TS + LOSS_OFFSET
+@@ -451,71 +451,80 @@ def test_empty_breakdown_note_explains_the_level_tab_of_smt_bets(synthetic_smt):
+         "These bets carry no PO3 level (SMT bets have none)."
+     )
+     assert empty_breakdown_note(result.bets, "tfs") == "No bets in this sample."
+     assert empty_breakdown_note(result.bets.iloc[0:0], "kind") == "No bets in this sample."
+ 
+ 
+ def bets_with_delays(*delays):
+     return pd.DataFrame({"entry_delay_s": list(delays)}, dtype="int64")
+ 
+ 
+-def test_stale_quote_share_counts_quotes_older_than_sixty_seconds():
+-    bets = bets_with_delays(-30, -60, -61, -100)
+-
+-    assert stale_quote_share(bets) == 0.5
+-
+-
+-def test_stale_quote_share_does_not_count_fills_after_the_decision():
+-    assert stale_quote_share(bets_with_delays(61, 90, 30)) == 0.0
++LAST_QUOTE_NOTE = (
++    "These prices predate the decision. Since the TWAP rule (5m from 2026-08-14, "
++    "15m from 2026-08-07) and in intrabar mode they are not tradable."
++)
+ 
+ 
+-def test_stale_quote_share_without_bets_is_nan():
+-    assert math.isnan(stale_quote_share(bets_with_delays()))
++def test_fill_labels_name_every_fill_in_order():
++    assert list(FILL_LABELS) == list(FILLS)
++    assert FILL_LABELS["last_quote"].startswith("Last quote before the decision (optimistic")
+ 
+ 
+-def test_stale_quote_share_of_the_after_close_fixture_is_zero(synthetic):
+-    _, result, _ = synthetic
++def test_fill_note_for_last_quote_is_the_not_tradable_warning():
++    assert fill_note(bets_with_delays(-30, -20), "last_quote") == LAST_QUOTE_NOTE
++    assert fill_note(bets_with_delays(), "last_quote") == LAST_QUOTE_NOTE
+ 
+-    assert stale_quote_share(result.bets) == 0.0
+ 
++@pytest.mark.parametrize("fill", ["next_quote", "trades"])
++def test_fill_note_appears_only_above_twenty_percent_of_late_fills(fill):
++    assert fill_note(bets_with_delays(61, 1, 1, 1, 1), fill) is None
++    assert fill_note(bets_with_delays(60, 61, 1, 1, 1), fill) is None
++    assert fill_note(bets_with_delays(61, 90, 1, 1, 1), fill) == (
++        "40.0% of bets were filled more than 60 s after the decision; "
++        "their prices include later moves (conservative)."
++    )
++    assert fill_note(bets_with_delays(), fill) is None
+ 
+-def test_stale_quote_share_of_the_intrabar_fixture_is_half(synthetic_intrabar):
+-    _, result, _ = synthetic_intrabar
+ 
+-    assert stale_quote_share(result.bets) == 0.5
++def test_fill_note_ignores_quotes_before_the_decision_unless_last_quote():
++    assert fill_note(bets_with_delays(-61, -90, -1), "next_quote") is None
+ 
+ 
+-def test_approximation_note_appears_only_above_the_warning_share():
+-    assert APPROX_WARN_ABOVE == 0.2
++def test_describe_settings_names_the_fill_and_latency(synthetic):
++    settings, _, _ = synthetic
+ 
+-    assert approximation_note(bets_with_delays(-61, -1, -1, -1, -1)) is None
+-    assert approximation_note(bets_with_delays()) is None
+-    assert approximation_note(bets_with_delays(-61, -90, -1, -1, -1)) == (
+-        "Entry prices are approximate: 40.0% of bets use a quote older than 60 s"
++    assert "fill: next quote, latency 2 s" in describe_settings(
++        replace(settings, fill="next_quote")
++    )
++    assert "fill: real trades, latency 5 s" in describe_settings(
++        replace(settings, fill="trades", latency_s=5)
++    )
++    assert "fill: last quote, latency 2 s" in describe_settings(
++        replace(settings, fill="last_quote")
+     )
+ 
+ 
+ # --- tables -------------------------------------------------------------------------------
+ 
+ 
+ def test_skip_table_gives_every_window_exactly_one_row(synthetic):
+     _, result, _ = synthetic
+ 
+     table = skip_table(result.counts)
+ 
+     assert list(table.columns) == ["Outcome", "Windows", "Share of windows (%)"]
+     assert table["Windows"].sum() == result.counts["windows"] == 4
+     by_outcome = table.set_index("Outcome")
+     assert by_outcome.loc["Bet placed", "Windows"] == 2
+     assert by_outcome.loc["Bet placed", "Share of windows (%)"] == 50.0
+     assert by_outcome.loc["Unresolved market", "Windows"] == 1
+-    assert by_outcome.loc["No price within 120 s", "Windows"] == 1
++    assert by_outcome.loc["No quote in time (max wait)", "Windows"] == 1
+     assert by_outcome.loc["Entry above price cap", "Windows"] == 0
+     assert by_outcome.loc["Fee schedule unknown", "Windows"] == 0
+ 
+ 
+ def test_skip_table_names_the_conflict_row_signals_disagree():
+     counts = {**dict.fromkeys(COUNT_KEYS, 0), "windows": 4, "conflict": 3, "bets": 1}
+ 
+     table = skip_table(counts).set_index("Outcome")
+ 
+     assert table.loc["Signals disagree", "Windows"] == 3
+@@ -1012,10 +1021,31 @@ def test_job_fraction_is_the_clamped_share_done(done, total, fraction):
+ 
+ 
+ def test_job_line_names_the_job_state_message_and_error():
+     job = a_job("20261028-100000-abc123", "failed", message="btc 5m: 3/12 slugs", error="429")
+ 
+     assert job_line(job) == "sync 20261028-100000-abc123 - failed - btc 5m: 3/12 slugs - 429"
+ 
+ 
+ def test_job_line_skips_an_empty_message_and_names_a_kindless_job():
+     assert job_line(a_job("x", kind="")) == "job x - running"
++
++
++def test_skip_table_has_a_row_for_every_count_that_is_an_outcome():
++    non_outcomes = {"expected", "missing", "windows", "signals", "overlap"}
++    outcome_keys = [key for key, _ in OUTCOME_LABELS]
++
++    assert sorted(outcome_keys) == sorted(set(COUNT_KEYS) - non_outcomes)
++    assert [key for key in outcome_keys if key.startswith("no_")][2:5] == [
++        "no_price", "no_fill", "no_trades"
++    ]
++
++
++def test_skip_table_labels_the_fill_and_gate_outcomes():
++    counts = {**dict.fromkeys(COUNT_KEYS, 0), "windows": 6, "no_fill": 2, "no_trades": 3, "gated": 1}
++
++    table = skip_table(counts).set_index("Outcome")["Windows"]
++
++    assert table["Not enough real trades in the fill window"] == 2
++    assert table["Real trades not synced"] == 3
++    assert table["Gated by a signal filter"] == 1
++    assert table.sum() == 6
+diff --git a/tests/test_app.py b/tests/test_app.py
+index 112a99a..0a05821 100644
+--- a/tests/test_app.py
++++ b/tests/test_app.py
+@@ -44,20 +44,21 @@ from po3bt.signals.mid_reaction import MidReactionCfg
+ from po3bt.signals.smt_signal import SmtCfg
+ from po3bt.sim.backtest import run_backtest
+ from po3bt.stats import runlog
+ from po3bt.stats.metrics import split_summary
+ from po3bt.stats.proxy import proxy_disagreement
+ from po3bt.ui_model import (
+     default_form,
+     default_max_minute,
+     FORM_FROM_BASE,
+     form_from_settings,
++    FILL_LABELS,
+     settings_from_form,
+     shown_keys,
+ )
+ 
+ APP = str(Path(__file__).resolve().parent.parent / "app" / "streamlit_app.py")
+ BUILTIN_DIR = Path(APP).parent.parent / "strategies"
+ TODAY = date(2026, 10, 21)
+ FIXTURE_DAY = date(2025, 1, 3)
+ HOLDOUT_NOTE = (
+     "Profitable only if win rate is above break-even in the HOLDOUT column; "
+@@ -284,20 +285,53 @@ def test_form_from_settings_round_trips_every_baseline_kind(kind, n):
+     original = settings_from_form(
+         {**base_form, "signal": "baseline", "baseline": kind, "baseline_n": n}
+     )
+ 
+     form = form_from_settings(original, base_form)
+ 
+     assert (form["signal"], form["baseline"], form["baseline_n"]) == ("baseline", kind, n)
+     assert settings_from_form(form) == original
+ 
+ 
++@pytest.mark.parametrize(
++    "fill, kept",
++    [
++        ("next_quote", {"max_wait_s": 30, "fill_window_s": 10}),
++        ("trades", {"max_wait_s": 90, "fill_window_s": 15}),
++        ("last_quote", {"max_wait_s": 90, "fill_window_s": 10}),
++    ],
++)
++def test_form_from_settings_round_trips_every_fill(fill, kept):
++    base_form = default_form(TODAY)
++    original = settings_from_form(
++        {**base_form, "fill": fill, "latency_s": 4, "max_wait_s": 30, "fill_window_s": 15}
++    )
++
++    form = form_from_settings(original, base_form)
++
++    assert (form["fill"], form["latency_s"]) == (fill, 4)
++    assert (original.max_wait_s, original.fill_window_s) == tuple(kept.values())
++    assert settings_from_form(form) == original
++
++
++def test_form_from_settings_holds_a_strategy_finder_row_with_real_trades():
++    base_form = default_form(TODAY)
++    row = replace(
++        settings_from_form(base_form), fill="trades", latency_s=5, fill_window_s=20
++    )
++
++    form = form_from_settings(row, base_form)
++
++    assert (form["fill"], form["latency_s"], form["fill_window_s"]) == ("trades", 5, 20)
++    assert settings_from_form(form) == row
++
++
+ BUILTIN_PRESETS = list_presets(BUILTIN_DIR)[0]
+ 
+ 
+ @pytest.mark.parametrize("preset", BUILTIN_PRESETS, ids=lambda p: p.name)
+ def test_form_from_settings_round_trips_every_builtin_preset(preset):
+     form = {**default_form(TODAY), "asset": "eth", "duration": "15m", "holdout_pct": 40}
+     base = settings_from_form(form)
+     wanted = apply_preset(preset, base)
+ 
+     again = form_from_settings(wanted, form)
+@@ -362,22 +396,20 @@ def hidden_section(name: str) -> str:
+     "changes, message",
+     [
+         ({"po3": 100}, "po3 100 is not one of"),
+         ({"rule": "most"}, "rule 'most' is not one of"),
+         ({"sessions": frozenset({"Mars"})}, r"sessions \['Mars'\] are not among"),
+         ({"hours": frozenset({24})}, r"hours \[24\] are not among"),
+         ({"stake": 0.5}, "stake 0.5 is outside"),
+         ({"price_cap": 1.0}, "price_cap 1.0 is outside"),
+         ({"smt": SmtCfg(min_corr=4)}, "smt_min_corr 4 is outside"),
+         ({"tfs": ("1h",)}, "longer than the 5m market window"),
+-        ({"fill": "trades"}, has_no_control("fill")),
+-        ({"latency_s": 5}, has_no_control("latency_s")),
+         ({"trend_filter": "with"}, has_no_control("trend_filter")),
+         ({"vol_filter": "low"}, has_no_control("vol_filter")),
+         ({"min_strength": 0.5}, has_no_control("min_strength")),
+         ({"first_touch_only": True}, has_no_control("first_touch_only")),
+         ({"max_minute": 3}, differing("max_minute")),
+         ({"dr_width": "Wider (×3)", "po3": 81}, differing("dr_width")),
+         ({"sessions": frozenset({"Asia", "London", "NY", "none"})}, differing("sessions")),
+         # a section the signal hides reads as its defaults
+         ({"smt": SmtCfg(min_corr=2)}, hidden_section("smt")),
+         ({"confluence_k": 2}, hidden_section("confluence_k")),
+@@ -560,21 +592,21 @@ def run_button(at: AppTest):
+     return at.sidebar.button(key="run")
+ 
+ 
+ def strict_run_button(at: AppTest):
+     return at.sidebar.button(key="run")
+ 
+ 
+ def fixture_form(cache_dir: Path, correlates: bool = False, **changes) -> BacktestSettings:
+     """The synthetic cache's settings widened to the whole fixture day, as the sidebar sets them.
+ 
+-    The form does not carry a fill yet, so the app prices by the default, next_quote.
++    The app prices by the form's default fill, next_quote.
+     """
+     fixture = build_synthetic_cache(cache_dir, correlates=correlates)
+     return replace(
+         fixture,
+         start_ts=utc_ts(FIXTURE_DAY),
+         end_ts=utc_ts(FIXTURE_DAY + timedelta(days=1)),
+         **{"fill": "next_quote", **changes},
+     )
+ 
+ 
+@@ -901,21 +933,21 @@ def test_app_run_lists_the_skips_and_the_proxy_disagreement(monkeypatch, tmp_pat
+     at = open_app(monkeypatch, tmp_path)
+     set_fixture_range(at)
+ 
+     run_button(at).click().run()
+ 
+     assert not at.exception
+     tables = [frame.value for frame in at.dataframe]
+     outcomes = next(t for t in tables if "Outcome" in t.columns).set_index("Outcome")["Windows"]
+     assert outcomes["Bet placed"] == 3  # next_quote prices NO_PRICE on its point after the open
+     assert outcomes["Unresolved market"] == 1
+-    assert outcomes["No price within 120 s"] == 0
++    assert outcomes["No quote in time (max wait)"] == 0
+     assert outcomes.sum() == 4
+     assert outcomes["Fee schedule unknown"] == 0
+     proxy = next(t for t in tables if "Resolved windows" in t.columns).set_index("Regime")
+     assert proxy.loc["single-price", "Resolved windows"] == 3
+     assert proxy.loc["single-price", "Binance disagrees"] == 1
+ 
+ 
+ def test_app_run_shows_the_coverage_of_the_range_and_warns_when_it_is_low(monkeypatch, tmp_path):
+     build_synthetic_cache(tmp_path)
+     at = open_app(monkeypatch, tmp_path)
+@@ -1103,45 +1135,37 @@ def test_app_trades_table_shows_minute_and_fill_delay_after_close(monkeypatch, t
+ 
+     run_button(at).click().run()
+ 
+     assert not at.exception
+     table = trades_table(at)
+     assert table["Minute"].tolist() == [0, 0, 0]
+     assert table["Fill delay (s)"].tolist() == [30, 10, 20]  # next_quote: after the decision
+     assert table["Entry"].tolist() == pytest.approx([0.91, 0.51, 0.91])
+     assert "SMT cycles" not in table.columns
+     assert "Overlap" not in table.columns
+-    assert not any(text.startswith("Entry prices are approximate") for text in texts(at.info))
++    assert not texts(at.info) or not any("filled more than 60 s" in text for text in texts(at.info))
+ 
+ 
+ def test_app_intrabar_run_bets_at_the_decision_minute_on_the_next_quote_after_it(
+     monkeypatch, tmp_path
+ ):
+     at = run_intrabar_fixture(monkeypatch, tmp_path)
+ 
+     assert not at.exception
+     assert metrics(at)["In-sample n"] == "3"
+     table = trades_table(at)
+     assert table["Minute"].tolist() == [2, 2, 2]
+     assert table["Fill delay (s)"].tolist() == [30, 10, 10]
+     assert table["Entry"].tolist() == pytest.approx([0.91, 0.51, 0.91])
+     assert any("intrabar" in text for text in texts(at.caption))
+ 
+ 
+-def test_app_intrabar_next_quote_run_uses_no_stale_quote(monkeypatch, tmp_path):
+-    at = run_intrabar_fixture(monkeypatch, tmp_path)
+-
+-    assert not at.exception
+-    # the quotes come after the decision, so none is stale: no approximation note
+-    assert not any(text.startswith("Entry prices are approximate") for text in texts(at.info))
+-
+-
+ def test_app_intrabar_drilldown_draws_a_vertical_line_at_the_decision_minute(
+     monkeypatch, tmp_path
+ ):
+     at = run_intrabar_fixture(monkeypatch, tmp_path)
+ 
+     assert not at.exception
+     figure = json.loads(at.get("plotly_chart")[1].proto.spec)
+     lines = [
+         pd.Timestamp(shape["x0"])
+         for shape in figure["layout"]["shapes"]
+@@ -2108,28 +2132,29 @@ def test_app_shows_a_warning_per_unreadable_preset_file(monkeypatch, tmp_path):
+ 
+     at = open_app(monkeypatch, tmp_path)
+ 
+     assert not at.exception
+     assert any("broken.json" in warning.value for warning in at.sidebar.warning)
+ 
+ 
+ def test_app_a_preset_the_sidebar_cannot_hold_shows_an_error_and_keeps_the_sidebar(
+     monkeypatch, tmp_path
+ ):
+-    odd = replace(BacktestSettings(asset="btc", duration="5m", start_ts=0, end_ts=1), fill="trades")
++    base = BacktestSettings(asset="btc", duration="5m", start_ts=0, end_ts=1)
++    odd = replace(base, trend_filter="with")
+     shutil.copytree(BUILTIN_DIR, tmp_path / "strategies")
+-    save_preset(tmp_path / "strategies", preset_from_settings("Odd fill", "", "user", odd))
++    save_preset(tmp_path / "strategies", preset_from_settings("Odd gate", "", "user", odd))
+     at = open_app(monkeypatch, tmp_path)
+ 
+-    pick(at, "Odd fill")
++    pick(at, "Odd gate")
+ 
+-    assert any("Odd fill" in error.value for error in at.sidebar.error)
++    assert any("Odd gate" in error.value for error in at.sidebar.error)
+     assert widget(at.sidebar.radio, "Signal").value == "mid"
+ 
+ 
+ def test_open_app_points_jobs_and_presets_below_the_cache_dir(monkeypatch, tmp_path):
+     open_app(monkeypatch, tmp_path)
+ 
+     assert os.environ[STRATEGIES_ENV] == str(tmp_path / "strategies")
+     assert os.environ["PO3BT_JOBS"] == str(tmp_path / "jobs")
+     assert len(preset_files(tmp_path)) == len(BUILTIN_PRESETS)
+ 
+@@ -2298,10 +2323,117 @@ def test_shown_keys_are_the_widget_keys_the_app_renders(
+ 
+     rendered = {
+         element.key
+         for kind_ in FORM_WIDGET_KINDS
+         for element in getattr(at.sidebar, kind_)
+         if element.key in form_keys
+     }
+ 
+     assert not at.exception
+     assert rendered == shown_keys(form) - set(FORM_FROM_BASE)
++
++
++# --- fill model -----------------------------------------------------------------------------
++
++
++def test_app_fill_select_offers_every_fill_and_defaults_to_next_quote(monkeypatch, tmp_path):
++    at = open_app(monkeypatch, tmp_path)
++
++    fill = widget(at.sidebar.selectbox, "Fill model")
++
++    assert fill.options == list(FILL_LABELS.values())
++    assert fill.value == "next_quote"
++    assert widget(at.sidebar.number_input, "Latency (s)").value == 2
++    assert widget(at.sidebar.number_input, "Max wait (s)").value == 90
++
++
++def test_app_picking_real_trades_shows_the_fill_window_instead_of_the_max_wait(
++    monkeypatch, tmp_path
++):
++    at = open_app(monkeypatch, tmp_path)
++    labels = lambda: [n.label for n in at.sidebar.number_input]  # noqa: E731
++    assert "Fill window (s)" not in labels()
++
++    widget(at.sidebar.selectbox, "Fill model").select("trades")
++    at.run()
++
++    assert not at.exception
++    assert widget(at.sidebar.number_input, "Fill window (s)").value == 10
++    assert "Max wait (s)" not in labels()
++
++
++def run_last_quote_fixture(monkeypatch, tmp_path) -> AppTest:
++    build_synthetic_cache(tmp_path)
++    at = open_app(monkeypatch, tmp_path)
++    set_fixture_range(at)
++    widget(at.sidebar.selectbox, "Fill model").select("last_quote")
++    at.run()
++    run_button(at).click().run()
++    return at
++
++
++def test_app_last_quote_run_shows_the_not_tradable_note_as_an_error(monkeypatch, tmp_path):
++    at = run_last_quote_fixture(monkeypatch, tmp_path)
++
++    assert not at.exception
++    assert any(text.startswith("These prices predate the decision.") for text in texts(at.error))
++
++
++def test_app_next_quote_run_shows_no_last_quote_note(monkeypatch, tmp_path):
++    build_synthetic_cache(tmp_path)
++    at = open_app(monkeypatch, tmp_path)
++    set_fixture_range(at)
++
++    run_button(at).click().run()
++
++    assert not any("predate the decision" in text for text in texts(at.error))
++
++
++def test_app_sync_real_trades_starts_a_job_with_the_bets_slugs(monkeypatch, tmp_path):
++    started = []
++
++    def fake_start_job(kind, argv, jobs_dir, lock=None):
++        started.append((kind, list(argv), jobs_dir, lock, Path(argv[argv.index("--slugs-file") + 1])))
++        return job_state("20261028-100000-abc123", kind="trades")
++
++    monkeypatch.setattr("po3bt.jobs.start_job", fake_start_job)
++    at = run_last_quote_fixture(monkeypatch, tmp_path)
++    bets = at.session_state["last_run"]["result"].bets
++
++    at.button(key="sync_trades").click().run()
++
++    assert not at.exception
++    ((kind, argv, jobs_dir, lock, slugs_file),) = started
++    assert kind == "trades"
++    assert argv[:7] == ["-m", "po3bt.data.sync_trades", "--asset", "btc", "--duration", "5m",
++                        "--slugs-file"]
++    assert argv[8:] == ["--cache-dir", str(tmp_path)]
++    assert lock == "trades-btc-5m"
++    assert slugs_file.parent == jobs_dir
++    assert slugs_file.read_text().split() == sorted(set(bets["slug"]))
++    assert any("Trades sync started" in text for text in texts(at.info))
++
++
++def test_app_sync_real_trades_says_so_when_the_market_is_already_syncing(monkeypatch, tmp_path):
++    def busy(*args, **kwargs):
++        raise JobBusy("trades-btc-5m")
++
++    monkeypatch.setattr("po3bt.jobs.start_job", busy)
++    at = run_last_quote_fixture(monkeypatch, tmp_path)
++
++    at.button(key="sync_trades").click().run()
++
++    assert not at.exception
++    assert "A trades sync of this market is already running." in texts(at.warning)
++
++
++def test_app_offers_no_trades_sync_when_the_fill_is_real_trades(monkeypatch, tmp_path):
++    build_synthetic_cache(tmp_path, trades=True)
++    at = open_app(monkeypatch, tmp_path)
++    set_fixture_range(at)
++    widget(at.sidebar.selectbox, "Fill model").select("trades")
++    at.run()
++
++    run_button(at).click().run()
++
++    assert not at.exception
++    assert not [b for b in at.button if b.key == "sync_trades"]

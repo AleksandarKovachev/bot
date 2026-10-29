@@ -1,0 +1,378 @@
+# Review package: snapshot t1-base..t1-head
+
+## Stat
+ src/po3bt/settings.py  |  13 +++++++++++++
+ src/po3bt/sim/fees.py  | 101 +++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++
+ tests/sim/test_fees.py |  63 ++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++-
+ tests/test_settings.py |  29 +++++++++++++++++++++++++++++
+ 4 files changed, 205 insertions(+), 1 deletion(-)
+
+## Diff
+diff --git a/src/po3bt/settings.py b/src/po3bt/settings.py
+index d07432d..783a274 100644
+--- a/src/po3bt/settings.py
++++ b/src/po3bt/settings.py
+@@ -2,20 +2,21 @@ import hashlib
+ import json
+ from dataclasses import asdict, dataclass, field
+ 
+ from po3bt.signals.combine import RULES
+ from po3bt.signals.mid_reaction import MidReactionCfg
+ from po3bt.signals.smt_signal import SmtCfg
+ 
+ MODES = ("after_close", "intrabar")
+ # mid is signal A (the PO3 mid reaction), smt is signal B (SMT), confluence is C (A and B agree)
+ SIGNALS = ("mid", "smt", "confluence")
++FILLS = ("next_quote", "trades", "last_quote")
+ 
+ 
+ @dataclass(frozen=True)
+ class BacktestSettings:
+     asset: str
+     duration: str
+     start_ts: int
+     end_ts: int
+     tfs: tuple[str, ...] = ("5m",)
+     rule: str = "any"
+@@ -31,36 +32,48 @@ class BacktestSettings:
+     weekdays: frozenset[int] | None = None
+     holdout_frac: float = 0.3
+     mode: str = "after_close"
+     max_minute: int | None = None  # intrabar only; max_minute_for resolves it per duration
+     signal: str = "mid"
+     smt: SmtCfg = field(default_factory=SmtCfg)
+     smt_tfs: tuple[str, ...] = ("5m",)  # B's timeframes; tfs, rule and rule_n are A's
+     smt_rule: str = "any"
+     smt_rule_n: int = 1
+     confluence_k: int = 0  # confluence: B agrees at A's window or up to k windows before it
++    fill: str = "next_quote"  # how a bet is priced: see po3bt.sim.fees
++    latency_s: int = 2  # seconds between the decision and the earliest fill
++    max_wait_s: int = 90  # next_quote: how long after the latency a quote may come
++    fill_window_s: int = 10  # trades: how long after the latency the buys are walked
+ 
+     def __post_init__(self):
+         if self.mode not in MODES:
+             raise ValueError(f"unknown mode {self.mode!r}, expected one of {list(MODES)}")
+         if self.max_minute is not None and self.max_minute < 1:
+             raise ValueError(f"max_minute must be at least 1, got {self.max_minute}")
+         if self.signal not in SIGNALS:
+             raise ValueError(f"unknown signal {self.signal!r}, expected one of {list(SIGNALS)}")
+         if self.smt_rule not in RULES:
+             raise ValueError(
+                 f"unknown smt_rule {self.smt_rule!r}, expected one of {sorted(RULES)}"
+             )
+         if self.smt_rule_n < 1:
+             raise ValueError(f"smt_rule_n must be at least 1, got {self.smt_rule_n}")
+         if self.confluence_k < 0:
+             raise ValueError(f"confluence_k must be at least 0, got {self.confluence_k}")
++        if self.fill not in FILLS:
++            raise ValueError(f"unknown fill {self.fill!r}, expected one of {list(FILLS)}")
++        if self.latency_s < 0:
++            raise ValueError(f"latency_s must be at least 0, got {self.latency_s}")
++        if self.max_wait_s < 1:
++            raise ValueError(f"max_wait_s must be at least 1, got {self.max_wait_s}")
++        if self.fill_window_s < 1:
++            raise ValueError(f"fill_window_s must be at least 1, got {self.fill_window_s}")
+ 
+     def canonical_json(self) -> str:
+         return json.dumps(
+             asdict(self), sort_keys=True, separators=(",", ":"), default=_sorted_members
+         )
+ 
+     def settings_hash(self) -> str:
+         """SHA-1 of the settings as canonical JSON: sorted keys, frozensets as sorted lists.
+ 
+         Equal settings hash equally in every process, so the hash can key caches and count
+diff --git a/src/po3bt/sim/fees.py b/src/po3bt/sim/fees.py
+index 5243499..e2ef13e 100644
+--- a/src/po3bt/sim/fees.py
++++ b/src/po3bt/sim/fees.py
+@@ -1,10 +1,22 @@
++from collections.abc import Sequence
++from dataclasses import dataclass
++
++
++@dataclass(frozen=True)
++class Fill:
++    """Price paid per share and the second of the quote or trade that set it."""
++
++    price: float
++    quote_ts: int
++
++
+ def fee_per_share(p: float, rate: float, exponent: float, enabled: bool) -> float:
+     """Taker fee per share: rate * (p * (1 - p)) ** exponent; 0 when fees are disabled."""
+     if not enabled:
+         return 0.0
+     return rate * (p * (1.0 - p)) ** exponent
+ 
+ 
+ def entry_quote(
+     points: list[tuple[int, float]],
+     decision_ts: int,
+@@ -43,20 +55,109 @@ def entry_price(
+     max_age: int = 120,
+ ) -> float | None:
+     """Price paid for one share of the chosen side at decision_ts, or None if no tradable quote.
+ 
+     The price of entry_quote, without the quote's age.
+     """
+     quote = entry_quote(points, decision_ts, side, premium, cap, max_age)
+     return None if quote is None else quote[0]
+ 
+ 
++def _side_price(p_up: float, direction: int, premium: float, cap: float) -> float | None:
++    price = min((p_up if direction == 1 else 1.0 - p_up) + premium, cap)
++    return price if price > 0 else None
++
++
++def next_quote_fill(
++    points: list[tuple[int, float]],
++    decision_ts: int,
++    direction: int,
++    premium: float,
++    cap: float = 0.99,
++    latency_s: int = 2,
++    max_wait_s: int = 90,
++) -> Fill | None:
++    """Fill at the first quote at or after decision_ts + latency_s; None if none comes in time.
++
++    points are (t, p_up) and may be unsorted. The quote must lie in
++    [decision_ts + latency_s, decision_ts + latency_s + max_wait_s], both ends inclusive; the
++    earliest one is used, and of several in the same second the one that comes last in points.
++    direction +1 = Up (price p), -1 = Down (price 1 - p). The premium models crossing the
++    spread, the price is capped at cap, and a non-positive price gives None.
++    """
++    if direction not in (1, -1):
++        raise ValueError(f"direction must be +1 (Up) or -1 (Down), got {direction!r}")
++    start = decision_ts + latency_s
++    window = [(t, p) for t, p in points if start <= t <= start + max_wait_s]
++    if not window:
++        return None
++    first_ts = min(t for t, _ in window)
++    p_up = [p for t, p in window if t == first_ts][-1]
++    price = _side_price(p_up, direction, premium, cap)
++    return None if price is None else Fill(price, first_ts)
++
++
++def last_quote_fill(
++    points: list[tuple[int, float]],
++    decision_ts: int,
++    direction: int,
++    premium: float,
++    cap: float = 0.99,
++    max_age: int = 120,
++) -> Fill | None:
++    """Fill at the last quote at or before decision_ts: entry_quote with the quote's time.
++
++    This looks at a price that was already stale at the decision, so it is optimistic; it is
++    kept as the baseline the other fills are compared with.
++    """
++    quote = entry_quote(points, decision_ts, direction, premium, cap, max_age)
++    return None if quote is None else Fill(quote[0], decision_ts - quote[1])
++
++
++def trades_fill(
++    trades: Sequence[tuple[int, int, str, float, float]],
++    decision_ts: int,
++    direction: int,
++    stake: float,
++    latency_s: int = 2,
++    fill_window_s: int = 10,
++) -> Fill | None:
++    """Fill by walking real buys until stake dollars are spent; None without enough volume.
++
++    A trade is (t, outcome, side, price, size) with outcome 1 = Up, 0 = Down and side "BUY" or
++    "SELL". Only buys of the bet's outcome in [decision_ts + latency_s, that + fill_window_s],
++    both ends inclusive, count. They are taken in order of t (input order within a second);
++    the last one needed contributes only remaining / price shares. The price is the average,
++    stake / shares, and quote_ts is the time of the last trade used.
++    """
++    if direction not in (1, -1):
++        raise ValueError(f"direction must be +1 (Up) or -1 (Down), got {direction!r}")
++    outcome = 1 if direction == 1 else 0
++    start = decision_ts + latency_s
++    window = [
++        trade
++        for trade in trades
++        if trade[2] == "BUY" and trade[1] == outcome and start <= trade[0] <= start + fill_window_s
++    ]
++    remaining = stake
++    shares = 0.0
++    for t, _, _, price, size in sorted(window, key=lambda trade: trade[0]):
++        if price <= 0 or size <= 0:
++            continue
++        if price * size >= remaining:
++            shares += remaining / price
++            return Fill(stake / shares, t)
++        shares += size
++        remaining -= price * size
++    return None
++
++
+ def bet_result(stake: float, price: float, fee_ps: float, won: bool) -> float:
+     """Net PnL of a bet: payout of 1 per share if won, minus stake and per-share fees."""
+     shares = stake / price
+     payout = shares if won else 0.0
+     return payout - stake - shares * fee_ps
+ 
+ 
+ def break_even(price: float, fee_ps: float) -> float:
+     """Win probability at which a bet at price with per-share fee_ps has zero expected PnL."""
+     return price + fee_ps
+diff --git a/tests/sim/test_fees.py b/tests/sim/test_fees.py
+index 6c14c07..75c2b5d 100644
+--- a/tests/sim/test_fees.py
++++ b/tests/sim/test_fees.py
+@@ -1,13 +1,23 @@
+ import pytest
+ 
+-from po3bt.sim.fees import bet_result, break_even, entry_price, entry_quote, fee_per_share
++from po3bt.sim.fees import (
++    Fill,
++    bet_result,
++    break_even,
++    entry_price,
++    entry_quote,
++    fee_per_share,
++    last_quote_fill,
++    next_quote_fill,
++    trades_fill,
++)
+ 
+ 
+ def test_fee_per_share_current_crypto_schedule():
+     assert fee_per_share(0.5, 0.07, 1, True) == pytest.approx(0.0175)
+ 
+ 
+ def test_fee_per_share_old_schedule():
+     assert fee_per_share(0.5, 0.25, 2, True) == pytest.approx(0.015625)
+ 
+ 
+@@ -185,10 +195,61 @@ def test_bet_result_win_after_fees():
+     assert bet_result(10, 0.5, 0.0175, True) == pytest.approx(10 / 0.5 - 10 - 20 * 0.0175)
+ 
+ 
+ def test_bet_result_loss_loses_stake_and_fees():
+     assert bet_result(10, 0.5, 0.0175, False) == pytest.approx(-10 - 20 * 0.0175)
+ 
+ 
+ def test_bet_result_no_fees_win_and_loss():
+     assert bet_result(10, 0.25, 0.0, True) == pytest.approx(30.0)
+     assert bet_result(10, 0.25, 0.0, False) == pytest.approx(-10.0)
++
++
++def test_next_quote_uses_the_earliest_point_from_decision_plus_latency():
++    points = [(100, 0.40), (130, 0.55), (125, 0.50), (121, 0.30)]  # unsorted; 121 < 120 + 2
++    assert next_quote_fill(points, 120, 1, 0.01) == Fill(price=pytest.approx(0.51), quote_ts=125)
++    assert next_quote_fill(points, 120, -1, 0.01) == Fill(price=pytest.approx(0.51), quote_ts=125)
++
++
++def test_next_quote_bounds_are_inclusive():
++    assert next_quote_fill([(122, 0.50)], 120, 1, 0.0).quote_ts == 122
++    assert next_quote_fill([(212, 0.50)], 120, 1, 0.0).quote_ts == 212  # 120 + 2 + 90
++    assert next_quote_fill([(213, 0.50)], 120, 1, 0.0) is None
++
++
++def test_next_quote_same_second_tie_takes_the_later_point():
++    assert next_quote_fill([(125, 0.50), (125, 0.60)], 120, 1, 0.01).price == pytest.approx(0.61)
++
++
++def test_next_quote_caps_and_rejects_non_positive_prices():
++    assert next_quote_fill([(125, 0.995)], 120, 1, 0.01).price == 0.99
++    assert next_quote_fill([(125, 1.0)], 120, -1, 0.0) is None
++
++
++def test_last_quote_is_entry_quote_with_its_time():
++    assert last_quote_fill([(90, 0.495), (150, 0.9)], 120, 1, 0.01) == Fill(pytest.approx(0.505), 90)
++
++
++TRADES = [
++    (1001, 1, "BUY", 0.40, 100),   # before decision + latency
++    (1003, 1, "BUY", 0.60, 10),    # $6.00
++    (1004, 0, "BUY", 0.45, 100),   # the other outcome
++    (1004, 1, "SELL", 0.58, 100),  # a sell
++    (1005, 1, "BUY", 0.62, 20),    # the rest, $4.00 of $12.40
++    (1013, 1, "BUY", 0.10, 1000),  # after the 10 s window
++]
++
++
++def test_trades_fill_walks_buys_of_the_bet_outcome_until_the_stake():
++    fill = trades_fill(TRADES, 1000, 1, 10.0)
++    assert fill.quote_ts == 1005
++    assert fill.price == pytest.approx(10 / (10 + 4 / 0.62))  # 0.6078...
++
++
++def test_trades_fill_down_reads_outcome_0_and_bounds_are_inclusive():
++    trades = [(1002, 0, "BUY", 0.30, 100), (1012, 0, "BUY", 0.90, 100)]
++    assert trades_fill(trades, 1000, -1, 10.0) == Fill(pytest.approx(0.30), 1002)
++    assert trades_fill([(1012, 0, "BUY", 0.40, 100)], 1000, -1, 10.0).quote_ts == 1012
++
++
++def test_trades_fill_without_enough_volume_is_none():
++    assert trades_fill([(1003, 1, "BUY", 0.5, 2)], 1000, 1, 10.0) is None
+diff --git a/tests/test_settings.py b/tests/test_settings.py
+index 7e805f5..34e48fe 100644
+--- a/tests/test_settings.py
++++ b/tests/test_settings.py
+@@ -67,20 +67,25 @@ def test_equal_settings_have_equal_hashes():
+         {"signal": "confluence"},
+         {"smt": SmtCfg(state="on_chart")},
+         {"smt": SmtCfg(cycles=frozenset({"30M"}))},
+         {"smt": SmtCfg(min_corr=2)},
+         {"smt": SmtCfg(tol_pct=0.1)},
+         {"smt_tfs": ("1m",)},
+         {"smt_tfs": ("1m", "5m")},
+         {"smt_rule": "all"},
+         {"smt_rule_n": 2},
+         {"confluence_k": 1},
++        {"fill": "trades"},
++        {"fill": "last_quote"},
++        {"latency_s": 3},
++        {"max_wait_s": 60},
++        {"fill_window_s": 5},
+         {"asset": "eth"},
+         {"duration": "15m"},
+         {"start_ts": START + 300},
+         {"end_ts": END + 300},
+     ],
+ )
+ def test_every_field_changes_the_hash(overrides):
+     assert dataclasses.replace(make(), **overrides).settings_hash() != make().settings_hash()
+ 
+ 
+@@ -153,10 +158,34 @@ def test_hash_ignores_the_iteration_order_of_frozensets():
+     descending = frozenset([8, 0])
+     assert list(ascending) != list(descending)  # same members, different iteration order
+ 
+     assert make(hours=ascending).settings_hash() == make(hours=descending).settings_hash()
+     kinds_a = MidReactionCfg(kinds=frozenset(["RHRL", "EQ", "FCL"]))
+     kinds_b = MidReactionCfg(kinds=frozenset(["FCL", "EQ", "RHRL"]))
+     assert make(mid=kinds_a).settings_hash() == make(mid=kinds_b).settings_hash()
+     cycles_a = SmtCfg(cycles=frozenset(["W", "30M", "D"]))
+     cycles_b = SmtCfg(cycles=frozenset(["D", "W", "30M"]))
+     assert make(smt=cycles_a).settings_hash() == make(smt=cycles_b).settings_hash()
++
++
++def test_fill_settings_defaults():
++    s = make()
++
++    assert (s.fill, s.latency_s, s.max_wait_s, s.fill_window_s) == ("next_quote", 2, 90, 10)
++
++
++@pytest.mark.parametrize(
++    "overrides",
++    [
++        {"fill": "mid"},
++        {"latency_s": -1},
++        {"max_wait_s": 0},
++        {"fill_window_s": 0},
++    ],
++)
++def test_settings_reject_bad_fill_values(overrides):
++    with pytest.raises(ValueError):
++        make(**overrides)
++
++
++def test_fill_is_part_of_the_hash():
++    assert make(fill="trades").settings_hash() != make().settings_hash()

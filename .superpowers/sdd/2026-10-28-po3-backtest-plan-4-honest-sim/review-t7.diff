@@ -1,0 +1,252 @@
+# Review package: snapshot t7-base..t7-head
+
+## Stat
+ src/po3bt/sim/backtest.py | 8 +++++++-
+ 1 file changed, 7 insertions(+), 1 deletion(-)
+ src/po3bt/data/polymarket.py | 8 +++++++-
+ 1 file changed, 7 insertions(+), 1 deletion(-)
+ src/po3bt/data/sync.py | 2 ++
+ 1 file changed, 2 insertions(+)
+ src/po3bt/indicator/smt.py | 2 ++
+ 1 file changed, 2 insertions(+)
+ tests/data/test_polymarket.py | 14 +++++++++++++-
+ 1 file changed, 13 insertions(+), 1 deletion(-)
+ tests/sim/test_backtest.py | 7 ++++---
+ 1 file changed, 4 insertions(+), 3 deletions(-)
+
+## Diff
+diff --git a/src/po3bt/sim/backtest.py b/src/po3bt/sim/backtest.py
+index dcb1f81..527f686 100644
+--- a/src/po3bt/sim/backtest.py
++++ b/src/po3bt/sim/backtest.py
+@@ -36,21 +36,27 @@ from po3bt.sim.fees import (
+ from po3bt.sim.forming import MINUTE_SECS
+ from po3bt.sim.intrabar import (
+     first_confluence,
+     first_signal,
+     max_minute_for,
+     mid_reaction_sources,
+     smt_sources,
+ )
+ from po3bt.timeutil import ny_hour, ny_weekday, regime_of, session_of
+ 
+-SYMBOLS = {"btc": "BTCUSDT", "eth": "ETHUSDT", "sol": "SOLUSDT"}
++SYMBOLS = {
++    "btc": "BTCUSDT",
++    "eth": "ETHUSDT",
++    "sol": "SOLUSDT",
++    "xrp": "XRPUSDT",
++    "doge": "DOGEUSDT",
++}
+ WARMUP_BARS = 300  # bars of the longest timeframe loaded before start_ts so the ATR has settled
+ DAY_S = 86400
+ 
+ COUNT_KEYS = (
+     "expected", "missing", "windows", "signals", "bets", "no_signal", "conflict", "no_data",
+     "no_price", "no_fill", "no_trades", "above_cap", "unresolved", "fee_unknown", "filtered",
+     "overlap",
+ )  # fmt: skip
+ NOT_A_SIGNAL = {"none": "no_signal", "conflict": "conflict", "no_data": "no_data"}
+ 
+diff --git a/src/po3bt/data/polymarket.py b/src/po3bt/data/polymarket.py
+index 95122ed..32a9272 100644
+--- a/src/po3bt/data/polymarket.py
++++ b/src/po3bt/data/polymarket.py
+@@ -18,21 +18,27 @@ TRADES_PAGE = 500
+ REQUEST_TIMEOUT_S = 30
+ USER_AGENT = "po3bt/0.1 (+polymarket backtester)"
+ BACKOFF_S = (1, 2, 4, 8, 16)  # waits before retry 1..5; the first attempt is not delayed
+ RETRYABLE_ERRORS = (
+     requests.exceptions.Timeout,
+     requests.exceptions.ConnectionError,
+     requests.exceptions.ChunkedEncodingError,  # connection dropped while reading the body
+     requests.exceptions.ContentDecodingError,
+ )
+ 
+-LONG_NAMES = {"btc": "bitcoin", "eth": "ethereum", "sol": "solana"}
++LONG_NAMES = {
++    "btc": "bitcoin",
++    "eth": "ethereum",
++    "sol": "solana",
++    "xrp": "xrp",
++    "doge": "dogecoin",
++}
+ WINDOW_S = {"5m": 300, "15m": 900, "1h": 3600}
+ MONTHS = (
+     "january", "february", "march", "april", "may", "june",
+     "july", "august", "september", "october", "november", "december",
+ )  # fmt: skip
+ 
+ 
+ class FetchError(Exception):
+     """A Polymarket request failed for good: a non-retryable status or retries exhausted."""
+ 
+diff --git a/src/po3bt/data/sync.py b/src/po3bt/data/sync.py
+index 38dff8d..c05ece3 100644
+--- a/src/po3bt/data/sync.py
++++ b/src/po3bt/data/sync.py
+@@ -35,20 +35,22 @@ UNRESOLVED = -1
+ FEE_LAUNCH_TS = {
+     "15m": 1767571200,  # 2026-01-05
+     "5m": 1770854400,  # 2026-02-12
+     "1h": 1772755200,  # 2026-03-06
+ }
+ 
+ BINANCE_SYMBOLS = {
+     "btc": ["BTCUSDT", "ETHUSDT", "SOLUSDT", "ADAUSDT"],
+     "eth": ["ETHUSDT", "BTCUSDT", "SOLUSDT"],
+     "sol": ["SOLUSDT", "BTCUSDT", "ETHUSDT"],
++    "xrp": ["XRPUSDT", "BTCUSDT", "ETHUSDT", "SOLUSDT"],
++    "doge": ["DOGEUSDT", "BTCUSDT", "ETHUSDT", "SOLUSDT"],
+ }
+ DURATIONS = ("5m", "15m", "1h")
+ CACHE_ENV = "PO3BT_CACHE"
+ 
+ 
+ @dataclass(frozen=True)
+ class SyncReport:
+     fetched: int  # markets stored by this run, including unresolved ones fetched again
+     skipped_existing: int  # slugs already stored as resolved
+     missing: int  # slugs Polymarket has no market for
+diff --git a/src/po3bt/indicator/smt.py b/src/po3bt/indicator/smt.py
+index c9143ed..75b7429 100644
+--- a/src/po3bt/indicator/smt.py
++++ b/src/po3bt/indicator/smt.py
+@@ -27,20 +27,22 @@ from po3bt.indicator.cycles import (
+     mfo_of,
+     runs_on,
+ )
+ 
+ # Correlate slots per chart asset. BTC and ETH follow Pine's crypto map (L2541-2546); SOL has no
+ # Pine entry, so its pair is the spec's call.
+ CORRELATES: dict[str, tuple[str, ...]] = {
+     "btc": ("ETHUSDT", "SOLUSDT", "ADAUSDT"),
+     "eth": ("BTCUSDT", "SOLUSDT"),
+     "sol": ("BTCUSDT", "ETHUSDT"),
++    "xrp": ("BTCUSDT", "ETHUSDT", "SOLUSDT"),
++    "doge": ("BTCUSDT", "ETHUSDT", "SOLUSDT"),
+ }
+ MAX_CORRELATES = 3  # Pine's slots s1..s3
+ 
+ _NAN = float("nan")
+ _SESS = CYCLES.index("SESS")
+ # mfo bracket of the NY session (L2700), where SESS rolls London -> NY.
+ _NY_FROM_MFO, _NY_TO_MFO = 720, 1260
+ 
+ 
+ @dataclass(frozen=True)
+diff --git a/tests/data/test_polymarket.py b/tests/data/test_polymarket.py
+index 87f34a6..980a4a1 100644
+--- a/tests/data/test_polymarket.py
++++ b/tests/data/test_polymarket.py
+@@ -127,23 +127,35 @@ def test_slug_for_1h_noon_is_12pm_and_day_has_no_leading_zero():
+     noon_ny = 1792598400  # 2026-10-21 16:00Z = 12:00 EDT
+ 
+     assert slug_for("eth", "1h", noon_ny) == "ethereum-up-or-down-october-21-2026-12pm-et"
+     assert slug_for("eth", "1h", 1788667200) == "ethereum-up-or-down-september-6-2026-12am-et"
+ 
+ 
+ def test_slug_for_1h_afternoon_uses_12_hour_clock():
+     assert slug_for("btc", "1h", 1792616400) == "bitcoin-up-or-down-october-21-2026-5pm-et"
+ 
+ 
++def test_slug_for_xrp_5m():
++    assert slug_for("xrp", "5m", 1793145300) == "xrp-updown-5m-1793145300"
++
++
++def test_slug_for_doge_1h_uses_the_dogecoin_long_name():
++    assert slug_for("doge", "1h", 1793142000) == "dogecoin-up-or-down-october-27-2026-7pm-et"
++
++
++def test_slug_for_xrp_1h_uses_the_xrp_long_name():
++    assert slug_for("xrp", "1h", 1793142000) == "xrp-up-or-down-october-27-2026-7pm-et"
++
++
+ def test_slug_for_unknown_asset_raises():
+     with pytest.raises(ValueError):
+-        slug_for("doge", "5m", 1792575000)
++        slug_for("ada", "5m", 1792575000)
+ 
+ 
+ @pytest.mark.parametrize("duration", ["1m", "4h", ""])
+ def test_slug_for_unknown_duration_raises(duration):
+     with pytest.raises(ValueError):
+         slug_for("btc", duration, 1792575000)
+ 
+ 
+ # window_starts
+ 
+diff --git a/tests/sim/test_backtest.py b/tests/sim/test_backtest.py
+index b6ad256..4177dac 100644
+--- a/tests/sim/test_backtest.py
++++ b/tests/sim/test_backtest.py
+@@ -23,21 +23,21 @@ from fixtures.synthetic_cache import (
+     START_TS,
+     SYMBOL,
+     UNRESOLVED_OFFSET,
+     WARMUP_S,
+     WIN_OFFSET,
+     build_synthetic_cache,
+     one_minute_path,
+     synthetic_market,
+ )
+ 
+-from po3bt.data.polymarket import slug_for, window_starts
++from po3bt.data.polymarket import LONG_NAMES, slug_for, window_starts
+ from po3bt.data.sync import BINANCE_SYMBOLS
+ from po3bt.data.store import (
+     load_markets,
+     load_prices,
+     load_trade_slugs,
+     markets_frame,
+     prices_frame,
+     save_markets,
+     save_prices,
+     save_trade_slugs,
+@@ -904,21 +904,21 @@ def test_auto_po3_decisions_up_to_a_bet_survive_dropping_every_candle_from_its_o
+     candles[candles["ts"] < t0].to_parquet(path, index=False)
+     after = run_backtest(s, tmp_path).bets
+ 
+     assert (after["start_ts"] > t0).sum() == 0
+     pd.testing.assert_frame_equal(decisions(after, t0), decisions(before, t0))
+ 
+ 
+ @pytest.mark.parametrize(
+     "overrides",
+     [
+-        {"asset": "doge"},
++        {"asset": "ada"},
+         {"duration": "2m"},
+         {"tfs": ()},
+         {"tfs": ("5m", "7m")},
+         {"smt_tfs": ()},
+         {"smt_tfs": ("5m", "7m")},
+     ],
+ )
+ def test_unsupported_settings_raise_value_error(tmp_path, settings, overrides):
+     s = dataclasses.replace(settings, **overrides)
+ 
+@@ -968,21 +968,22 @@ def test_min_corr_is_not_checked_for_the_mid_signal(tmp_path, settings):
+ def test_smt_min_corr_up_to_the_assets_correlates_runs(tmp_path, smt_settings):
+     s = dataclasses.replace(smt_settings, smt=SmtCfg(cycles=SMT_CYCLES, min_corr=3))
+ 
+     result = run_backtest(s, tmp_path)
+ 
+     assert result.counts["windows"] == 4  # only ETH diverges, so no window fires
+     assert result.counts["bets"] == 0
+ 
+ 
+ def test_the_symbol_tables_agree():
+-    assert set(backtest.SYMBOLS) == set(BINANCE_SYMBOLS) == set(CORRELATES)
++    assert set(backtest.SYMBOLS) == set(BINANCE_SYMBOLS) == set(CORRELATES) == set(LONG_NAMES)
++    assert {"xrp", "doge"} <= set(backtest.SYMBOLS)
+     for asset, symbol in backtest.SYMBOLS.items():
+         assert BINANCE_SYMBOLS[asset][0] == symbol
+         assert set(CORRELATES[asset]) <= set(BINANCE_SYMBOLS[asset])
+ 
+ 
+ # --- signals B (SMT) and C (confluence) -------------------------------------------------
+ 
+ 
+ def test_mid_signal_results_unchanged(tmp_path):
+     s = build_synthetic_cache(tmp_path, correlates=True)

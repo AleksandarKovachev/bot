@@ -1,0 +1,637 @@
+# Review package: snapshot ui1-base..ui1-head
+
+## Stat
+ src/po3bt/ui_model.py | 13 ++++++++++++-
+ 1 file changed, 12 insertions(+), 1 deletion(-)
+ app/streamlit_app.py | 39 ++++++++++++++++++++++++++++++---------
+ 1 file changed, 30 insertions(+), 9 deletions(-)
+ tests/test_ui_model.py | 19 +++++++++++++++++--
+ 1 file changed, 17 insertions(+), 2 deletions(-)
+ tests/test_app.py | 49 ++++++++++++++++++++++++++++++++++++++++++++-----
+ 1 file changed, 44 insertions(+), 5 deletions(-)
+
+## Diff
+diff --git a/src/po3bt/ui_model.py b/src/po3bt/ui_model.py
+index 84669f5..9e69e7a 100644
+--- a/src/po3bt/ui_model.py
++++ b/src/po3bt/ui_model.py
+@@ -1,20 +1,21 @@
+ """What the Streamlit page works out without Streamlit: the form as settings, tables and charts."""
+ 
+ import math
+ from dataclasses import dataclass
+ from datetime import date, datetime, timedelta, timezone
+ 
+ import pandas as pd
+ import plotly.graph_objects as go
+ 
+ from po3bt.data.bars import TF_SECONDS, resample
++from po3bt.data.coverage import COVERAGE_MIN
+ from po3bt.data.polymarket import WINDOW_S
+ from po3bt.indicator.cycles import CYCLES, runs_on
+ from po3bt.indicator.po3 import Band, auto_mult, bands_in, dr_low_for, po3_series
+ from po3bt.settings import BacktestSettings
+ from po3bt.signals.mid_reaction import MidReactionCfg
+ from po3bt.signals.smt_signal import SmtCfg
+ from po3bt.sim.backtest import SYMBOLS
+ from po3bt.sim.forming import MINUTE_SECS
+ from po3bt.sim.intrabar import max_minute_for
+ from po3bt.stats.metrics import equity_curve, split_summary
+@@ -34,35 +35,35 @@ SMT_STATE_LABELS = {
+ KIND_OPTIONS = ("RHRL", "FCL", "EQ")
+ TOUCH_OPTIONS = ("mid", "band")
+ CLOSE_RULE_OPTIONS = ("beyond_mid", "outside_band", "inside_band", "any")
+ DIRECTION_OPTIONS = ("reversal", "continuation")
+ PO3_OPTIONS = ("Auto", 3, 9, 27, 81, 243, 729, 2187, 6561, 19683, 59049, 177147, 531441)
+ SESSION_OPTIONS = (*DEFAULT_SESSIONS, "none")
+ WEEKDAY_NAMES = ("Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun")
+ 
+ DEFAULT_RANGE_DAYS = 7
+ TRIED_WARN_ABOVE = 20
+-COVERAGE_WARN_BELOW = 0.98
+ STALE_QUOTE_S = 60
+ APPROX_WARN_ABOVE = 0.2
+ 
+ BREAKDOWN_TABS = (
+     ("tfs", "Timeframes"),
+     ("kind", "Level kind"),
+     ("session", "Session"),
+     ("hour", "Hour (NY)"),
+     ("weekday", "Weekday (NY)"),
+     ("regime", "Regime"),
+     ("fee_regime", "Fee regime"),
+     ("entry_bucket", "Entry price"),
+     ("signal", "Signal"),
+     ("smt_cycle", "SMT cycle"),
++    ("month", "Month"),
+ )
+ OUTCOME_LABELS = (
+     ("unresolved", "Unresolved market"),
+     ("fee_unknown", "Fee schedule unknown"),
+     ("no_signal", "No signal"),
+     ("conflict", "Signals disagree"),
+     ("no_data", "No candle data"),
+     ("filtered", "Filtered out"),
+     ("no_price", "No price within 120 s"),
+     ("above_cap", "Entry above price cap"),
+@@ -356,20 +357,21 @@ def fmt_p(p_value: float) -> str:
+         return "n/a"
+     return "<0.001" if p_value < 0.001 else f"{p_value:.3f}"
+ 
+ 
+ def summary_tiles(summary: dict) -> list[tuple[str, str]]:
+     return [
+         ("n", str(summary["n"])),
+         ("win rate", fmt_pct(summary["win_rate"])),
+         ("break-even", fmt_pct(summary["break_even"])),
+         ("p-value", fmt_p(summary["p_value"])),
++        ("p (day bootstrap)", fmt_p(summary["p_boot"])),
+         ("PnL", fmt_money(summary["pnl"])),
+         ("ROI", fmt_pct(summary["roi"])),
+         ("max DD", fmt_money(summary["max_drawdown"])),
+     ]
+ 
+ 
+ def summary_note(summary: dict) -> str:
+     n = summary["n"]
+     if n == 0:
+         return "No bets in this period."
+@@ -432,20 +434,29 @@ def conflict_note(counts: dict[str, int], signal: str) -> str | None:
+         return CONFLICT_NOTES.get(signal)
+     return None
+ 
+ 
+ def empty_breakdown_note(sample: pd.DataFrame, by: str) -> str:
+     if len(sample) and by in sample and sample[by].isna().all():
+         return NO_LEVEL_NOTE  # groupby drops the null keys of bets that have no level
+     return NO_BETS_NOTE
+ 
+ 
++def coverage_block_message(share: float) -> str | None:
++    if share >= COVERAGE_MIN:
++        return None
++    return (
++        f"Only {fmt_pct(share)} of the range's windows are synced (minimum 95%). "
++        "Press Sync data, or tick 'Run anyway on partial data'."
++    )
++
++
+ def coverage(counts: dict[str, int]) -> float:
+     expected = counts["expected"]
+     return counts["windows"] / expected if expected else math.nan
+ 
+ 
+ def skip_table(counts: dict[str, int]) -> pd.DataFrame:
+     windows = counts["windows"]
+     return pd.DataFrame(
+         {
+             "Outcome": [label for _, label in OUTCOME_LABELS],
+diff --git a/app/streamlit_app.py b/app/streamlit_app.py
+index 05e625a..c929b85 100644
+--- a/app/streamlit_app.py
++++ b/app/streamlit_app.py
+@@ -5,53 +5,54 @@ from datetime import datetime, timezone
+ from pathlib import Path
+ 
+ import pandas as pd
+ import requests
+ import streamlit as st
+ 
+ from po3bt.data import sync as data_sync
+ from po3bt.data.bars import TF_SECONDS
+ from po3bt.data.binance import load_1m
+ from po3bt.data.polymarket import FetchError, PolymarketClient
++from po3bt.data.coverage import COVERAGE_MIN, coverage_by_month, range_share
+ from po3bt.data.store import load_markets, markets_path, prices_path
+ from po3bt.indicator.cycles import CYCLES
+ from po3bt.indicator.po3 import DR_WIDTH
+ from po3bt.indicator.smt import CORRELATES
+ from po3bt.settings import BacktestSettings
+ from po3bt.sim.backtest import SYMBOLS, WARMUP_BARS, run_backtest
+ from po3bt.stats import runlog
+ from po3bt.stats.metrics import breakdown, split_summary
+ from po3bt.stats.proxy import proxy_disagreement
+ from po3bt.ui_model import (
+     ASSETS,
+     BREAKDOWN_TABS,
+     CLOSE_RULE_OPTIONS,
+-    COVERAGE_WARN_BELOW,
+     DIRECTION_OPTIONS,
+     DURATIONS,
+     INDEPENDENT_HEADING,
+     KIND_OPTIONS,
+     MODE_LABELS,
+     PO3_OPTIONS,
+     RULE_LABELS,
+     SESSION_OPTIONS,
+     SHARE_COLUMN,
+     SIGNAL_LABELS,
+     SMT_STATE_LABELS,
+     TOUCH_OPTIONS,
+     TRIED_WARN_ABOVE,
+     WEEKDAY_NAMES,
+     approximation_note,
+     available_tfs,
+     breakdown_view,
+     conflict_note,
+     coverage,
++    coverage_block_message,
+     default_form,
+     default_max_minute,
+     describe_settings,
+     drilldown_timeframes,
+     empty_breakdown_note,
+     equity_figure,
+     fmt_pct,
+     grid_at,
+     independent_split,
+     independent_tiles,
+@@ -108,20 +109,21 @@ BREAKDOWN_FORMATS = {
+     "max DD": "$%.2f",
+ }
+ TRADE_FORMATS = {
+     "Mid": "%.2f",
+     "Entry": "%.3f",
+     "Fee/share": "%.4f",
+     "PnL": "$%.2f",
+ }
+ PROXY_FORMATS = {"Disagreement (%)": "%.1f"}
+ SKIP_FORMATS = {SHARE_COLUMN: "%.1f"}
++COVERAGE_FORMATS = {"Share (%)": "%.1f"}
+ 
+ 
+ # settings_hash and stamp only key the cache; _settings is not hashed.
+ @st.cache_data(show_spinner=False, max_entries=32)
+ def cached_run(settings_hash: str, cache_dir: str, stamp: tuple, _settings: BacktestSettings):
+     return run_backtest(_settings, Path(cache_dir))
+ 
+ 
+ # The proxy table depends on the market and range only (stamp just keys the cache), so runs
+ # that differ in other settings share it.
+@@ -517,21 +519,21 @@ def execute_run(settings: BacktestSettings, cache_dir: Path) -> dict | None:
+         log, settings.asset, settings.duration, settings.start_ts, settings.end_ts
+     )
+     return {"settings": settings, "result": result, "proxy": proxy, "split": split, "tried": tried}
+ 
+ 
+ def show_tiles(split: dict) -> None:
+     for column, (title, key) in zip(st.columns(2), TILE_SAMPLES):
+         with column:
+             st.subheader(title)
+             summary = split[key]
+-            slots = [*st.columns(4), *st.columns(3)]
++            slots = [*st.columns(4), *st.columns(4)]
+             for slot, (label, value) in zip(slots, summary_tiles(summary)):
+                 slot.metric(f"{title} {label}", value)
+             st.caption(summary_note(summary))
+     st.caption(HOLDOUT_NOTE)
+ 
+ 
+ def show_approximation(bets: pd.DataFrame) -> None:
+     note = approximation_note(bets)
+     if note:
+         st.info(note)
+@@ -587,37 +589,41 @@ def number_columns(frame: pd.DataFrame, formats: dict[str, str]) -> dict:
+     }
+ 
+ 
+ def show_skips(counts: dict[str, int], signal: str) -> None:
+     st.subheader("Skipped windows")
+     share = coverage(counts)
+     st.caption(
+         f"Coverage: {counts['windows']:,} of the {counts['expected']:,} windows in the range are "
+         f"stored ({fmt_pct(share)}). {counts['missing']:,} are missing and not counted below."
+     )
+-    if share < COVERAGE_WARN_BELOW:
+-        st.warning(
+-            f"Only {fmt_pct(share)} of the range's windows are stored: sync this range first."
+-        )
+     st.caption(
+         f"{counts['signals']} of {counts['windows']} stored windows had a signal. "
+         "Every stored window lands in exactly one row below."
+     )
+     table = skip_table(counts)
+     st.dataframe(table, hide_index=True, column_config=number_columns(table, SKIP_FORMATS))
+     note = conflict_note(counts, signal)
+     if note:
+         st.caption(note)
+     if counts["windows"] == 0:
+         st.caption("No markets are stored for this range. Press Sync data to download them.")
+ 
+ 
++def show_coverage(months: pd.DataFrame) -> None:
++    with st.expander("Data coverage"):
++        view = months.rename(
++            columns={"month": "Month", "expected": "Expected", "stored": "Stored"}
++        ).assign(**{"Share (%)": months["share"] * 100}).drop(columns="share")
++        st.dataframe(view, hide_index=True, column_config=number_columns(view, COVERAGE_FORMATS))
++
++
+ def show_proxy(proxy: pd.DataFrame) -> None:
+     st.subheader("Binance proxy versus Polymarket")
+     st.caption(
+         "Bets are always scored on Polymarket's own resolution. This is how often Binance 1m "
+         "candles would have picked the other side, per resolution regime."
+     )
+     if proxy.empty:
+         st.caption("No complete resolved windows to compare.")
+         return
+     view = proxy_view(proxy)
+@@ -690,37 +696,43 @@ def show_drilldown(ordered: pd.DataFrame, s: BacktestSettings, cache_dir: Path)
+         "so the marker sits at the Binance price known at the decision."
+     )
+     if smt_line_of(bet) is not None:
+         note += " The violet line is the SMT the backtest reacted to, from the longest fired cycle."
+     st.caption(note)
+ 
+ 
+ def show_results(run: dict, current: BacktestSettings | None, cache_dir: Path) -> None:
+     s, result = run["settings"], run["result"]
+     bets = result.bets
++    share = range_share(run["coverage"])
++    if share < COVERAGE_MIN:
++        st.error(
++            f"Partial data: {fmt_pct(share)} coverage — these results do not represent the range."
++        )
+     st.caption(describe_settings(s))
+     if current != s:
+         st.caption("The sidebar differs from this run. Press Run to refresh.")
+ 
+     if bets.empty:
+         st.info("No bets in this range")
+     else:
+         show_tiles(run["split"])
+         show_approximation(bets)
+         show_overlap(bets, result.counts)
+     show_tried(run["tried"])
+ 
+     if not bets.empty:
+         st.subheader("Equity curve")
+         st.plotly_chart(equity_figure(bets, s), width="stretch")
+         show_breakdowns(bets)
+     show_skips(result.counts, s.signal)
++    show_coverage(run["coverage"])
+     show_proxy(run["proxy"])
+     if not bets.empty:
+         ordered = ordered_trades(bets)
+         show_trades(ordered, s)
+         show_drilldown(ordered, s, cache_dir)
+ 
+ 
+ st.set_page_config(page_title="PO3 Polymarket backtest", layout="wide")
+ st.title("PO3 Polymarket backtest")
+ 
+@@ -731,24 +743,33 @@ with st.sidebar:
+     settings, problem = try_settings(form)
+     if problem:
+         st.error(problem)
+     st.caption(
+         "Sync downloads the Polymarket markets and Binance 1m candles of the range into the "
+         "cache. A first sync of a long range can take tens of minutes."
+     )
+     sync_clicked = st.button(
+         "Sync data", key="sync", disabled=form["end_date"] <= form["start_date"]
+     )
++    allow_partial = st.checkbox("Run anyway on partial data", key="allow_partial")
+     run_clicked = st.button("Run", key="run", type="primary", disabled=settings is None)
+     st.caption(f"Cache: {cache_dir.resolve()}")
+ 
+ if sync_clicked and run_sync(form, cache_dir):
+     st.session_state.pop("last_run", None)  # its results predate the synced data
+ if run_clicked and settings is not None:
+-    run = execute_run(settings, cache_dir)
+-    if run is not None:
+-        st.session_state["last_run"] = run
++    months = coverage_by_month(
++        cache_dir, settings.asset, settings.duration, settings.start_ts, settings.end_ts
++    )
++    block = coverage_block_message(range_share(months))
++    if block and not allow_partial:
++        st.session_state.pop("last_run", None)  # an old run must not stand under the error
++        st.error(block)
++    else:
++        run = execute_run(settings, cache_dir)
++        if run is not None:
++            st.session_state["last_run"] = {**run, "coverage": months}
+ 
+ if "last_run" in st.session_state:
+     show_results(st.session_state["last_run"], settings, cache_dir)
+ else:
+     st.info("Set the range in the sidebar and press Run. Press Sync data first to download it.")
+diff --git a/tests/test_ui_model.py b/tests/test_ui_model.py
+index 3b2e4fa..ab17133 100644
+--- a/tests/test_ui_model.py
++++ b/tests/test_ui_model.py
+@@ -28,20 +28,21 @@ from po3bt.ui_model import (
+     DIRECTION_OPTIONS,
+     INDEPENDENT_HEADING,
+     KIND_OPTIONS,
+     MODE_LABELS,
+     RULE_LABELS,
+     SIGNAL_LABELS,
+     SMT_STATE_LABELS,
+     TOUCH_OPTIONS,
+     approximation_note,
+     available_tfs,
++    coverage_block_message,
+     breakdown_view,
+     conflict_note,
+     coverage,
+     describe_settings,
+     drilldown_timeframes,
+     empty_breakdown_note,
+     equity_figure,
+     fmt_money,
+     fmt_p,
+     fmt_pct,
+@@ -120,32 +121,34 @@ def test_fmt_p_floors_tiny_values():
+     assert fmt_p(0.0004) == "<0.001"
+     assert fmt_p(math.nan) == "n/a"
+ 
+ 
+ def test_summary_tiles_lists_the_seven_tiles_of_a_summary(synthetic):
+     _, result, _ = synthetic
+ 
+     tiles = summary_tiles(summary(result.bets))
+ 
+     assert [label for label, _ in tiles] == [
+-        "n", "win rate", "break-even", "p-value", "PnL", "ROI", "max DD"
++        "n", "win rate", "break-even", "p-value", "p (day bootstrap)", "PnL", "ROI", "max DD"
+     ]  # fmt: skip
+     assert dict(tiles)["n"] == "2"
+     assert dict(tiles)["win rate"] == "50.0%"
+ 
+ 
+ def test_summary_tiles_of_no_bets_are_nan_safe(synthetic):
+     _, result, _ = synthetic
+ 
+     tiles = summary_tiles(summary(result.bets.iloc[0:0]))
+ 
+-    assert [value for _, value in tiles] == ["0", "n/a", "n/a", "n/a", "$0.00", "n/a", "$0.00"]
++    assert [value for _, value in tiles] == [
++        "0", "n/a", "n/a", "n/a", "n/a", "$0.00", "n/a", "$0.00"
++    ]  # fmt: skip
+ 
+ 
+ def test_summary_note_describes_the_sample_or_says_there_is_none(synthetic):
+     _, result, _ = synthetic
+ 
+     with_bets = summary_note(summary(result.bets))
+     without = summary_note(summary(result.bets.iloc[0:0]))
+ 
+     assert with_bets.startswith("1 win of 2 bets")
+     assert "95% CI" in with_bets
+@@ -891,10 +894,22 @@ def test_trade_figure_without_a_grid_still_shows_the_candles(synthetic):
+     _, result, tmp_path = synthetic
+     bet = ordered_trades(result.bets).iloc[1]
+     view = view_of(candles_around(tmp_path, LOSS_T0), LOSS_T0)
+ 
+     figure = trade_figure(bet, view, None, "5m", "5m")
+ 
+     assert [trace.type for trace in figure.data].count("candlestick") == 1
+     (entry,) = [trace for trace in figure.data if trace.type == "scatter"]
+     assert entry.text[0] == "Down @ 0.505"
+     assert not [shape for shape in figure.layout.shapes if shape.yref == "y"]
++
++
++def test_coverage_block_message_is_none_at_or_above_the_minimum():
++    assert coverage_block_message(0.95) is None
++    assert coverage_block_message(1.0) is None
++
++
++def test_coverage_block_message_names_the_share_below_the_minimum():
++    assert coverage_block_message(0.5) == (
++        "Only 50.0% of the range's windows are synced (minimum 95%). "
++        "Press Sync data, or tick 'Run anyway on partial data'."
++    )
+diff --git a/tests/test_app.py b/tests/test_app.py
+index 2cc56e4..5def4ae 100644
+--- a/tests/test_app.py
++++ b/tests/test_app.py
+@@ -346,20 +346,25 @@ def widget(elements, label: str):
+     matches = [element for element in elements if element.label == label]
+     assert len(matches) == 1, f"{label!r}: {[element.label for element in elements]}"
+     return matches[0]
+ 
+ 
+ def texts(elements) -> list[str]:
+     return [element.value for element in elements]
+ 
+ 
+ def run_button(at: AppTest):
++    at.sidebar.checkbox(key="allow_partial").set_value(True)
++    return at.sidebar.button(key="run")
++
++
++def strict_run_button(at: AppTest):
+     return at.sidebar.button(key="run")
+ 
+ 
+ def fixture_form(cache_dir: Path, correlates: bool = False, **changes) -> BacktestSettings:
+     """The synthetic cache's settings widened to the whole fixture day, as the sidebar sets them.
+ 
+     The form does not carry a fill yet, so the app prices by the default, next_quote.
+     """
+     fixture = build_synthetic_cache(cache_dir, correlates=correlates)
+     return replace(
+@@ -377,20 +382,25 @@ def set_fixture_range(at: AppTest, holdout_pct: int = 30) -> AppTest:
+     )
+     widget(at.sidebar.selectbox, "PO3 number").select(81)
+     widget(at.sidebar.slider, "Holdout (% of the range)").set_value(holdout_pct)
+     return at
+ 
+ 
+ def metrics(at: AppTest) -> dict[str, str]:
+     return {metric.label: metric.value for metric in at.metric}
+ 
+ 
++def real_errors(at: AppTest) -> list[str]:
++    # the errors of the page, without the partial-data banner of the 4-of-12 synthetic cache
++    return [text for text in texts(at.error) if not text.startswith("Partial data")]
++
++
+ def main_notes(at: AppTest) -> list[str]:
+     # the warnings and subheaders of the main area, top to bottom
+     return [node.value for node in at.main if node.type in ("warning", "subheader")]
+ 
+ 
+ def test_app_start_asks_for_a_run_and_has_no_exception(monkeypatch, tmp_path):
+     page_titles = []
+     set_page_config = st.set_page_config
+ 
+     def spy(*args, **kwargs):
+@@ -477,21 +487,21 @@ def test_app_run_without_any_synced_data_says_no_bets(monkeypatch, tmp_path):
+ def test_app_run_counts_the_configurations_tried_and_logs_every_run(monkeypatch, tmp_path):
+     settings = fixture_form(tmp_path)
+     at = open_app(monkeypatch, tmp_path)
+     set_fixture_range(at)
+ 
+     run_button(at).click().run()
+     run_button(at).click().run()
+ 
+     assert not at.exception
+     assert "configurations tried on overlapping data: 1" in texts(at.info)
+-    assert not at.error
++    assert not real_errors(at)
+     log = run_log(tmp_path).read_text(encoding="utf-8").splitlines()
+     assert [json.loads(line)["hash"] for line in log] == [settings.settings_hash()] * 2
+     assert not (tmp_path / "runs").exists()  # the run log is no longer kept in the cache
+ 
+ 
+ @pytest.mark.parametrize("earlier, red", [(19, False), (20, True), (40, True)])
+ def test_app_run_shows_a_red_banner_only_after_more_than_twenty_configurations(
+     monkeypatch, tmp_path, earlier, red
+ ):
+     settings = fixture_form(tmp_path)
+@@ -564,21 +574,21 @@ def use_daily_candles_for_today(cache_dir: Path, monkeypatch, today: datetime) -
+ def test_app_run_on_a_range_ending_at_todays_midnight_needs_no_network(monkeypatch, tmp_path):
+     build_synthetic_cache(tmp_path)
+     today = datetime(2025, 1, 4, 10, 0, tzinfo=timezone.utc)
+     network_calls = use_daily_candles_for_today(tmp_path, monkeypatch, today)
+     at = open_app(monkeypatch, tmp_path)
+     set_fixture_range(at)
+ 
+     run_button(at).click().run()
+ 
+     assert not at.exception
+-    assert texts(at.error) == []
++    assert real_errors(at) == []
+     assert metrics(at)["In-sample n"] == "3"
+     assert "Holdout win rate" in metrics(at)
+     assert len(at.get("plotly_chart")) == 2
+     assert network_calls == []
+     log = run_log(tmp_path).read_text(encoding="utf-8").splitlines()
+     assert len(log) == 1
+ 
+ 
+ def test_app_loads_candles_for_the_proxy_only_up_to_the_last_window_and_once_per_range(
+     monkeypatch, tmp_path
+@@ -655,21 +665,21 @@ def test_app_run_counts_configurations_on_overlapping_ranges_but_not_disjoint_on
+         runlog.append(run_log(tmp_path), disjoint, {})
+     for stake in range(40, 43):
+         overlapping = replace(settings, stake=float(stake), end_ts=next_day[1], holdout_frac=0.5)
+         runlog.append(run_log(tmp_path), overlapping, {})
+     at = open_app(monkeypatch, tmp_path)
+     set_fixture_range(at)
+ 
+     run_button(at).click().run()
+ 
+     assert "configurations tried on overlapping data: 4" in texts(at.info)
+-    assert not at.error
++    assert not real_errors(at)
+ 
+ 
+ def test_app_run_keeps_counting_after_the_range_moves_by_a_day(monkeypatch, tmp_path):
+     settings = fixture_form(tmp_path)
+     for stake in range(11, 36):
+         day_earlier = replace(
+             settings,
+             stake=float(stake),
+             start_ts=settings.start_ts - 86400,
+             end_ts=settings.end_ts - 86400 + 3600,
+@@ -708,34 +718,63 @@ def test_app_run_shows_the_coverage_of_the_range_and_warns_when_it_is_low(monkey
+     at = open_app(monkeypatch, tmp_path)
+     set_fixture_range(at)
+ 
+     run_button(at).click().run()
+ 
+     assert not at.exception
+     captions = texts(at.caption)
+     assert any("4 of the 288 windows in the range are stored (1.4%)" in t for t in captions)
+     assert any("284 are missing" in text for text in captions)
+     assert any("Every stored window lands in exactly one row" in text for text in captions)
+-    assert any("sync this range first" in text for text in texts(at.warning))
++    assert any("Partial data: 1.4% coverage" in text for text in texts(at.error))
++
++
++def test_app_blocks_a_run_on_partial_data_unless_allowed(monkeypatch, tmp_path):
++    build_synthetic_cache(tmp_path)
++    at = open_app(monkeypatch, tmp_path)
++    set_fixture_range(at)
++
++    strict_run_button(at).click().run()
++
++    assert not at.exception
++    assert any("Only 1.4% of the range's windows are synced" in t for t in texts(at.error))
++    assert not at.metric
++    assert not [e for e in at.main if e.type == "expander"]
++
++
++def test_app_run_anyway_on_partial_data_shows_the_results_and_the_banner(monkeypatch, tmp_path):
++    build_synthetic_cache(tmp_path)
++    at = open_app(monkeypatch, tmp_path)
++    set_fixture_range(at)
++
++    run_button(at).click().run()
++
++    assert not at.exception
++    assert at.metric
++    assert texts(at.error)[0].startswith("Partial data: 1.4% coverage")
++    expanders = [e for e in at.main if e.type == "expander"]
++    assert [e.label for e in expanders] == ["Data coverage"]
++    months = expanders[0].dataframe[0].value
++    assert (months["Expected"].sum(), months["Stored"].sum()) == (288, 4)
+ 
+ 
+ def test_app_run_offers_one_breakdown_tab_per_dimension(monkeypatch, tmp_path):
+     build_synthetic_cache(tmp_path)
+     at = open_app(monkeypatch, tmp_path)
+     set_fixture_range(at)
+ 
+     run_button(at).click().run()
+ 
+     labels = [tab.label for tab in at.tabs]
+     assert labels == [
+         "Timeframes", "Level kind", "Session", "Hour (NY)", "Weekday (NY)",
+-        "Regime", "Fee regime", "Entry price", "Signal", "SMT cycle",
++        "Regime", "Fee regime", "Entry price", "Signal", "SMT cycle", "Month",
+     ]  # fmt: skip
+     assert any("about 1 in 20" in text for text in texts(at.caption))
+ 
+ 
+ def test_app_run_draws_the_equity_curve_and_the_trade_drilldown(monkeypatch, tmp_path):
+     build_synthetic_cache(tmp_path)
+     at = open_app(monkeypatch, tmp_path)
+     set_fixture_range(at)
+ 
+     run_button(at).click().run()

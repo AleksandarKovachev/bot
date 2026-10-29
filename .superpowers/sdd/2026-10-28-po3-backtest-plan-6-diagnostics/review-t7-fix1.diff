@@ -1,0 +1,1128 @@
+# Review package: snapshot t7-fix1-base..t7-fix1-head
+
+## Stat
+ src/po3bt/ui_model.py | 23 +++++++++++++++++++++++
+ 1 file changed, 23 insertions(+)
+ app/backtest_page.py | 84 ++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++------------------------
+ 1 file changed, 60 insertions(+), 24 deletions(-)
+ README.md | 34 ++++++++++++++++++++++------------
+ 1 file changed, 22 insertions(+), 12 deletions(-)
+ src/po3bt/stats/run_report.py | 5 ++++-
+ 1 file changed, 4 insertions(+), 1 deletion(-)
+ tests/test_ui_model.py | 59 +++++++++++++++++++++++++++++++++++++++++++++++++++++++++++
+ 1 file changed, 59 insertions(+)
+ tests/test_app.py | 129 ++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++-----------
+ 1 file changed, 118 insertions(+), 11 deletions(-)
+ tests/search/test_finder_page.py | 10 ++++++++++
+ 1 file changed, 10 insertions(+)
+ tests/stats/test_run_report.py | 7 +++++++
+ 1 file changed, 7 insertions(+)
+
+## Diff
+diff --git a/src/po3bt/ui_model.py b/src/po3bt/ui_model.py
+index 9a1fc91..91d7f19 100644
+--- a/src/po3bt/ui_model.py
++++ b/src/po3bt/ui_model.py
+@@ -507,23 +507,39 @@ def describe_settings(s: BacktestSettings) -> str:
+     ]
+     filters = []
+     if s.sessions is not None:
+         filters.append("sessions " + ", ".join(sorted(s.sessions)))
+     if s.hours is not None:
+         filters.append("hours " + ", ".join(str(hour) for hour in sorted(s.hours)))
+     if s.weekdays is not None:
+         filters.append("weekdays " + ", ".join(WEEKDAY_NAMES[day] for day in sorted(s.weekdays)))
+     if filters:
+         parts.append("filters: " + ", ".join(filters))
++    gates = _gate_parts(s)
++    if gates:
++        parts.append("gates: " + ", ".join(gates))
+     return " | ".join(parts)
+ 
+ 
++def _gate_parts(s: BacktestSettings) -> list[str]:
++    gates = []
++    if s.trend_filter != "off":
++        gates.append(f"trend {s.trend_filter}")
++    if s.vol_filter != "off":
++        gates.append(f"volatility {s.vol_filter}")
++    if s.min_strength > 0:
++        gates.append(f"min strength {s.min_strength:g}")
++    if s.first_touch_only:
++        gates.append("first touch only")
++    return gates
++
++
+ def _mid_parts(s: BacktestSettings) -> list[str]:
+     rule = f"at least {s.rule_n}" if s.rule == "atleast" else s.rule
+     kinds = "+".join(kind for kind in KIND_OPTIONS if kind in s.mid.kinds) or "no levels"
+     po3 = f"PO3 {s.po3}" + (f" (DR width {s.dr_width})" if s.po3 == "Auto" else "")
+     return [
+         f"timeframes {'+'.join(s.tfs)} ({rule})",
+         f"{s.mid.direction} on {s.mid.touch} touch, close {s.mid.close_rule}, levels {kinds}",
+         po3,
+     ]
+ 
+@@ -770,20 +786,27 @@ def breakdown_view(table: pd.DataFrame, by: str) -> pd.DataFrame:
+             "win rate (%)": table["win_rate"] * 100,
+             "break-even (%)": table["break_even"] * 100,
+             "p-value": table["p_value"],
+             "PnL": table["pnl"],
+             "ROI (%)": table["roi"] * 100,
+             "max DD": table["max_drawdown"],
+         }
+     )
+ 
+ 
++def in_sample_bets(bets: pd.DataFrame) -> pd.DataFrame:
++    """The bets before the holdout; all of them when the frame has no holdout column."""
++    if "holdout" not in bets:
++        return bets
++    return bets[~bets["holdout"].astype(bool)]
++
++
+ def accuracy_tiles(values: dict) -> list[tuple[str, str]]:
+     """Label and text of the accuracy tiles: the hit rate against 0.5 and against the price."""
+     low, high = values["excess_ci_low"], values["excess_ci_high"]
+     return [
+         ("n", str(values["n"])),
+         ("hit rate", fmt_pct(values["hit_rate"])),
+         ("p vs 0.5", fmt_p(values["p_vs_half"])),
+         ("excess over price", _fmt_pp(values["excess"])),
+         ("excess 95% CI", f"{_fmt_pp(low)} to {_fmt_pp(high)}"),
+     ]
+diff --git a/app/backtest_page.py b/app/backtest_page.py
+index bf0866a..a90e6ea 100644
+--- a/app/backtest_page.py
++++ b/app/backtest_page.py
+@@ -1,37 +1,39 @@
+ """Backtest PO3 and SMT signals on Polymarket Up/Down markets: settings left, results right."""
+ 
+ import math
+ import secrets
++import zipfile
+ from datetime import datetime, timezone
+ from pathlib import Path
+ 
+ import pandas as pd
+ import requests
+ import streamlit as st
++from pyarrow import ArrowInvalid
+ 
+ from po3bt import jobs, presets
+ from po3bt.data import sync as data_sync
+ from po3bt.data.bars import TF_SECONDS
+ from po3bt.data.binance import load_1m
+ from po3bt.data.coverage import coverage_by_month, range_share
+ from po3bt.data.polymarket import WINDOW_S
+ from po3bt.data.store import data_stamp, load_markets
+ from po3bt.indicator.cycles import CYCLES
+ from po3bt.indicator.po3 import DR_WIDTH
+ from po3bt.indicator.smt import CORRELATES
+ from po3bt.settings import BacktestSettings, settings_from_dict
+ from po3bt.sim.backtest import SYMBOLS, WARMUP_BARS, run_backtest
+ from po3bt.stats import runlog
+ from po3bt.stats.diagnostics import accuracy, condition_table, horizon_table
+ from po3bt.stats.features import add_features
+-from po3bt.stats.health import health_checks
++from po3bt.stats.health import LEVELS, Check, health_checks
+ from po3bt.stats.metrics import breakdown, split_summary
+ from po3bt.stats.proxy import proxy_disagreement
+ from po3bt.stats.run_report import default_reports_dir, write_run_report
+ from po3bt.ui_model import (
+     A_SIGNALS,
+     ASSETS,
+     BASELINE_LABELS,
+     BASELINE_FORM_KEYS,
+     BASELINES_WITH_N,
+     BREAKDOWN_TABS,
+@@ -72,20 +74,21 @@ from po3bt.ui_model import (
+     default_max_minute,
+     describe_settings,
+     drilldown_timeframes,
+     empty_breakdown_note,
+     equity_figure,
+     fill_note,
+     fmt_pct,
+     form_from_settings,
+     grid_at,
+     horizon_view,
++    in_sample_bets,
+     independent_split,
+     independent_tiles,
+     job_fraction,
+     job_line,
+     ordered_jobs,
+     ordered_trades,
+     overlap_note,
+     partial_data_banner,
+     proxy_view,
+     settings_from_form,
+@@ -138,31 +141,37 @@ BREAKDOWN_FORMATS = {
+ }
+ TRADE_FORMATS = {
+     "Mid": "%.2f",
+     "Entry": "%.3f",
+     "Fee/share": "%.4f",
+     "PnL": "$%.2f",
+ }
+ PROXY_FORMATS = {"Disagreement (%)": "%.1f"}
+ SKIP_FORMATS = {SHARE_COLUMN: "%.1f"}
+ COVERAGE_FORMATS = {"Share (%)": "%.1f"}
++# what the features and the diagnostics may fail with: the network, a damaged candle file,
++# a parquet that cannot be read, a table that cannot be built
++ANALYSIS_ERRORS = (requests.RequestException, zipfile.BadZipFile, OSError, ArrowInvalid, ValueError)
++IN_SAMPLE_LABEL = "In-sample (before the holdout)"
+ CONDITIONS_FORMATS = {
+     "Hit rate (%)": "%.1f",
+     "Excess (pp)": "%.2f",
+     "p vs rest": "%.4f",
+     "q": "%.4f",
+ }
+ HORIZON_FORMATS = {"Hit rate (%)": "%.1f"}
+ DIAGNOSTICS_NOTE = (
+-    "A hit rate above 50% means the signal knows the direction; the excess over the market "
+-    "price is the edge before fees. A group that stands out (Benjamini-Hochberg q below 0.10, "
+-    "at least 100 bets) is worth a gate, not proof: test it on the holdout."
++    "Diagnostics use the in-sample part of the run only (before the holdout). A hit rate above "
++    "50% means the signal knows the direction; the excess over the market price is the edge "
++    "before fees. A group that stands out (Benjamini-Hochberg q below 0.10, at least 100 bets) "
++    "is worth a gate, not proof: add the gate, run again, and let the holdout judge the "
++    "gated strategy."
+ )
+ HORIZON_NOTE = (
+     "Hit rate of the bet's direction against the market k - 1 windows later (k = 1 is the "
+     "bet's own window). A rate that stays above 50% at k = 2 or 3 means the signal reads a "
+     "move that lasts."
+ )
+ 
+ 
+ # settings_hash and stamp only key the cache; _settings is not hashed.
+ @st.cache_data(show_spinner=False, max_entries=32)
+@@ -333,21 +342,24 @@ def gate_controls(defaults: dict, signal: str) -> dict:
+             value=defaults["min_strength"],
+             step=0.05,
+             format="%.2f",
+             key="min_strength",
+             help="Drop mid reactions weaker than this (A signals only). 0: no minimum.",
+         )
+         form["first_touch_only"] = st.checkbox(
+             "First touch only",
+             value=defaults["first_touch_only"],
+             key="first_touch_only",
+-            help="Keep only the first signal on a level and side within 3 windows (A signals only).",
++            help=(
++                "Keep only the first signal on a level and side within 3 windows "
++                "(A signals only)."
++            ),
+         )
+     return form
+ 
+ 
+ def mid_controls(defaults: dict, signal: str, duration: str, mode: str) -> dict:
+     if signal in ("smt", "baseline"):
+         return {key: defaults[key] for key in MID_FORM_KEYS}
+     form = {}
+ 
+     st.subheader("Indicator timeframes")
+@@ -924,71 +936,88 @@ def cached_features(
+     settings_hash: str, cache_dir: str, stamp: tuple, _settings: BacktestSettings, _bets
+ ) -> pd.DataFrame:
+     return add_features(_bets, _settings, Path(cache_dir))
+ 
+ 
+ @st.cache_data(show_spinner=False, max_entries=32)
+ def cached_tables(
+     settings_hash: str, cache_dir: str, stamp: tuple, with_features: bool,
+     _settings: BacktestSettings, _bets,
+ ) -> dict:  # fmt: skip
++    bets = in_sample_bets(_bets)  # the holdout never helps pick a group to gate
+     markets = load_markets(Path(cache_dir), _settings.asset, _settings.duration)
+     return {
+-        "accuracy": accuracy(_bets),
+-        "conditions": condition_table(_bets),
+-        "horizon": horizon_table(_bets, markets, WINDOW_S[_settings.duration]),
++        "accuracy": accuracy(bets),
++        "conditions": condition_table(bets),
++        "horizon": horizon_table(bets, markets, WINDOW_S[_settings.duration]),
+     }
+ 
+ 
+ def analyse(settings: BacktestSettings, result, cache_dir: Path, stamp: tuple) -> dict:
+-    """The bets with their features, and the diagnostics tables of them.
++    """The bets with their features, and the diagnostics tables of the in-sample bets.
+ 
+-    Without the candles for the features (offline, say) the run goes on with the bets as they
+-    are, and "problem" says why the volatility and trend conditions are missing.
++    When the candles for the features cannot be loaded (offline, a damaged file) the run goes
++    on with the bets as they are, and "problem" says why the volatility and trend conditions
++    are missing. When the tables themselves fail they are None.
+     """
+     digest, folder = settings.settings_hash(), str(cache_dir)
+     problem = None
+     try:
+         bets = cached_features(digest, folder, stamp, settings, result.bets)
+-    except requests.RequestException as error:
+-        bets, problem = result.bets, str(error)
+-    tables = cached_tables(digest, folder, stamp, problem is None, settings, bets)
++    except ANALYSIS_ERRORS as error:
++        bets, problem = result.bets, f"{type(error).__name__}: {error}"
++    try:
++        tables = cached_tables(digest, folder, stamp, problem is None, settings, bets)
++    except ANALYSIS_ERRORS as error:
++        problem = f"{type(error).__name__}: {error}"
++        tables = {"accuracy": None, "conditions": None, "horizon": None}
+     return {"bets": bets, "problem": problem, **tables}
+ 
+ 
++def with_features_check(checks: list[Check], problem: str | None) -> list[Check]:
++    if problem is None:
++        return checks
++    unavailable = Check("warning", "features_unavailable", f"features unavailable: {problem}")
++    return sorted([*checks, unavailable], key=lambda check: LEVELS.index(check.level))
++
++
+ def execute_run(settings: BacktestSettings, cache_dir: Path, months: pd.DataFrame) -> dict | None:
+     try:
+         stamp = data_stamp(cache_dir, settings.asset, settings.duration)
+         with st.spinner("Running the backtest..."):
+             result = cached_run(settings.settings_hash(), str(cache_dir), stamp, settings)
+             proxy = cached_proxy(
+                 settings.asset,
+                 settings.duration,
+                 settings.start_ts,
+                 settings.end_ts,
+                 str(cache_dir),
+                 stamp,
+             )
+             analysis = analyse(settings, result, cache_dir, stamp)
+     except requests.RequestException as error:
+         st.error(f"Could not load candles: {error}. Press Sync data or check the connection.")
+         return None
+     split = split_summary(result.bets)
+-    flagged = int(analysis["conditions"]["flagged"].sum())
+-    checks = health_checks(analysis["bets"], result.counts, settings, months, split, flagged)
++    conditions = analysis["conditions"]
++    flagged = 0 if conditions is None else int(conditions["flagged"].sum())
++    checks = with_features_check(
++        health_checks(analysis["bets"], result.counts, settings, months, split, flagged),
++        analysis["problem"],
++    )
+     try:
+         report = write_run_report(
+             default_reports_dir(), settings, result, split, checks,
+             analysis["accuracy"], analysis["conditions"], analysis["horizon"], months,
+         )  # fmt: skip
+     except OSError as error:
+-        st.error(f"Could not write the run report: {error}")
++        st.warning(f"Could not write the run report: {error}")
+         report = None
+     log = runlog.default_path()
+     runlog.append(log, settings, split, report_path=None if report is None else str(report))
+     tried = runlog.count_tried(
+         log, settings.asset, settings.duration, settings.start_ts, settings.end_ts
+     )
+     return {
+         "settings": settings, "result": result, "proxy": proxy, "split": split, "tried": tried,
+         "analysis": analysis, "checks": checks, "report": report,
+     }  # fmt: skip
+@@ -1194,66 +1223,71 @@ def show_report_link(report: Path | None) -> None:
+         return
+     st.download_button(
+         "Download report", data, file_name=report.name, mime="text/markdown", on_click="ignore"
+     )
+ 
+ 
+ def show_diagnostics(analysis: dict) -> None:
+     st.caption(DIAGNOSTICS_NOTE)
+     if analysis["problem"]:
+         st.warning(
+-            "The volatility and trend conditions are missing: the candles before the run could "
+-            f"not be loaded ({analysis['problem']}). Press Sync data or check the connection."
++            "Some diagnostics are missing: the features could not be built or the tables "
++            f"failed ({analysis['problem']}). Press Sync data or check the connection."
+         )
+     values = analysis["accuracy"]
++    if values is None:
++        return
++    st.caption(IN_SAMPLE_LABEL)
+     if values["n"] == 0:
+         st.info(NO_BETS_NOTE)
+         return
+     st.subheader("Accuracy")
+     for slot, (label, value) in zip(st.columns(5), accuracy_tiles(values)):
+         slot.metric(f"Accuracy {label}", value)
+     st.subheader("Conditions")
+     conditions = conditions_view(analysis["conditions"])
+     st.dataframe(
+         conditions, hide_index=True, column_config=number_columns(conditions, CONDITIONS_FORMATS)
+     )
+     st.subheader("Horizon")
+     st.caption(HORIZON_NOTE)
+     horizon = horizon_view(analysis["horizon"])
+     st.dataframe(horizon, hide_index=True, column_config=number_columns(horizon, HORIZON_FORMATS))
+ 
+ 
+ def show_results(run: dict, current: BacktestSettings | None, cache_dir: Path) -> None:
+     s = run["settings"]
+     show_health(run["checks"])
++    codes = {check.code for check in run["checks"]}
+     banner = partial_data_banner(range_share(run["coverage"]))
+-    if banner:
++    if banner and "coverage" not in codes:  # Health already says so
+         st.error(banner)
+     show_report_link(run["report"])
+     st.caption(describe_settings(s))
+     if current != s:
+         st.caption("The sidebar differs from this run. Press Run to refresh.")
+     results_tab, diagnostics_tab = st.tabs(["Results", "Diagnostics"])
+     with results_tab:
+-        show_run_results(run, s, cache_dir)
++        show_run_results(run, s, cache_dir, codes)
+     with diagnostics_tab:
+         show_diagnostics(run["analysis"])
+ 
+ 
+-def show_run_results(run: dict, s: BacktestSettings, cache_dir: Path) -> None:
++def show_run_results(run: dict, s: BacktestSettings, cache_dir: Path, codes: set) -> None:
+     result = run["result"]
+     bets = result.bets
+     if bets.empty:
+         st.info("No bets in this range")
+     else:
+         show_tiles(run["split"])
+-        show_fill_note(bets, s.fill)
++        if "last_quote" not in codes:  # Health already says so
++            show_fill_note(bets, s.fill)
+         show_overlap(bets, result.counts)
+         if s.fill != "trades" and st.button("Sync real trades for these bets", key="sync_trades"):
+             run_sync_trades(s, bets, cache_dir)
+     show_tried(run["tried"])
+ 
+     if not bets.empty:
+         st.subheader("Equity curve")
+         st.plotly_chart(equity_figure(bets, s), width="stretch")
+         show_breakdowns(bets)
+     show_skips(result.counts, s.signal)
+@@ -1277,21 +1311,23 @@ with st.sidebar:
+     by_name = preset_picker(strategies_dir)
+     preset_slot = st.container()
+     form = sidebar_form(default_form(today))
+     settings, problem = try_settings(form)
+     if problem:
+         st.error(problem)
+     with preset_slot:
+         preset_actions(strategies_dir, by_name, settings)
+     st.caption(
+         "Sync downloads the Polymarket markets and Binance 1m candles of the range into the "
+-        "cache. A first sync of a long range can take tens of minutes."
++        "cache. A first sync of a long range can take tens of minutes. A Run may also "
++        "download up to about 7, 21 or 85 days of 1m candles before the range (5m, 15m, 1h) "
++        "for the diagnostics, once."
+     )
+     sync_clicked = st.button(
+         "Sync data", key="sync", disabled=form["end_date"] <= form["start_date"]
+     )
+     allow_partial = st.checkbox("Run anyway on partial data", key="allow_partial")
+     run_clicked = st.button("Run", key="run", type="primary", disabled=settings is None)
+     st.caption(f"Cache: {cache_dir.resolve()}")
+     with st.expander("Jobs"):
+         jobs_panel()
+ 
+diff --git a/README.md b/README.md
+index 8b851ab..13e8fa4 100644
+--- a/README.md
++++ b/README.md
+@@ -7,21 +7,23 @@ Requires Python 3.12 and [uv](https://docs.astral.sh/uv/).
+ From a fresh clone:
+ 
+ ```
+ uv sync
+ uv run pytest
+ uv run streamlit run app/streamlit_app.py
+ ```
+ 
+ ## Sync, then run
+ 
+-A backtest reads only the local cache, so download a range before you run it.
++A backtest reads the local cache, so download a range before you run it. A Run can still
++download a little more: the diagnostics features need candles from before the range (see
++Diagnostics and how to read them).
+ 
+ 1. Sync the Polymarket markets and prices and the Binance 1m candles of the range:
+ 
+    ```
+    uv run python -m po3bt.data.sync --asset btc --duration 5m --start 2026-10-14 --end 2026-10-21
+    ```
+ 
+    `--asset` is btc, eth, sol, xrp or doge and `--duration` is 5m, 15m or 1h; both take several
+    values (`--asset btc eth --duration 5m 15m`). The dates are UTC days, and
+    `--end` is exclusive. The Sync data button in the app does the same for the sidebar range.
+@@ -185,37 +187,45 @@ filter" in the skipped windows. Every gate is off by default.
+ 
+ Trend and Volatility work with every signal. Min strength and First touch only work on the
+ signals that read the mid reaction (Mid reaction and Confluence): the sidebar hides them for
+ the others, and a hidden gate reads as off.
+ 
+ Every gate you try is one more configuration, so a gated result needs the holdout and the
+ "configurations tried" count even more.
+ 
+ ## Diagnostics and how to read them
+ 
+-A run's results page has a Diagnostics tab, built from the bets of the run (all samples).
++A run's results page has a Diagnostics tab. It is built from the in-sample bets only, the
++ones before the holdout, and labelled so: the holdout must not help choose what to look at.
++The report's Accuracy, Conditions and Horizon sections come from the same bets.
++
++The volatility and trend conditions read candles from before the range: about 7, 21 or 85
++days of 1m candles before the first bet for 5m, 15m and 1h markets. A Run downloads them
++when they are not cached yet. It is a one-off: complete months are cached for good. If they
++cannot be loaded, the run goes on without those two conditions, and the Health panel and the
++report say "features unavailable" with the reason.
+ 
+ - **Accuracy**: the hit rate, `p vs 0.5` (two-sided binomial test of the hits against a coin
+   flip), the **excess over price** (the hit rate minus the mean entry price, before fees) and
+   its 95% interval (the day-block bootstrap of the bets with the fee set to 0).
+   - A hit rate above 0.5 means the signal carries information about the direction.
+   - It is not yet an edge: the market price already knows part of it. The excess over the
+     price is the edge before fees, and it must be positive with the interval clear of zero,
+     and then survive the fees, before the signal can pay.
+ - **Conditions**: the hit rate and excess of every group of a condition (volatility bucket,
+   trend relative to the bet, strength bucket, first touch, session, hour, weekday, level
+   kind, timeframes, regime), tested against the hit rate of the other groups of the same
+   condition. The p-values are corrected over all rows (Benjamini-Hochberg, `q`). A group
+   **stands out** when q < 0.10 and it has at least 100 bets. Flagged rows come first.
+   - A flagged group is worth a gate, not proof. With dozens of groups a few will stand out
+     by chance, and you chose which to look at after seeing the data. Gate it, run again, and
+-    judge it on the holdout.
++    let the holdout judge the gated strategy: it never saw the choice.
+ - **Horizon**: the hit rate of the bet's direction against the market k - 1 windows later
+   (k = 1 is the bet's own window). A hit rate that fades to 0.5 by k = 2 is a signal that
+   reads a move the market has priced in by the next window; one that stays above 0.5 reads
+   something that lasts.
+ 
+ ## Health checks
+ 
+ Above the results, the Health panel lists what is wrong or worth knowing about the run,
+ errors first, then warnings, then notes. An empty panel says no problems were found. The same
+ list is in the run's report.
+@@ -237,21 +247,21 @@ list is in the run's report.
+ | `fee_unknown` | warning | Windows were skipped for want of a usable fee schedule. |
+ | `unresolved` | note | Windows are not resolved yet. |
+ | `worth_a_gate` | note | Condition groups stand out in Diagnostics. |
+ 
+ ## Reports
+ 
+ Every Run writes a Markdown report next to the run log: the settings and their hash, the
+ summary of each sample, the health checks, the accuracy, the conditions that stand out, the
+ horizon, breakdowns by session, level kind and month, and the coverage. The results page shows
+ the report's path and a Download report button. Reports are in `runs/reports`
+-(`PO3BT_REPORTS`) as `<UTC time>-<asset>-<duration>-<settings hash>.md`, and the run log line
++(`PO3BT_REPORTS`) as `<UTC time>-<asset>-<duration>-<first 8 characters of the settings hash>.md`, and the run log line
+ of the run (`PO3BT_RUNLOG`) names its report. Reports are for comparing runs; the log is for
+ counting them.
+ 
+ A strategy finder run writes its own `report.md` into its run folder (see below).
+ 
+ ## Strategy finder
+ 
+ The Strategy finder page searches many configurations on a range and tells you whether any
+ of them has an edge you should believe. Most of the time the answer is that none does.
+ 
+@@ -284,35 +294,35 @@ at or before the holdout's start, so a backtest of them cannot show it. Each rev
+ "Holdout revealed N times on this range or an overlapping one". From the second reveal on it
+ warns that the holdout is no longer clean: you have looked at it before, perhaps tuned
+ against it, so its answer counts for less. Pick the range and the holdout once, and reveal
+ once.
+ 
+ **How to read the verdict.** The banner at the top is one of:
+ 
+ - **No proven edge** (red), with the checks that failed. This is the expected answer for most
+   ranges, and it is a result, not a failure: the market is hard to beat and a search over
+   hundreds of configurations finds lucky ones that do not last.
+-- **Passed pre-holdout checks, reveal the holdout to confirm** (yellow).
++- **Passed pre-holdout checks — reveal the holdout to confirm.** (yellow).
+ - **Tradeable candidate** (green): it passed everything, including the holdout.
+ 
+ The checks are: the walk-forward edge is above 0; its day-bootstrap p-value is below 0.05; at
+ least 200 walk-forward bets; no baseline made more money; the recommendation still has an
+ edge at +1 cent per share (a fill one cent worse); it is positive in at least 60% of the
+ folds; and, once revealed, the holdout edge is above 0. Read the leaderboard's `p (Holm)`
+ too, which corrects the p-value for all the configurations looked at. Pick stability, the
+ share of folds that chose the recommendation, says how settled the choice was.
+ 
+-**Profiles.** The Profile select (Conservative, Balanced, Aggressive) changes how a pick is
++**Profiles.** The Profile select (`conservative`, `balanced`, `aggressive`) changes how a pick is
+ selected and nothing about the verdict: the checks above are the same for every profile.
+-Conservative ranks by a stricter lower bound of the win rate against the break-even (z =
+-2.33), needs twice the bets per fold, and searches only tight price caps (0.55, 0.52). Balanced
+-uses z = 1.65 and the caps 0.99, 0.60, 0.55 and 0.52. Aggressive ranks by training PnL among
++`conservative` ranks by a stricter lower bound of the win rate against the break-even (z =
++2.33), needs twice the bets per fold, and searches only tight price caps (0.55, 0.52). `balanced`
++uses z = 1.65 and the caps 0.99, 0.60, 0.55 and 0.52. `aggressive` ranks by training PnL among
+ candidates whose lower bound (z = 1.0) beats the break-even, and searches the caps 0.99 and
+ 0.60. The profile is written into the run's spec and shown in its report.
+ 
+ **Sync the whole range first.** The finder refuses a range with under 95% of its windows
+ synced, and the SMT signals need the Binance candles of the correlates. Sync the
+ asset for every duration and the whole range before you start, for example:
+ 
+ ```
+ uv run python -m po3bt.data.sync --asset btc eth --duration 5m 15m --start 2026-01-01 --end 2026-10-01
+ ```
+@@ -326,23 +336,23 @@ bets are written to a cache under `runs/search/cache` (`PO3BT_RUNS`) as soon as
+ backtested, and the cache is shared by the finder runs of the same data. A stopped or failed
+ search resumes where it left off when you start the same search again, and any search reuses
+ the cached bets of a configuration already backtested on the same data. Each run's files are in `runs/search/<start time>`:
+ `spec.json`, `report.json` and `report.md`; the page shows the report's path and a Download
+ report button.
+ 
+ ```
+ uv run python -m po3bt.search --spec runs/search/<run>/spec.json --run-dir runs/search/<run> --workers 4
+ ```
+ 
+-**Memory.** Each worker holds the candles and series of the configuration it runs: expect
+-about 1 to 2 GB per worker for a year of 1m SMT data. For long 1m ranges lower `--workers`
+-(the default is the number of CPUs minus one) rather than letting the machine swap. The page
++**Memory.** Each worker holds the candles and series of the configuration it runs, which can
++reach GBs per worker on long 1m ranges (a year of 1m SMT data is the heavy case). Lower
++`--workers` if memory is short (the default is the number of CPUs minus one). The page
+ starts the job with the default; start the search by hand with `--workers` for such a range.
+ 
+ **Verify with real trades.** The finder prices bets by the Fill you chose (next quote or real
+ trades). Verify with real trades downloads the real trades of the recommendation's bets (the
+ holdout's too, once revealed) as a background job, and Re-run with real trades then backtests
+ the recommendation priced by them. If the edge does not survive its real fills, it was a
+ quote artifact.
+ 
+ ## Where files go
+ 
+diff --git a/src/po3bt/stats/run_report.py b/src/po3bt/stats/run_report.py
+index bdd27ad..29cbe40 100644
+--- a/src/po3bt/stats/run_report.py
++++ b/src/po3bt/stats/run_report.py
+@@ -19,20 +19,23 @@ REPO_DIR = Path(__file__).resolve().parents[3]  # src/po3bt/stats/run_report.py
+ REPLACE_ATTEMPTS = 5
+ BREAKDOWNS = ("session", "kind", "month")
+ SPLIT_NAMES = (("all", "All"), ("in_sample", "In-sample"), ("holdout", "Holdout"))
+ TIME_FORMAT = "%Y-%m-%d %H:%M"
+ 
+ 
+ def default_reports_dir() -> Path:
+     return Path(os.environ.get(REPORTS_ENV) or REPO_DIR / "runs" / "reports")
+ 
+ 
++IN_SAMPLE_NOTE = "Accuracy, conditions and horizon use the in-sample bets (before the holdout)."
++
++
+ def write_run_report(
+     reports_dir: Path,
+     s: BacktestSettings,
+     result: BacktestResult,
+     split: dict,
+     checks: list[Check],
+     accuracy: dict | None,
+     conditions: pd.DataFrame | None,
+     horizon: pd.DataFrame | None,
+     coverage: pd.DataFrame,
+@@ -40,21 +43,21 @@ def write_run_report(
+     """Write the report as <UTC time>-<asset>-<duration>-<hash[:8]>.md and return its path.
+ 
+     The directory is created when missing and the file is replaced atomically.
+     """
+     stamp = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
+     path = reports_dir / f"{stamp}-{s.asset}-{s.duration}-{s.settings_hash()[:8]}.md"
+     sections = [
+         ("Settings", _settings(s)),
+         ("Summary", _summary(split)),
+         ("Health", _health(checks)),
+-        ("Accuracy", _accuracy(accuracy)),
++        ("Accuracy", f"{IN_SAMPLE_NOTE}\n\n{_accuracy(accuracy)}"),
+         ("Conditions that stand out", _conditions(conditions)),
+         ("Horizon", _horizon(horizon)),
+         ("Breakdowns", _breakdowns(result.bets)),
+         ("Coverage", _coverage(coverage)),
+     ]
+     text = f"# Backtest run {s.settings_hash()[:8]}\n\n" + "".join(
+         f"## {title}\n\n{body}\n\n" for title, body in sections
+     )
+     reports_dir.mkdir(parents=True, exist_ok=True)
+     _write(path, text)
+diff --git a/tests/test_ui_model.py b/tests/test_ui_model.py
+index be23a56..a571670 100644
+--- a/tests/test_ui_model.py
++++ b/tests/test_ui_model.py
+@@ -14,26 +14,28 @@ from fixtures.synthetic_cache import (
+     build_synthetic_cache,
+ )
+ 
+ from po3bt.data.binance import load_1m
+ from po3bt.jobs import JobState
+ from po3bt.settings import BASELINES, FILLS, MODES, SIGNALS, BacktestSettings
+ from po3bt.signals.combine import RULES
+ from po3bt.signals.mid_reaction import BAND_KINDS, CLOSE_RULES, DIRECTIONS, TOUCHES
+ from po3bt.signals.smt_signal import SMT_STATES, SmtCfg
+ from po3bt.sim.backtest import COUNT_KEYS, SYMBOLS, run_backtest
++from po3bt.stats.diagnostics import condition_table
+ from po3bt.stats.metrics import BREAKDOWN_BY, breakdown, split_summary, summary
+ from po3bt.ui_model import (
+     ASSETS,
+     accuracy_tiles,
+     conditions_view,
+     horizon_view,
++    in_sample_bets,
+     BASELINE_LABELS,
+     BREAKDOWN_TABS,
+     CLOSE_RULE_OPTIONS,
+     DIRECTION_OPTIONS,
+     FILL_LABELS,
+     INDEPENDENT_HEADING,
+     KIND_OPTIONS,
+     MODE_LABELS,
+     OUTCOME_LABELS,
+     RULE_LABELS,
+@@ -1117,10 +1119,67 @@ def test_conditions_view_of_an_empty_table_is_empty_with_its_columns():
+ 
+ 
+ def test_horizon_view_scales_the_hit_rate_to_percent():
+     table = pd.DataFrame({"k": [1, 2, 3], "n": [10, 9, 8], "hit_rate": [0.6, 0.5, float("nan")]})
+ 
+     view = horizon_view(table)
+ 
+     assert list(view["n"]) == [10, 9, 8]
+     assert view["Hit rate (%)"].iloc[0] == pytest.approx(60.0)
+     assert math.isnan(view["Hit rate (%)"].iloc[2])
++
++
++def test_describe_settings_without_gates_says_nothing_about_gates(synthetic):
++    settings, _, _ = synthetic
++
++    assert "gates" not in describe_settings(settings)
++
++
++def test_describe_settings_lists_a_single_gate(synthetic):
++    settings, _, _ = synthetic
++
++    text = describe_settings(replace(settings, vol_filter="high"))
++
++    assert text.endswith("gates: volatility high")
++
++
++def test_describe_settings_lists_every_gate_that_is_on(synthetic):
++    settings, _, _ = synthetic
++
++    text = describe_settings(
++        replace(
++            settings, trend_filter="with", vol_filter="high", min_strength=0.25,
++            first_touch_only=True,
++        )
++    )
++
++    assert text.endswith(
++        "gates: trend with, volatility high, min strength 0.25, first touch only"
++    )
++
++
++def test_a_group_that_is_extreme_only_in_the_holdout_is_not_flagged():
++    rng = np.random.default_rng(1)
++    in_sample = pd.DataFrame(
++        {
++            "vol_bucket": rng.choice(["low", "high"], 600),
++            "won": rng.random(600) < 0.5,
++            "entry": 0.5,
++            "holdout": False,
++        }
++    )
++    holdout = pd.DataFrame(
++        {"vol_bucket": ["high"] * 300, "won": [True] * 300, "entry": 0.5, "holdout": True}
++    )
++    bets = pd.concat([in_sample, holdout], ignore_index=True)
++
++    with_holdout = condition_table(bets)
++    before_holdout = condition_table(in_sample_bets(bets))
++
++    assert with_holdout["flagged"].any()
++    assert not before_holdout["flagged"].any()
++
++
++def test_in_sample_bets_without_a_holdout_column_are_all_the_bets():
++    bets = pd.DataFrame({"won": [True, False]})
++
++    assert in_sample_bets(bets) is bets
+diff --git a/tests/test_app.py b/tests/test_app.py
+index 2b344e6..e1c029a 100644
+--- a/tests/test_app.py
++++ b/tests/test_app.py
+@@ -1,13 +1,15 @@
+ import json
+ import os
++import re
+ import shutil
++import zipfile
+ from dataclasses import asdict, replace
+ from datetime import date, datetime, timedelta, timezone
+ from pathlib import Path
+ 
+ import pandas as pd
+ import pytest
+ import requests
+ import streamlit as st
+ from fixtures.synthetic_cache import (
+     LOSS_OFFSET,
+@@ -370,21 +372,22 @@ def test_form_from_settings_holds_a_strategy_finder_row_with_sampled_gates():
+ 
+     assert (form["trend_filter"], form["vol_filter"]) == ("with", "high")
+     assert (form["min_strength"], form["first_touch_only"]) == (0.25, True)
+     assert settings_from_form(form) == row
+ 
+ 
+ @pytest.mark.parametrize("signal", ["smt", "baseline"])
+ def test_form_from_settings_holds_the_gates_every_signal_has(signal):
+     base_form = default_form(TODAY)
+     row = replace(
+-        settings_from_form({**base_form, "signal": signal}), trend_filter="against", vol_filter="low"
++        settings_from_form({**base_form, "signal": signal}),
++        trend_filter="against", vol_filter="low",
+     )
+ 
+     form = form_from_settings(row, base_form)
+ 
+     assert settings_from_form(form) == row
+ 
+ 
+ def test_shown_keys_offer_the_a_gates_only_to_the_signals_that_read_a():
+     for signal, shown in (("mid", True), ("confluence", True), ("smt", False), ("baseline", False)):
+         keys = shown_keys({**default_form(TODAY), "signal": signal})
+@@ -682,26 +685,26 @@ def set_fixture_range(at: AppTest, holdout_pct: int = 30) -> AppTest:
+     widget(at.sidebar.selectbox, "PO3 number").select(81)
+     widget(at.sidebar.slider, "Holdout (% of the range)").set_value(holdout_pct)
+     return at
+ 
+ 
+ def metrics(at: AppTest) -> dict[str, str]:
+     return {metric.label: metric.value for metric in at.metric}
+ 
+ 
+ # the 4-of-12 synthetic cache: the page's banner and the Health panel's coverage error
+-PARTIAL_PREFIXES = ("Partial data", "Only ")
++COVERAGE_ERROR = re.compile(r"Only [\d.]+% of the range's windows are synced \(minimum 95%\)\.")
+ 
+ 
+ def real_errors(at: AppTest) -> list[str]:
+-    # the errors of the page, without the partial-data banner of the 4-of-12 synthetic cache
+-    return [text for text in texts(at.error) if not text.startswith(PARTIAL_PREFIXES)]
++    # the errors of the page, without the Health coverage error of the 4-of-12 synthetic cache
++    return [text for text in texts(at.error) if not COVERAGE_ERROR.fullmatch(text)]
+ 
+ 
+ def main_notes(at: AppTest) -> list[str]:
+     # the warnings and subheaders of the main area, top to bottom
+     return [node.value for node in at.main if node.type in ("warning", "subheader")]
+ 
+ 
+ def test_app_start_asks_for_a_run_and_has_no_exception(monkeypatch, tmp_path):
+     page_titles = []
+     set_page_config = st.set_page_config
+@@ -742,21 +745,21 @@ def test_app_run_on_synthetic_cache_shows_split_metrics_of_the_engine(monkeypatc
+     assert shown["In-sample p-value"] == "n/a"
+ 
+ 
+ @pytest.fixture(autouse=True)
+ def features_find_their_warm_up_in_the_fixture(monkeypatch):
+     """The features read candles from before the first bet, which the synthetic cache lacks and
+     the network would have to give: ask for the fixture's own range only."""
+     real = features.load_1m
+     monkeypatch.setattr(
+         "po3bt.stats.features.load_1m",
+-        lambda symbol, start, end, cache_dir: real(symbol, max(start, MONTH_START_TS), end, cache_dir),
++        lambda symbol, start, end, cache: real(symbol, max(start, MONTH_START_TS), end, cache),
+     )
+ 
+ 
+ def run_fixture(monkeypatch, tmp_path) -> AppTest:
+     build_synthetic_cache(tmp_path)
+     at = open_app(monkeypatch, tmp_path)
+     set_fixture_range(at)
+     run_button(at).click().run()
+     return at
+ 
+@@ -775,39 +778,138 @@ def test_app_run_has_a_diagnostics_tab_with_the_accuracy_conditions_and_horizon(
+ ):
+     at = run_fixture(monkeypatch, tmp_path)
+ 
+     assert not at.exception
+     assert {"Results", "Diagnostics"} <= {tab.label for tab in at.tabs}
+     assert {"Accuracy", "Conditions", "Horizon"} <= {s.value for s in at.subheader}
+     assert any(label.startswith("Accuracy hit rate") for label in metrics(at))
+     frames = [element.value for element in at.dataframe]
+     conditions = next(frame for frame in frames if "Stands out" in frame.columns)
+     assert conditions["Group"].map(type).eq(str).all()
+-    assert any("Hit rate (%)" in frame.columns and "n" in frame.columns for frame in frames)
++    horizon = next(frame for frame in frames if "Hit rate (%)" in frame.columns
++                   and "Stands out" not in frame.columns)
++    assert list(horizon.columns) == ["k (1 = the bet's own window)", "n", "Hit rate (%)"]
++    assert "In-sample (before the holdout)" in texts(at.caption)
+ 
+ 
+ def test_app_run_without_the_candles_for_the_features_still_shows_the_run(monkeypatch, tmp_path):
+     def offline(*args, **kwargs):
+         raise requests.exceptions.ConnectionError("offline (test)")
+ 
+     monkeypatch.setattr("po3bt.stats.features.load_1m", offline)
+ 
+     at = run_fixture(monkeypatch, tmp_path)
+ 
+     assert not at.exception
+     assert "Could not load candles" not in " ".join(texts(at.error))
+     assert metrics(at)["In-sample n"] == "3"
+-    assert any("conditions are missing" in text and "offline (test)" in text
++    assert any("Some diagnostics are missing" in text and "offline (test)" in text
+                for text in texts(at.warning))
+     assert len(list((tmp_path / "reports").glob("*.md"))) == 1
+ 
+ 
++def test_app_run_diagnostics_use_the_in_sample_bets_only(monkeypatch, tmp_path):
++    seen = []
++    real = diagnostics.condition_table
++
++    def spy(bets):
++        seen.append(bets)
++        return real(bets)
++
++    monkeypatch.setattr(diagnostics, "condition_table", spy)
++
++    build_synthetic_cache(tmp_path)
++    at = open_app(monkeypatch, tmp_path)
++    set_fixture_range(at, holdout_pct=20)
++    widget(at.sidebar.date_input, "Start date (UTC)").set_value(FIXTURE_DAY - timedelta(days=1))
++    widget(at.sidebar.date_input, "End date (UTC, exclusive)").set_value(
++        FIXTURE_DAY + timedelta(days=1)
++    )
++    at.run()
++
++    run_button(at).click().run()
++
++    assert not at.exception
++    run = at.session_state["last_run"]
++    assert run["result"].bets["holdout"].all()  # the three bets all fall in the holdout
++    (bets,) = seen
++    assert bets.empty  # so the diagnostics saw none of them
++    assert run["analysis"]["accuracy"]["n"] == 0
++
++
++def test_app_run_a_features_failure_is_noted_in_health_and_the_report(monkeypatch, tmp_path):
++    def damaged(*args, **kwargs):
++        raise zipfile.BadZipFile("bad candle zip")
++
++    monkeypatch.setattr("po3bt.stats.features.load_1m", damaged)
++
++    at = run_fixture(monkeypatch, tmp_path)
++
++    assert not at.exception
++    assert any(text.startswith("features unavailable: BadZipFile") for text in texts(at.warning))
++    (report,) = (tmp_path / "reports").glob("*.md")
++    assert "features unavailable: BadZipFile" in report.read_text(encoding="utf-8")
++
++
++def test_app_run_a_failing_diagnostics_table_does_not_stop_the_run(monkeypatch, tmp_path):
++    def broken(bets):
++        raise ValueError("cannot build the table")
++
++    monkeypatch.setattr(diagnostics, "condition_table", broken)
++
++    at = run_fixture(monkeypatch, tmp_path)
++
++    assert not at.exception
++    assert metrics(at)["In-sample n"] == "3"
++    assert any("cannot build the table" in text for text in texts(at.warning))
++    assert len(list((tmp_path / "reports").glob("*.md"))) == 1
++
++
++def test_app_run_report_write_failure_warns_and_keeps_the_run(monkeypatch, tmp_path):
++    def broken(*args, **kwargs):
++        raise OSError("disk full")
++
++    monkeypatch.setattr(run_report, "write_run_report", broken)
++
++    at = run_fixture(monkeypatch, tmp_path)
++
++    assert not at.exception
++    assert any("Could not write the run report: disk full" in t for t in texts(at.warning))
++    assert metrics(at)["In-sample n"] == "3"
++    assert not [b for b in at.get("download_button") if b.proto.label == "Download report"]
++    (entry,) = [json.loads(line) for line in run_log(tmp_path).read_text().splitlines()]
++    assert "report" not in entry
++
++
++def test_app_run_unreadable_report_shows_no_download(monkeypatch, tmp_path):
++    at = run_fixture(monkeypatch, tmp_path)
++    (report,) = (tmp_path / "reports").glob("*.md")
++    report.unlink()
++
++    at.run()
++
++    assert not at.exception
++    assert any(text.startswith("The report cannot be read") for text in texts(at.caption))
++    assert not [b for b in at.get("download_button") if b.proto.label == "Download report"]
++
++
++def test_app_rerunning_the_page_after_a_run_writes_no_new_report(monkeypatch, tmp_path):
++    at = run_fixture(monkeypatch, tmp_path)
++
++    at.run()
++    at.radio(key="breakdown_sample").set_value("All")
++    at.run()
++
++    assert len(list((tmp_path / "reports").glob("*.md"))) == 1
++    assert len(run_log(tmp_path).read_text().splitlines()) == 1
++
++
+ def test_app_run_writes_a_report_and_logs_its_path(monkeypatch, tmp_path):
+     at = run_fixture(monkeypatch, tmp_path)
+ 
+     (report,) = (tmp_path / "reports").glob("*.md")
+     assert not at.exception
+     assert os.environ["PO3BT_REPORTS"] == str(tmp_path / "reports")
+     assert report.read_text(encoding="utf-8").startswith("# Backtest run ")
+     assert any(f"Report: {report}" in text for text in texts(at.caption))
+     assert [button.proto.label for button in at.get("download_button")] == [
+         "Download report", "Download trades (CSV)"
+@@ -1120,21 +1222,22 @@ def test_app_run_shows_the_coverage_of_the_range_and_warns_when_it_is_low(monkey
+     at = open_app(monkeypatch, tmp_path)
+     set_fixture_range(at)
+ 
+     run_button(at).click().run()
+ 
+     assert not at.exception
+     captions = texts(at.caption)
+     assert any("4 of the 288 windows in the range are stored (1.4%)" in t for t in captions)
+     assert any("284 are missing" in text for text in captions)
+     assert any("Every stored window lands in exactly one row" in text for text in captions)
+-    assert any("Partial data: 1.4% coverage" in text for text in texts(at.error))
++    assert any(COVERAGE_ERROR.fullmatch(text) for text in texts(at.error))
++    assert not any(text.startswith("Partial data") for text in texts(at.error))
+ 
+ 
+ def test_app_blocks_a_run_on_partial_data_unless_allowed(monkeypatch, tmp_path):
+     build_synthetic_cache(tmp_path)
+     at = open_app(monkeypatch, tmp_path)
+     set_fixture_range(at)
+ 
+     strict_run_button(at).click().run()
+ 
+     assert not at.exception
+@@ -1172,21 +1275,22 @@ def test_app_runs_a_fully_stored_range_without_the_partial_data_box(monkeypatch,
+ 
+ def test_app_run_anyway_on_partial_data_shows_the_results_and_the_banner(monkeypatch, tmp_path):
+     build_synthetic_cache(tmp_path)
+     at = open_app(monkeypatch, tmp_path)
+     set_fixture_range(at)
+ 
+     run_button(at).click().run()
+ 
+     assert not at.exception
+     assert at.metric
+-    assert any(text.startswith("Partial data: 1.4% coverage") for text in texts(at.error))
++    assert any("Only 1.4% of the range's windows" in text for text in texts(at.error))
++    assert not any(text.startswith("Partial data") for text in texts(at.error))
+     expanders = [e for e in at.main if e.type == "expander"]
+     assert [e.label for e in expanders] == ["Data coverage"]
+     months = expanders[0].dataframe[0].value
+     assert (months["Expected"].sum(), months["Stored"].sum()) == (288, 4)
+ 
+ 
+ def test_app_run_offers_one_breakdown_tab_per_dimension(monkeypatch, tmp_path):
+     build_synthetic_cache(tmp_path)
+     at = open_app(monkeypatch, tmp_path)
+     set_fixture_range(at)
+@@ -2539,38 +2643,41 @@ def run_last_quote_fixture(monkeypatch, tmp_path) -> AppTest:
+     widget(at.sidebar.selectbox, "Fill model").select("last_quote")
+     at.run()
+     run_button(at).click().run()
+     return at
+ 
+ 
+ def test_app_last_quote_run_shows_the_not_tradable_note_as_an_error(monkeypatch, tmp_path):
+     at = run_last_quote_fixture(monkeypatch, tmp_path)
+ 
+     assert not at.exception
+-    assert any(text.startswith("These prices predate the decision.") for text in texts(at.error))
++    errors = texts(at.error)
++    assert any(text.startswith("Prices come from quotes before the decision") for text in errors)
++    assert not any(text.startswith("These prices predate the decision.") for text in errors)
+ 
+ 
+ def test_app_next_quote_run_shows_no_last_quote_note(monkeypatch, tmp_path):
+     build_synthetic_cache(tmp_path)
+     at = open_app(monkeypatch, tmp_path)
+     set_fixture_range(at)
+ 
+     run_button(at).click().run()
+ 
+     assert not any("predate the decision" in text for text in texts(at.error))
+ 
+ 
+ def test_app_sync_real_trades_starts_a_job_with_the_bets_slugs(monkeypatch, tmp_path):
+     started = []
+ 
+     def fake_start_job(kind, argv, jobs_dir, lock=None):
+-        started.append((kind, list(argv), jobs_dir, lock, Path(argv[argv.index("--slugs-file") + 1])))
++        slugs = Path(argv[argv.index("--slugs-file") + 1])
++        started.append((kind, list(argv), jobs_dir, lock, slugs))
+         return job_state("20261028-100000-abc123", kind="trades")
+ 
+     monkeypatch.setattr("po3bt.jobs.start_job", fake_start_job)
+     at = run_last_quote_fixture(monkeypatch, tmp_path)
+     bets = at.session_state["last_run"]["result"].bets
+ 
+     at.button(key="sync_trades").click().run()
+ 
+     assert not at.exception
+     ((kind, argv, jobs_dir, lock, slugs_file),) = started
+diff --git a/tests/search/test_finder_page.py b/tests/search/test_finder_page.py
+index a5b4b5b..8ce2db9 100644
+--- a/tests/search/test_finder_page.py
++++ b/tests/search/test_finder_page.py
+@@ -426,10 +426,20 @@ def test_acting_on_describes_the_settings_handed_over_before_the_reveal(with_run
+     at = open_page()
+ 
+     acting = next(text for text in texts(at.caption) if text.startswith("Acting on:"))
+ 
+     assert f"to {locked_end} UTC" in acting
+     assert f"to {full_end} UTC" not in acting
+     at.checkbox(key="f_confirm_reveal").check().run()
+     at.button(key="f_reveal").click().run()
+     acting = next(text for text in texts(at.caption) if text.startswith("Acting on:"))
+     assert f"to {full_end} UTC" in acting
++
++
++def test_a_report_without_its_markdown_shows_no_download(with_run):
++    (with_run / "runs" / "search" / RUN_NAME / "report.md").unlink()
++
++    at = open_page()
++
++    assert not at.exception
++    assert not at.get("download_button")
++    assert not any(text.startswith("Report: ") for text in texts(at.caption))
+diff --git a/tests/stats/test_run_report.py b/tests/stats/test_run_report.py
+index 51687eb..9ccbc44 100644
+--- a/tests/stats/test_run_report.py
++++ b/tests/stats/test_run_report.py
+@@ -95,10 +95,17 @@ def test_missing_directory_with_spaces_is_created(tmp_path):
+     assert not list(target.glob("*.tmp"))
+ 
+ 
+ def test_default_dir_reads_the_environment(tmp_path, monkeypatch):
+     monkeypatch.setenv(run_report.REPORTS_ENV, str(tmp_path / "x y"))
+ 
+     assert run_report.default_reports_dir() == tmp_path / "x y"
+ 
+     monkeypatch.delenv(run_report.REPORTS_ENV)
+     assert run_report.default_reports_dir().parts[-2:] == ("runs", "reports")
++
++
++def test_diagnostics_are_labelled_in_sample(tmp_path):
++    text = write(tmp_path).read_text(encoding="utf-8")
++
++    section = text.split("## Accuracy")[1].split("## Conditions that stand out")[0]
++    assert section.strip().startswith(run_report.IN_SAMPLE_NOTE)

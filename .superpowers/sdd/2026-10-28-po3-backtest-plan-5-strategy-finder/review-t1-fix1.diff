@@ -1,0 +1,212 @@
+# Review package: snapshot t1-fix1-base..t1-fix1-head
+
+## Stat
+ src/po3bt/search/spec.py | 3 +++
+ 1 file changed, 3 insertions(+)
+ src/po3bt/search/space.py | 7 ++++---
+ 1 file changed, 4 insertions(+), 3 deletions(-)
+ tests/search/test_finder_spec.py | 6 ++++--
+ 1 file changed, 4 insertions(+), 2 deletions(-)
+ tests/search/test_finder_space.py | 20 +++++++++++++++++++-
+ 1 file changed, 19 insertions(+), 1 deletion(-)
+
+## Diff
+diff --git a/src/po3bt/search/spec.py b/src/po3bt/search/spec.py
+index 8f10e94..f91c5ed 100644
+--- a/src/po3bt/search/spec.py
++++ b/src/po3bt/search/spec.py
+@@ -1,14 +1,15 @@
+ import json
+ import math
+ from dataclasses import asdict, dataclass
+ 
++from po3bt.sim.backtest import SYMBOLS
+ from po3bt.settings import FILLS, MODES, SIGNALS
+ from po3bt.timeutil import REGIME_CUTOVER_1, REGIME_CUTOVER_2
+ 
+ REGIMES = ("current", "all")
+ 
+ 
+ class FinderError(Exception):
+     pass
+ 
+ 
+@@ -24,20 +25,22 @@ class FinderSpec:
+     modes: tuple[str, ...] = ("after_close",)
+     budget: int = 300
+     fill: str = "next_quote"
+     premium: float = 0.01
+     latency_s: int = 2
+     seed: int = 0
+     min_bets_per_fold: int = 20
+     stake: float = 10.0
+ 
+     def __post_init__(self):
++        if self.asset not in SYMBOLS:
++            raise ValueError(f"unsupported asset {self.asset!r}, expected one of {list(SYMBOLS)}")
+         if self.regime not in REGIMES:
+             raise ValueError(f"unknown regime {self.regime!r}, expected one of {list(REGIMES)}")
+         if self.fill == "last_quote" or self.fill not in FILLS:
+             allowed = [f for f in FILLS if f != "last_quote"]
+             raise ValueError(f"unknown fill {self.fill!r}, expected one of {allowed}")
+         if not self.families or not set(self.families) <= set(SIGNALS):
+             raise ValueError(f"families must be a non-empty subset of {list(SIGNALS)}")
+         if not self.modes or not set(self.modes) <= set(MODES):
+             raise ValueError(f"modes must be a non-empty subset of {list(MODES)}")
+         if self.budget < 1:
+diff --git a/src/po3bt/search/space.py b/src/po3bt/search/space.py
+index cddad41..eeb0efe 100644
+--- a/src/po3bt/search/space.py
++++ b/src/po3bt/search/space.py
+@@ -67,28 +67,29 @@ def fixed_configs(spec: FinderSpec) -> list[BacktestSettings]:
+     if "baseline" in spec.families:
+         for name, ns in (("up", (1,)), ("down", (1,)), ("drift", (1,))):
+             configs += [_base(spec, signal="baseline", baseline=name, baseline_n=n) for n in ns]
+         for name in ("momentum", "mean_reversion"):
+             configs += [_base(spec, signal="baseline", baseline=name, baseline_n=n) for n in (1, 2, 3)]
+     return configs
+ 
+ 
+ def _draw_tfs(rng: random.Random, available: list[str]) -> tuple[str, ...]:
+     size = rng.randint(1, min(MAX_TFS, len(available)))
+-    return tuple(rng.sample(available, size))
++    return tuple(sorted(rng.sample(available, size), key=TF_SECONDS.__getitem__))
+ 
+ 
+ def _draw_rule(rng: random.Random, tfs: tuple[str, ...]) -> tuple[str, int]:
+     if len(tfs) == 1:
+         return "any", 1
+-    rule = rng.choice(RULE_KINDS)
+-    return rule, rng.randint(2, len(tfs)) if rule == "atleast" else 1
++    # atleast with rule_n == size is "all", so it needs at least three timeframes
++    rule = rng.choice(RULE_KINDS if len(tfs) >= 3 else ("any", "all"))
++    return rule, rng.randint(2, len(tfs) - 1) if rule == "atleast" else 1
+ 
+ 
+ def _draw_smt(rng: random.Random, spec: FinderSpec, available: list[str]):
+     while True:
+         tfs = _draw_tfs(rng, available)
+         runnable = sorted(
+             c for c in DEFAULT_CYCLES if any(runs_on(c, TF_SECONDS[tf]) for tf in tfs)
+         )
+         if runnable:
+             break
+diff --git a/tests/search/test_finder_spec.py b/tests/search/test_finder_spec.py
+index 6d67d8f..a263c92 100644
+--- a/tests/search/test_finder_spec.py
++++ b/tests/search/test_finder_spec.py
+@@ -33,20 +33,21 @@ def test_json_round_trip():
+     assert FinderSpec.from_json(spec.to_json()) == spec
+ 
+ 
+ def test_finder_error_is_an_exception():
+     assert issubclass(FinderError, Exception)
+ 
+ 
+ @pytest.mark.parametrize(
+     "overrides",
+     [
++        {"asset": "nope"},
+         {"fill": "last_quote"},
+         {"fill": "nope"},
+         {"families": ()},
+         {"families": ("mid", "nope")},
+         {"modes": ()},
+         {"modes": ("nope",)},
+         {"budget": 0},
+         {"holdout_frac": 0.0},
+         {"holdout_frac": 1.0},
+         {"end_ts": 1000},
+@@ -80,33 +81,34 @@ def test_effective_start_all_regimes_keeps_the_start():
+     assert effective_start(spec) == 1000
+ 
+ 
+ def test_effective_start_without_data_in_the_regime_raises():
+     spec = make(end_ts=REGIME_CUTOVER_2)
+ 
+     with pytest.raises(ValueError, match="no data in the current regime"):
+         effective_start(spec)
+ 
+ 
+-@pytest.mark.parametrize("frac", [0.2, 0.37, 0.5, 0.83])
++@pytest.mark.parametrize("frac", [0.2, 0.37, 0.5, 0.6])
+ def test_holdout_start_matches_the_backtest_holdout_flag(tmp_path, frac):
+     cfg = dataclasses.replace(build_synthetic_cache(tmp_path), fill="next_quote")
+     spec = FinderSpec(
+         asset=cfg.asset,
+         duration=cfg.duration,
+         start_ts=cfg.start_ts,
+         end_ts=cfg.end_ts,
+         regime="all",
+         holdout_frac=frac,
+     )
+     bets = run_backtest(dataclasses.replace(cfg, holdout_frac=frac), tmp_path).bets
+ 
+     boundary = holdout_start(spec)
+ 
+-    assert len(bets) > 0
++    assert bets["holdout"].any()
++    assert not bets["holdout"].all()
+     assert list(bets["start_ts"] >= boundary) == list(bets["holdout"])
+ 
+ 
+ def test_holdout_start_is_the_ceiling_of_the_boundary():
+     spec = make(duration="1h", start_ts=0, end_ts=1001, holdout_frac=0.5)
+ 
+     assert holdout_start(spec) == 501
+diff --git a/tests/search/test_finder_space.py b/tests/search/test_finder_space.py
+index 12f615c..347e4ba 100644
+--- a/tests/search/test_finder_space.py
++++ b/tests/search/test_finder_space.py
+@@ -61,21 +61,25 @@ def test_sample_configs_is_deterministic_per_seed():
+     assert first != other
+ 
+ 
+ def test_sample_configs_are_distinct_and_fill_the_budget():
+     configs = sample_configs(make(budget=40))
+ 
+     assert len({c.settings_hash() for c in configs}) == len(configs) == 40
+ 
+ 
+ def test_sample_configs_budget_below_fixed_returns_the_fixed():
+-    assert len(sample_configs(make(budget=1))) == 12
++    spec = make(budget=1)
++
++    assert [c.settings_hash() for c in sample_configs(spec)] == [
++        c.settings_hash() for c in fixed_configs(spec)
++    ]
+ 
+ 
+ def test_sample_configs_take_range_and_fill_from_the_spec():
+     spec = make(budget=40, start_ts=1000, fill="trades", premium=0.02, latency_s=5, stake=7.0)
+ 
+     for c in sample_configs(spec):
+         assert c.asset == "btc"
+         assert c.duration == "15m"
+         assert c.start_ts == effective_start(spec)
+         assert c.end_ts == spec.end_ts
+@@ -106,10 +110,24 @@ def test_sample_configs_smt_cycles_run_on_a_drawn_timeframe():
+         assert all(any(runs_on(cy, s) for s in secs) for cy in c.smt.cycles)
+         assert 1 <= c.smt.min_corr <= 3
+ 
+ 
+ def test_sample_configs_respect_ranges():
+     for c in sample_configs(make(budget=80, modes=("after_close", "intrabar"))):
+         assert 1 <= len(c.tfs) <= 3
+         assert len(c.tfs) > 1 or c.rule == "any"
+         if c.max_minute is not None:
+             assert 1 <= c.max_minute <= 14
++
++
++def test_sample_configs_draw_sorted_timeframes():
++    for c in sample_configs(make(budget=40)):
++        assert list(c.tfs) == sorted(c.tfs, key=TF_SECONDS.__getitem__)
++        assert list(c.smt_tfs) == sorted(c.smt_tfs, key=TF_SECONDS.__getitem__)
++
++
++def test_sample_configs_never_draw_atleast_equivalent_to_all():
++    for c in sample_configs(make(budget=200)):
++        if c.rule == "atleast":
++            assert c.rule_n < len(c.tfs)
++        if c.smt_rule == "atleast":
++            assert c.smt_rule_n < len(c.smt_tfs)

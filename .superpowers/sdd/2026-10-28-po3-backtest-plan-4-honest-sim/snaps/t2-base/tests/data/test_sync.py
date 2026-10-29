@@ -1,0 +1,708 @@
+import copy
+import json
+import random
+import threading
+import time
+from datetime import datetime, timezone
+from pathlib import Path
+
+import pandas as pd
+import pytest
+
+from po3bt.data import store, sync
+from po3bt.data.polymarket import (
+    WINDOW_S,
+    FetchError,
+    PermanentFetchError,
+    slug_for,
+    window_starts,
+)
+from po3bt.data.sync import SyncReport, main, sync_binance, sync_polymarket
+
+FIXTURE = Path(__file__).parent.parent / "fixtures" / "event_btc_5m_closed.json"
+
+START = 1792575000  # 2026-10-21 09:30Z, a multiple of 300
+FIVE_MIN = 300
+HOUR = 3600
+NY_DAY_START = 1793505600  # 2026-11-01 00:00 EDT, the fall-back day (25 hours)
+NY_DAY_END = 1793595600  # 2026-11-02 00:00 EST
+
+
+def iso(ts):
+    return datetime.fromtimestamp(ts, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def make_event(slug, start_ts, length_s, resolved=True):
+    event = copy.deepcopy(json.loads(FIXTURE.read_text())[0])
+    event["slug"] = slug
+    market = event["markets"][0]
+    market["conditionId"] = f"0x{slug}"
+    market["clobTokenIds"] = json.dumps([f"up-{slug}", f"down-{slug}"])
+    market["eventStartTime"] = iso(start_ts)
+    market["endDate"] = iso(start_ts + length_s)
+    market["closed"] = resolved
+    market["outcomePrices"] = json.dumps(["1", "0"] if resolved else ["0.5", "0.5"])
+    return event
+
+
+class FakeClient:
+    """Serves canned events and prices; records every call.
+
+    A slug in fail_once raises FetchError on its first fetch, one in refuse raises
+    PermanentFetchError on every fetch.
+    """
+
+    def __init__(self, events, price_value=0.5, fail_once=(), refuse=()):
+        self.events = events
+        self.price_value = price_value
+        self.fail_once = set(fail_once)
+        self.refuse = set(refuse)
+        self.event_calls = []
+        self.price_calls = []
+
+    def fetch_event(self, slug):
+        self.event_calls.append(slug)
+        if slug in self.fail_once:
+            self.fail_once.discard(slug)
+            raise FetchError(f"boom {slug}")
+        if slug in self.refuse:
+            raise PermanentFetchError(f"HTTP 404 {slug}")
+        return self.events.get(slug)
+
+    def fetch_prices(self, up_token, start_ts, end_ts):
+        self.price_calls.append((up_token, start_ts, end_ts))
+        return [(start_ts + 60, self.price_value), (start_ts + 120, self.price_value + 0.1)]
+
+
+def five_minute_events(count=3, resolved=True):
+    starts = [START + FIVE_MIN * i for i in range(count)]
+    return starts, {
+        slug_for("btc", "5m", ts): make_event(slug_for("btc", "5m", ts), ts, FIVE_MIN, resolved)
+        for ts in starts
+    }
+
+
+def run_sync(client, tmp_path, starts, duration="5m", end_ts=None, **kwargs):
+    return sync_polymarket(
+        "btc",
+        duration,
+        starts[0],
+        end_ts if end_ts is not None else starts[-1] + 1,
+        tmp_path,
+        client,
+        **kwargs,
+    )
+
+
+def test_second_sync_skips_stored_resolved_markets(tmp_path):
+    starts, events = five_minute_events(3)
+    client = FakeClient(events)
+
+    first = run_sync(client, tmp_path, starts)
+    calls_after_first = len(client.event_calls)
+    second = run_sync(client, tmp_path, starts)
+
+    assert first == SyncReport(fetched=3, skipped_existing=0, missing=0, unresolved=0, malformed=0)
+    assert second == SyncReport(fetched=0, skipped_existing=3, missing=0, unresolved=0, malformed=0)
+    assert len(client.event_calls) == calls_after_first
+    markets = store.load_markets(tmp_path, "btc", "5m")
+    assert sorted(markets.slug) == sorted(events)
+    assert markets.slug.is_unique
+
+
+def test_store_columns_and_paths(tmp_path):
+    starts, events = five_minute_events(2)
+
+    run_sync(FakeClient(events), tmp_path, starts)
+
+    assert store.markets_path(tmp_path, "btc", "5m") == (
+        tmp_path / "polymarket" / "btc_5m" / "markets.parquet"
+    )
+    assert store.prices_path(tmp_path, "btc", "5m") == (
+        tmp_path / "polymarket" / "btc_5m" / "prices.parquet"
+    )
+    markets = store.load_markets(tmp_path, "btc", "5m")
+    assert list(markets.columns) == [
+        "slug", "condition_id", "up_token", "start_ts", "end_ts", "outcome",
+        "price_to_beat", "final_price", "fee_rate", "fee_exponent", "fees_enabled", "fee_known",
+    ]  # fmt: skip
+    slug = slug_for("btc", "5m", START)
+    first = markets.set_index("slug").loc[slug]
+    assert first.up_token == f"up-{slug}"
+    assert (first.start_ts, first.end_ts, first.outcome) == (START, START + FIVE_MIN, 1)
+    assert first.fee_rate == 0.07 and bool(first.fees_enabled) and bool(first.fee_known)
+    prices = store.load_prices(tmp_path, "btc", "5m")
+    assert list(prices.columns) == ["slug", "t", "p_up"]
+    assert len(prices) == 4
+
+
+def test_prices_are_fetched_around_the_window(tmp_path):
+    starts, events = five_minute_events(2)
+    client = FakeClient(events)
+
+    run_sync(client, tmp_path, starts)
+
+    slug = slug_for("btc", "5m", START)
+    assert (f"up-{slug}", START - 300, START + FIVE_MIN + 60) in client.price_calls
+
+
+def test_missing_event_is_counted_and_not_stored(tmp_path):
+    starts, events = five_minute_events(3)
+    gone = slug_for("btc", "5m", starts[1])
+    events[gone] = None
+
+    report = run_sync(FakeClient(events), tmp_path, starts)
+
+    assert (report.fetched, report.missing) == (2, 1)
+    assert gone not in set(store.load_markets(tmp_path, "btc", "5m").slug)
+    assert gone not in set(store.load_prices(tmp_path, "btc", "5m").slug)
+
+
+def test_event_without_markets_is_counted_missing(tmp_path):
+    starts, events = five_minute_events(2)
+    events[slug_for("btc", "5m", starts[0])]["markets"] = []
+
+    report = run_sync(FakeClient(events), tmp_path, starts)
+
+    assert (report.fetched, report.missing, report.malformed) == (1, 1, 0)
+
+
+def test_malformed_event_is_skipped_and_counted(tmp_path):
+    starts, events = five_minute_events(3)
+    bad = slug_for("btc", "5m", starts[1])
+    del events[bad]["markets"][0]["conditionId"]
+
+    report = run_sync(FakeClient(events), tmp_path, starts)
+
+    assert (report.fetched, report.malformed, report.missing) == (2, 1, 0)
+    assert bad not in set(store.load_markets(tmp_path, "btc", "5m").slug)
+
+
+def test_fetch_error_aborts_after_flush_and_rerun_resumes_without_duplicates(tmp_path):
+    starts, events = five_minute_events(3)
+    failing = slug_for("btc", "5m", starts[1])
+    client = FakeClient(events, fail_once=[failing])
+
+    with pytest.raises(FetchError):
+        run_sync(client, tmp_path, starts)
+
+    stored = store.load_markets(tmp_path, "btc", "5m")
+    assert list(stored.slug) == [slug_for("btc", "5m", starts[0])]
+    report = run_sync(client, tmp_path, starts)
+
+    assert (report.fetched, report.skipped_existing) == (2, 1)
+    markets = store.load_markets(tmp_path, "btc", "5m")
+    prices = store.load_prices(tmp_path, "btc", "5m")
+    assert sorted(markets.slug) == sorted(events)
+    assert markets.slug.is_unique
+    assert not prices.duplicated(subset=["slug", "t"]).any()
+    assert len(prices) == 6
+
+
+def test_fetch_error_in_prices_stores_nothing_for_that_market(tmp_path):
+    starts, events = five_minute_events(2)
+
+    class PriceFailsClient(FakeClient):
+        def fetch_prices(self, up_token, start_ts, end_ts):
+            if start_ts + 300 == starts[1]:
+                raise FetchError("prices down")
+            return super().fetch_prices(up_token, start_ts, end_ts)
+
+    with pytest.raises(FetchError):
+        run_sync(PriceFailsClient(events), tmp_path, starts)
+
+    assert list(store.load_markets(tmp_path, "btc", "5m").slug) == [slug_for("btc", "5m", START)]
+    assert set(store.load_prices(tmp_path, "btc", "5m").slug) == {slug_for("btc", "5m", START)}
+
+
+def test_permanent_fetch_error_skips_the_slug_and_the_rerun_retries_it(tmp_path):
+    starts, events = five_minute_events(3)
+    refused = slug_for("btc", "5m", starts[1])
+
+    report = run_sync(FakeClient(events, refuse=[refused]), tmp_path, starts)
+
+    assert report == SyncReport(fetched=2, skipped_existing=0, missing=0, unresolved=0, failed=1)
+    assert refused not in set(store.load_markets(tmp_path, "btc", "5m").slug)
+    assert refused not in set(store.load_prices(tmp_path, "btc", "5m").slug)
+    client = FakeClient(events)
+    rerun = run_sync(client, tmp_path, starts)
+    assert client.event_calls == [refused]
+    assert (rerun.fetched, rerun.skipped_existing, rerun.failed) == (1, 2, 0)
+
+
+def test_permanent_fetch_error_in_prices_is_failed_and_stores_nothing_for_that_market(tmp_path):
+    starts, events = five_minute_events(3)
+
+    class PricesRefusedClient(FakeClient):
+        def fetch_prices(self, up_token, start_ts, end_ts):
+            if start_ts + 300 == starts[1]:
+                raise PermanentFetchError("prices body without a history list")
+            return super().fetch_prices(up_token, start_ts, end_ts)
+
+    report = run_sync(PricesRefusedClient(events), tmp_path, starts)
+
+    refused = slug_for("btc", "5m", starts[1])
+    assert (report.fetched, report.failed) == (2, 1)
+    assert refused not in set(store.load_markets(tmp_path, "btc", "5m").slug)
+    assert refused not in set(store.load_prices(tmp_path, "btc", "5m").slug)
+
+
+def without_fee_schedule(event):
+    del event["markets"][0]["feeSchedule"]
+    return event
+
+
+def fee_free(event):
+    event["markets"][0]["feesEnabled"] = False
+    return event
+
+
+def test_markets_charging_fees_without_a_schedule_are_stored_as_fee_unknown(tmp_path):
+    starts, events = five_minute_events(3)
+    unknown = [slug_for("btc", "5m", ts) for ts in starts[:2]]
+    for slug in unknown:
+        without_fee_schedule(events[slug])
+
+    report = run_sync(FakeClient(events), tmp_path, starts)
+
+    assert (report.fetched, report.fee_unknown, report.fee_suspect) == (3, 2, 0)
+    stored = store.load_markets(tmp_path, "btc", "5m").set_index("slug")
+    assert list(stored.loc[unknown, "fee_known"]) == [False, False]
+    assert stored.loc[unknown, ["fee_rate", "fee_exponent"]].isna().all().all()
+    assert bool(stored.loc[slug_for("btc", "5m", starts[2]), "fee_known"])
+
+
+@pytest.mark.parametrize(
+    "duration, launch_ts", [("15m", 1767571200), ("5m", 1770854400), ("1h", 1772755200)]
+)
+def test_fee_free_markets_from_the_durations_fee_launch_on_are_fee_suspect(
+    tmp_path, duration, launch_ts
+):
+    step = WINDOW_S[duration]
+    starts = [launch_ts - step, launch_ts, launch_ts + step]
+    events = {}
+    for ts in starts:
+        slug = slug_for("btc", duration, ts)
+        events[slug] = fee_free(make_event(slug, ts, step))
+
+    report = run_sync(FakeClient(events), tmp_path, starts, duration=duration)
+
+    assert (report.fetched, report.fee_suspect, report.fee_unknown) == (3, 2, 0)
+
+
+def test_markets_charging_fees_after_the_launch_are_not_fee_suspect(tmp_path):
+    starts, events = five_minute_events(3)
+
+    report = run_sync(FakeClient(events), tmp_path, starts)
+
+    assert (report.fetched, report.fee_suspect, report.fee_unknown) == (3, 0, 0)
+
+
+def test_unresolved_stored_market_is_refetched_and_replaced(tmp_path):
+    starts, unresolved_events = five_minute_events(3, resolved=False)
+    first = run_sync(FakeClient(unresolved_events, price_value=0.5), tmp_path, starts)
+    assert (first.fetched, first.unresolved) == (3, 3)
+    assert set(store.load_markets(tmp_path, "btc", "5m").outcome) == {-1}
+
+    _, resolved_events = five_minute_events(3, resolved=True)
+    client = FakeClient(resolved_events, price_value=0.9)
+    second = run_sync(client, tmp_path, starts)
+
+    assert second == SyncReport(fetched=3, skipped_existing=0, missing=0, unresolved=0, malformed=0)
+    markets = store.load_markets(tmp_path, "btc", "5m")
+    prices = store.load_prices(tmp_path, "btc", "5m")
+    assert markets.slug.is_unique and set(markets.outcome) == {1}
+    assert not prices.duplicated(subset=["slug", "t"]).any()
+    assert len(prices) == 6 and prices.p_up.min() == 0.9
+
+
+def test_mixed_resolved_and_unresolved_only_refetches_the_unresolved(tmp_path):
+    starts, events = five_minute_events(3)
+    late = slug_for("btc", "5m", starts[2])
+    events[late] = make_event(late, starts[2], FIVE_MIN, resolved=False)
+    run_sync(FakeClient(events), tmp_path, starts)
+    events[late] = make_event(late, starts[2], FIVE_MIN, resolved=True)
+    client = FakeClient(events)
+
+    report = run_sync(client, tmp_path, starts)
+
+    assert (report.fetched, report.skipped_existing) == (1, 2)
+    assert client.event_calls == [late]
+    assert set(store.load_markets(tmp_path, "btc", "5m").outcome) == {1}
+
+
+def test_dst_repeated_hour_is_fetched_and_stored_once(tmp_path):
+    starts = window_starts("1h", NY_DAY_START, NY_DAY_END)
+    assert len(starts) == 25 and len({slug_for("btc", "1h", ts) for ts in starts}) == 24
+    events = {
+        slug_for("btc", "1h", ts): make_event(slug_for("btc", "1h", ts), ts, HOUR) for ts in starts
+    }
+    client = FakeClient(events)
+
+    report = sync_polymarket("btc", "1h", NY_DAY_START, NY_DAY_END, tmp_path, client)
+
+    assert (report.fetched, report.missing) == (24, 0)
+    assert len(client.event_calls) == 24 and len(set(client.event_calls)) == 24
+    assert store.load_markets(tmp_path, "btc", "1h").slug.is_unique
+
+
+def test_batches_flush_every_batch_size_slugs(tmp_path, monkeypatch):
+    monkeypatch.setattr(sync, "BATCH_SIZE", 2)
+    starts, events = five_minute_events(5)
+    flushed = []
+    real_save = store.save_markets
+
+    def spy(cache_dir, asset, duration, frame):
+        flushed.append(len(frame))
+        real_save(cache_dir, asset, duration, frame)
+
+    monkeypatch.setattr(store, "save_markets", spy)
+
+    run_sync(FakeClient(events), tmp_path, starts)
+
+    assert flushed == [2, 4, 5]
+
+
+def test_progress_is_reported_after_each_batch_is_stored(tmp_path, monkeypatch):
+    monkeypatch.setattr(sync, "BATCH_SIZE", 2)
+    starts, events = five_minute_events(5)
+    seen = []
+
+    def progress(done, total):
+        seen.append((done, total, len(store.load_markets(tmp_path, "btc", "5m"))))
+
+    run_sync(FakeClient(events), tmp_path, starts, progress=progress)
+
+    assert seen == [(2, 5, 2), (4, 5, 4), (5, 5, 5)]
+
+
+def test_progress_counts_only_the_slugs_left_to_fetch(tmp_path):
+    starts, events = five_minute_events(3)
+    run_sync(FakeClient(events), tmp_path, starts[:1])
+    seen = []
+
+    run_sync(FakeClient(events), tmp_path, starts, progress=lambda *call: seen.append(call))
+
+    assert seen == [(2, 2)]
+
+
+def test_progress_reports_done_when_every_slug_is_already_stored(tmp_path):
+    starts, events = five_minute_events(3)
+    run_sync(FakeClient(events), tmp_path, starts)
+    seen = []
+
+    run_sync(FakeClient(events), tmp_path, starts, progress=lambda *call: seen.append(call))
+
+    assert seen == [(0, 0)]
+
+
+class SlowClient(FakeClient):
+    """A FakeClient whose every call takes a random few milliseconds, from any thread."""
+
+    def __init__(self, events, seed, **kwargs):
+        super().__init__(events, **kwargs)
+        self._random = random.Random(seed)
+        self._lock = threading.Lock()
+
+    def _pause(self):
+        with self._lock:
+            delay = self._random.uniform(0, 0.004)
+        time.sleep(delay)
+
+    def fetch_event(self, slug):
+        self._pause()
+        return super().fetch_event(slug)
+
+    def fetch_prices(self, up_token, start_ts, end_ts):
+        self._pause()
+        return super().fetch_prices(up_token, start_ts, end_ts)
+
+
+@pytest.mark.parametrize("seed", [1, 2, 3])
+def test_concurrent_fetches_store_every_slug_once_with_its_own_prices(tmp_path, monkeypatch, seed):
+    monkeypatch.setattr(sync, "BATCH_SIZE", 7)
+    starts, events = five_minute_events(60)
+    slugs = [slug_for("btc", "5m", ts) for ts in starts]
+    events[slugs[10]] = None
+    del events[slugs[20]]["markets"][0]["conditionId"]
+    client = SlowClient(events, seed, refuse=[slugs[30]])
+    seen = []
+
+    report = run_sync(client, tmp_path, starts, progress=lambda *call: seen.append(call))
+
+    assert report == SyncReport(
+        fetched=57, skipped_existing=0, missing=1, unresolved=0, malformed=1, failed=1
+    )
+    assert sorted(client.event_calls) == sorted(slugs)
+    stored = [slug for slug in slugs if slug not in (slugs[10], slugs[20], slugs[30])]
+    markets = store.load_markets(tmp_path, "btc", "5m")
+    assert list(markets.slug) == stored
+    prices = store.load_prices(tmp_path, "btc", "5m")
+    assert len(prices) == 2 * 57 and not prices.duplicated(subset=["slug", "t"]).any()
+    first_point = prices.groupby("slug")["t"].min()
+    expected_first = markets.set_index("slug")["start_ts"] - 300 + 60
+    pd.testing.assert_series_equal(
+        first_point.sort_index(), expected_first.sort_index(), check_names=False
+    )
+    dones = [done for done, _ in seen]
+    assert dones == sorted(set(dones)) and dones[-1] == 60
+    assert {total for _, total in seen} == {60}
+
+
+def test_eight_workers_fetch_at_once_by_default(tmp_path):
+    starts, events = five_minute_events(16)
+    first_eight = {slug_for("btc", "5m", ts) for ts in starts[:8]}
+    barrier = threading.Barrier(8, timeout=10)
+
+    class GatheringClient(FakeClient):
+        def fetch_event(self, slug):
+            if slug in first_eight:
+                barrier.wait()  # breaks after 10 s unless 8 fetches are in flight together
+            return super().fetch_event(slug)
+
+    report = run_sync(GatheringClient(events), tmp_path, starts)
+
+    assert report.fetched == 16
+
+
+def test_flush_leaves_no_temp_files(tmp_path):
+    starts, events = five_minute_events(2)
+
+    run_sync(FakeClient(events), tmp_path, starts)
+
+    directory = store.markets_path(tmp_path, "btc", "5m").parent
+    assert sorted(path.name for path in directory.iterdir()) == ["markets.parquet", "prices.parquet"]
+
+
+def synced_markets_file(tmp_path):
+    starts, events = five_minute_events(2)
+    run_sync(FakeClient(events), tmp_path, starts)
+    path = store.markets_path(tmp_path, "btc", "5m")
+    return path, path.read_bytes()
+
+
+def directory_listing(path):
+    return sorted(entry.name for entry in path.parent.iterdir())
+
+
+def test_crash_mid_write_keeps_the_previous_file_and_removes_the_partial(tmp_path, monkeypatch):
+    path, before = synced_markets_file(tmp_path)
+
+    def write_half_then_crash(self, target, *args, **kwargs):
+        Path(target).write_bytes(b"PAR1 half a file")
+        raise OSError("disk full")
+
+    monkeypatch.setattr(pd.DataFrame, "to_parquet", write_half_then_crash)
+    with pytest.raises(OSError):
+        store.save_markets(tmp_path, "btc", "5m", store.load_markets(tmp_path, "btc", "5m").head(1))
+
+    assert path.read_bytes() == before
+    assert directory_listing(path) == ["markets.parquet", "prices.parquet"]
+    assert len(store.load_markets(tmp_path, "btc", "5m")) == 2
+
+
+def test_failed_replace_keeps_the_previous_file_and_removes_the_temp(tmp_path, monkeypatch):
+    path, before = synced_markets_file(tmp_path)
+
+    def refuse(source, destination):
+        raise OSError("file is locked")
+
+    monkeypatch.setattr(store.os, "replace", refuse)
+    with pytest.raises(OSError):
+        store.save_markets(tmp_path, "btc", "5m", store.load_markets(tmp_path, "btc", "5m").head(1))
+
+    assert path.read_bytes() == before
+    assert directory_listing(path) == ["markets.parquet", "prices.parquet"]
+
+
+def fail_once(monkeypatch, save_name):
+    real_save = getattr(store, save_name)
+    crashed = []
+
+    def crash_first_call(*args, **kwargs):
+        if not crashed:
+            crashed.append(True)
+            raise OSError(f"{save_name} crashed")
+        return real_save(*args, **kwargs)
+
+    monkeypatch.setattr(store, save_name, crash_first_call)
+
+
+def test_crash_saving_prices_never_leaves_a_market_without_its_prices(tmp_path, monkeypatch):
+    starts, events = five_minute_events(3)
+    fail_once(monkeypatch, "save_prices")
+
+    with pytest.raises(OSError):
+        run_sync(FakeClient(events), tmp_path, starts)
+
+    assert store.load_markets(tmp_path, "btc", "5m").empty
+    report = run_sync(FakeClient(events), tmp_path, starts)
+    markets = store.load_markets(tmp_path, "btc", "5m")
+    prices = store.load_prices(tmp_path, "btc", "5m")
+    assert (report.fetched, report.skipped_existing) == (3, 0)
+    assert sorted(markets.slug) == sorted(events) and markets.slug.is_unique
+    assert len(prices) == 6 and not prices.duplicated(subset=["slug", "t"]).any()
+
+
+def test_crash_saving_markets_after_prices_is_repaired_by_the_rerun(tmp_path, monkeypatch):
+    starts, events = five_minute_events(3)
+    fail_once(monkeypatch, "save_markets")
+
+    with pytest.raises(OSError):
+        run_sync(FakeClient(events), tmp_path, starts)
+
+    assert store.load_markets(tmp_path, "btc", "5m").empty
+    report = run_sync(FakeClient(events), tmp_path, starts)
+    markets = store.load_markets(tmp_path, "btc", "5m")
+    prices = store.load_prices(tmp_path, "btc", "5m")
+    assert (report.fetched, report.skipped_existing) == (3, 0)
+    assert sorted(markets.slug) == sorted(events) and markets.slug.is_unique
+    assert len(prices) == 6 and not prices.duplicated(subset=["slug", "t"]).any()
+
+
+def test_load_of_unsynced_cache_is_empty_with_columns(tmp_path):
+    markets = store.load_markets(tmp_path, "btc", "5m")
+    prices = store.load_prices(tmp_path, "btc", "5m")
+
+    assert markets.empty and "slug" in markets.columns and "outcome" in markets.columns
+    assert prices.empty and list(prices.columns) == ["slug", "t", "p_up"]
+
+
+def test_load_of_a_cache_without_fee_known_asks_to_delete_it_and_resync(tmp_path):
+    starts, events = five_minute_events(2)
+    run_sync(FakeClient(events), tmp_path, starts)
+    path = store.markets_path(tmp_path, "btc", "5m")
+    pd.read_parquet(path).drop(columns="fee_known").to_parquet(path, index=False)
+
+    with pytest.raises(ValueError, match="older version") as excinfo:
+        store.load_markets(tmp_path, "btc", "5m")
+
+    assert f"delete {tmp_path / 'polymarket'} and re-sync" in str(excinfo.value)
+
+
+def test_sync_binance_loads_each_symbol_for_the_range(tmp_path, monkeypatch):
+    calls = []
+
+    def fake_load(symbol, start_ts, end_ts, cache_dir):
+        calls.append((symbol, start_ts, end_ts, cache_dir))
+        return pd.DataFrame({"ts": range(len(symbol))})
+
+    monkeypatch.setattr(sync, "load_1m", fake_load)
+
+    counts = sync_binance("eth", 100, 200, tmp_path)
+
+    assert [call[0] for call in calls] == ["ETHUSDT", "BTCUSDT", "SOLUSDT"]
+    assert all(call[1:] == (100, 200, tmp_path) for call in calls)
+    assert counts == {"ETHUSDT": 7, "BTCUSDT": 7, "SOLUSDT": 7}
+
+
+@pytest.mark.parametrize(
+    ("asset", "symbols"),
+    [
+        ("btc", ["BTCUSDT", "ETHUSDT", "SOLUSDT", "ADAUSDT"]),
+        ("eth", ["ETHUSDT", "BTCUSDT", "SOLUSDT"]),
+        ("sol", ["SOLUSDT", "BTCUSDT", "ETHUSDT"]),
+    ],
+)
+def test_binance_symbols_per_asset(asset, symbols):
+    assert sync.binance_symbols(asset) == symbols
+
+
+def test_cli_syncs_polymarket_and_binance_and_prints_the_report(tmp_path, monkeypatch, capsys):
+    seen = {}
+
+    def fake_sync_polymarket(asset, duration, start_ts, end_ts, cache_dir, client, progress):
+        seen["polymarket"] = (asset, duration, start_ts, end_ts, cache_dir)
+        progress(250, 288)
+        progress(288, 288)
+        return SyncReport(fetched=288, skipped_existing=0, missing=1, unresolved=0, malformed=2)
+
+    def fake_sync_binance(asset, start_ts, end_ts, cache_dir):
+        seen["binance"] = (asset, start_ts, end_ts, cache_dir)
+        return {"BTCUSDT": 1440, "ETHUSDT": 1439}
+
+    monkeypatch.setattr(sync, "sync_polymarket", fake_sync_polymarket)
+    monkeypatch.setattr(sync, "sync_binance", fake_sync_binance)
+    monkeypatch.setattr(sync, "PolymarketClient", lambda: object())
+
+    code = main(
+        [
+            "--asset", "btc", "--duration", "5m",
+            "--start", "2026-10-20", "--end", "2026-10-21",
+            "--cache-dir", str(tmp_path),
+        ]
+    )  # fmt: skip
+
+    captured = capsys.readouterr()
+    out = captured.out
+    day_start = int(datetime(2026, 10, 20, tzinfo=timezone.utc).timestamp())
+    assert code == 0
+    assert seen["polymarket"] == ("btc", "5m", day_start, day_start + 86400, tmp_path)
+    assert seen["binance"] == ("btc", day_start, day_start + 86400, tmp_path)
+    assert "fetched 250/288" in out and "fetched 288/288" in out
+    assert out.index("fetched 288/288") < out.index("fetched=288")
+    assert "fetched=288" in out and "malformed=2" in out
+    assert "failed=0" in out and "fee_unknown=0" in out and "fee_suspect=0" in out
+    assert "WARNING" not in captured.err
+    assert "BTCUSDT" in out and "1440" in out and "ETHUSDT" in out
+
+
+@pytest.mark.parametrize(
+    "counts, named",
+    [
+        ({"fee_unknown": 3}, ["3 markets charge fees but have no usable feeSchedule"]),
+        ({"fee_suspect": 2}, ["2 markets are marked fee-free"]),
+        (
+            {"fee_unknown": 1, "fee_suspect": 4},
+            ["1 markets charge fees", "4 markets are marked fee-free"],
+        ),
+        ({"failed": 5}, ["5 slugs were refused by the API"]),
+    ],
+)
+def test_cli_warns_about_failed_slugs_and_unknown_or_suspect_fees(tmp_path, monkeypatch, capsys, counts, named):
+    report = SyncReport(fetched=10, skipped_existing=0, missing=0, unresolved=0, **counts)
+    monkeypatch.setattr(sync, "sync_polymarket", lambda *args, **kwargs: report)
+    monkeypatch.setattr(sync, "sync_binance", lambda *args: {})
+    monkeypatch.setattr(sync, "PolymarketClient", lambda: object())
+
+    code = main(
+        ["--asset", "btc", "--duration", "5m", "--start", "2026-10-20", "--end", "2026-10-21",
+         "--cache-dir", str(tmp_path)]
+    )  # fmt: skip
+
+    err = capsys.readouterr().err
+    assert code == 0
+    assert "WARNING" in err
+    assert all(text in err for text in named)
+
+
+def test_cli_cache_dir_defaults_to_env_then_data(monkeypatch, tmp_path):
+    monkeypatch.setenv("PO3BT_CACHE", str(tmp_path / "env-cache"))
+    assert sync.default_cache_dir() == tmp_path / "env-cache"
+
+    monkeypatch.delenv("PO3BT_CACHE")
+    assert sync.default_cache_dir() == Path("data")
+
+
+def test_cli_fetch_error_returns_nonzero(tmp_path, monkeypatch, capsys):
+    def failing(*args, **kwargs):
+        raise FetchError("retries exhausted")
+
+    monkeypatch.setattr(sync, "sync_polymarket", failing)
+    monkeypatch.setattr(sync, "PolymarketClient", lambda: object())
+
+    code = main(
+        ["--asset", "btc", "--duration", "5m", "--start", "2026-10-20", "--end", "2026-10-21",
+         "--cache-dir", str(tmp_path)]
+    )  # fmt: skip
+
+    assert code == 1
+    assert "retries exhausted" in capsys.readouterr().err
+
+
+def test_cli_rejects_an_empty_range(tmp_path):
+    with pytest.raises(SystemExit):
+        main(
+            ["--asset", "btc", "--duration", "5m", "--start", "2026-10-21", "--end", "2026-10-21",
+             "--cache-dir", str(tmp_path)]
+        )  # fmt: skip

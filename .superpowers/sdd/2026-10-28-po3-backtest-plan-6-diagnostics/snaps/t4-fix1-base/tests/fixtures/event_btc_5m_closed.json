@@ -1,0 +1,27 @@
+[
+  {
+    "slug": "btc-updown-5m-1792575000",
+    "eventMetadata": {
+      "finalPrice": 83500.82281084979,
+      "priceToBeat": 83444.39981909789
+    },
+    "markets": [
+      {
+        "conditionId": "0xff5ea189e9cd8861d3cee9fcfd04ddf044a9bdfc8baae0a2b2d6e4bf1fd48cd3",
+        "clobTokenIds": "[\"89615519879498832585230107173071052543664944792928234246121894106990170419252\", \"98769534994425553200939711548939221445031071793512143100780592854779104947022\"]",
+        "eventStartTime": "2026-10-21T09:30:00Z",
+        "endDate": "2026-10-21T09:35:00Z",
+        "outcomes": "[\"Up\", \"Down\"]",
+        "outcomePrices": "[\"1\", \"0\"]",
+        "closed": true,
+        "feeSchedule": {
+          "exponent": 1,
+          "rate": 0.07,
+          "takerOnly": true,
+          "rebateRate": 0.2
+        },
+        "feesEnabled": true
+      }
+    ]
+  }
+]

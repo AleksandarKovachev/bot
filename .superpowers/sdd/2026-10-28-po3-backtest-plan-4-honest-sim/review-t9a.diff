@@ -1,0 +1,497 @@
+# Review package: snapshot t9a-base..t9a-head
+
+## Stat
+ src/po3bt/stats/metrics.py | 101 ++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++-
+ 1 file changed, 100 insertions(+), 1 deletion(-)
+ tests/stats/test_metrics.py | 188 ++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++---
+ 1 file changed, 185 insertions(+), 3 deletions(-)
+
+## Diff
+diff --git a/src/po3bt/stats/metrics.py b/src/po3bt/stats/metrics.py
+index a862a58..39062fd 100644
+--- a/src/po3bt/stats/metrics.py
++++ b/src/po3bt/stats/metrics.py
+@@ -1,70 +1,160 @@
+ """Edge statistics for a backtest's bets: is the win rate above break-even, or just luck?"""
+ 
+ import math
+ 
+ import numpy as np
+ import pandas as pd
+ from scipy.stats import binomtest
+ 
++from po3bt.sim.fees import bet_result, fee_per_share
++
+ Z_95 = 1.959963984540054  # two-sided 95% standard-normal quantile
+ 
+ SUMMARY_KEYS = (
+     "n", "wins", "win_rate", "break_even", "p_value", "ci_low", "ci_high",
+     "pnl", "roi", "max_drawdown", "longest_losing_streak", "avg_entry",
++    "p_boot", "edge_ci_low", "edge_ci_high",
+ )  # fmt: skip
+ BREAKDOWN_BY = frozenset(
+     {
+         "tfs", "kind", "session", "hour", "weekday", "regime", "fee_regime", "entry_bucket",
+-        "signal", "smt_cycle",
++        "signal", "smt_cycle", "month",
+     }
+ )  # fmt: skip
+ 
++BOOT_REPS = 2000
++BOOT_SEED = 0
++SECONDS_PER_DAY = 86_400
++PRICE_CAP = 0.99
++
+ ENTRY_EDGES = (0.50, 0.52, 0.55, 0.60)
+ ENTRY_BUCKETS = ("<0.50", "0.50-0.52", "0.52-0.55", "0.55-0.60", ">=0.60")
+ 
+ 
+ def summary(bets: pd.DataFrame) -> dict:
+     """Win rate against break-even, with a one-sided binomial p-value and a Wilson 95% CI.
+ 
+     break_even is the mean of entry + fee_ps, the win rate at which the bets earn nothing, and
+     p_value is the chance of winning at least this often if the true win rate were break_even.
+     roi is pnl over the total stake. max_drawdown is the largest fall of the cumulative pnl from
+     its running peak, with the equity starting at 0, and longest_losing_streak counts
+     consecutive losses; both follow start_ts order.
+ 
++    p_boot and edge_ci_low / edge_ci_high come from day_block_bootstrap.
++
+     An empty input gives n = wins = 0, pnl = max_drawdown = 0.0, streak 0 and NaN for the rest.
+     """
+     n = len(bets)
+     if n == 0:
+         return _empty_summary()
+ 
+     ordered = bets.sort_values("start_ts", kind="stable")
+     won = ordered["won"].to_numpy(dtype=bool)
+     pnl = ordered["pnl"].to_numpy(dtype=float)
+     wins = int(won.sum())
+     break_even = float((ordered["entry"] + ordered["fee_ps"]).mean())
+     ci_low, ci_high = _wilson_interval(wins, n)
++    p_boot, edge_ci_low, edge_ci_high = day_block_bootstrap(ordered)
+ 
+     return {
+         "n": n,
+         "wins": wins,
+         "win_rate": wins / n,
+         "break_even": break_even,
+         "p_value": float(binomtest(wins, n, p=break_even, alternative="greater").pvalue),
+         "ci_low": ci_low,
+         "ci_high": ci_high,
+         "pnl": float(pnl.sum()),
+         "roi": float(pnl.sum() / ordered["stake"].sum()),
+         "max_drawdown": _max_drawdown(pnl),
+         "longest_losing_streak": _longest_losing_streak(won),
+         "avg_entry": float(ordered["entry"].mean()),
++        "p_boot": p_boot,
++        "edge_ci_low": edge_ci_low,
++        "edge_ci_high": edge_ci_high,
++    }
++
++
++def day_block_bootstrap(
++    bets: pd.DataFrame, reps: int = BOOT_REPS, seed: int = BOOT_SEED
++) -> tuple[float, float, float]:
++    """(p_boot, edge_ci_low, edge_ci_high) from resampling whole UTC days of bets.
++
++    Bets are aggregated per UTC day of start_ts (n, wins, sum of break-even, sum of pnl), and
++    each of the reps draws as many days as there are, with replacement. p_boot is the share of
++    reps whose pnl is <= 0; the CI is the 2.5 and 97.5 percentiles of the reps' edge, wins / n
++    minus the mean break-even. Resampling days keeps the correlation of same-day bets that a
++    per-bet test ignores. Empty input gives NaN for all three.
++    """
++    nan = float("nan")
++    if len(bets) == 0:
++        return nan, nan, nan
++
++    day = bets["start_ts"].to_numpy(dtype=np.int64) // SECONDS_PER_DAY
++    _, inverse = np.unique(day, return_inverse=True)
++    columns = np.column_stack(
++        (
++            np.ones(len(bets)),
++            bets["won"].to_numpy(dtype=float),
++            (bets["entry"] + bets["fee_ps"]).to_numpy(dtype=float),
++            bets["pnl"].to_numpy(dtype=float),
++        )
++    )
++    per_day = np.zeros((inverse.max() + 1, 4))
++    np.add.at(per_day, inverse, columns)
++
++    drawn = np.random.default_rng(seed).integers(0, len(per_day), size=(reps, len(per_day)))
++    totals = per_day[drawn].sum(axis=1)
++    edge = (totals[:, 1] - totals[:, 2]) / totals[:, 0]
++    low, high = np.percentile(edge, [2.5, 97.5])
++    return float((totals[:, 3] <= 0).mean()), float(low), float(high)
++
++
++def edge_at(bets: pd.DataFrame, extra: float) -> dict:
++    """The bets re-priced `extra` higher per share: n, win_rate, break_even, edge, pnl, roi.
++
++    Each entry becomes min(entry + extra, 0.99), the fee is recomputed at that price from the
++    bet's fee_rate and fee_exponent (a fee_rate of 0 means no fee) and the pnl with bet_result.
++    edge is win_rate - break_even. An empty input gives n = 0, pnl = 0.0 and NaN for the rest.
++    """
++    n = len(bets)
++    if n == 0:
++        nan = float("nan")
++        return {"n": 0, "win_rate": nan, "break_even": nan, "edge": nan, "pnl": 0.0, "roi": nan}
++
++    prices = np.minimum(bets["entry"].to_numpy(dtype=float) + extra, PRICE_CAP)
++    fees = np.array(
++        [
++            fee_per_share(price, rate, exponent, rate != 0)
++            for price, rate, exponent in zip(
++                prices, bets["fee_rate"], bets["fee_exponent"], strict=True
++            )
++        ]
++    )
++    stakes = bets["stake"].to_numpy(dtype=float)
++    won = bets["won"].to_numpy(dtype=bool)
++    pnl = float(
++        sum(
++            bet_result(stake, price, fee, bet_won)
++            for stake, price, fee, bet_won in zip(stakes, prices, fees, won, strict=True)
++        )
++    )
++    win_rate = float(won.mean())
++    break_even = float((prices + fees).mean())
++    return {
++        "n": n,
++        "win_rate": win_rate,
++        "break_even": break_even,
++        "edge": win_rate - break_even,
++        "pnl": pnl,
++        "roi": pnl / float(stakes.sum()),
+     }
+ 
+ 
+ def split_summary(bets: pd.DataFrame) -> dict[str, dict]:
+     """Summaries of all bets, the in-sample bets and the holdout bets."""
+     holdout = bets["holdout"].astype(bool)
+     return {
+         "all": summary(bets),
+         "in_sample": summary(bets[~holdout]),
+         "holdout": summary(bets[holdout]),
+@@ -78,20 +168,22 @@ def breakdown(bets: pd.DataFrame, by: str) -> pd.DataFrame:
+     cheapest bucket to the dearest rather than alphabetically.
+     """
+     if by not in BREAKDOWN_BY:
+         raise ValueError(f"unknown breakdown {by!r}, expected one of {sorted(BREAKDOWN_BY)}")
+     columns = [by, *SUMMARY_KEYS]
+     if len(bets) == 0:
+         return pd.DataFrame(columns=columns)
+ 
+     if by == "entry_bucket":
+         bets = bets.assign(entry_bucket=_entry_bucket(bets["entry"]))
++    elif by == "month":
++        bets = bets.assign(month=_utc_month(bets["start_ts"]))
+     rows = [
+         {by: key, **summary(group)} for key, group in bets.groupby(by, sort=True, observed=True)
+     ]
+     return pd.DataFrame(rows, columns=columns)
+ 
+ 
+ def equity_curve(bets: pd.DataFrame) -> pd.Series:
+     """Cumulative pnl indexed by start_ts, in time order."""
+     ordered = bets.sort_values("start_ts", kind="stable")
+     return pd.Series(
+@@ -109,20 +201,23 @@ def _empty_summary() -> dict:
+         "win_rate": nan,
+         "break_even": nan,
+         "p_value": nan,
+         "ci_low": nan,
+         "ci_high": nan,
+         "pnl": 0.0,
+         "roi": nan,
+         "max_drawdown": 0.0,
+         "longest_losing_streak": 0,
+         "avg_entry": nan,
++        "p_boot": nan,
++        "edge_ci_low": nan,
++        "edge_ci_high": nan,
+     }
+ 
+ 
+ def _wilson_interval(wins: int, n: int) -> tuple[float, float]:
+     p = wins / n
+     z2 = Z_95 * Z_95
+     denominator = 1 + z2 / n
+     center = (p + z2 / (2 * n)) / denominator
+     half_width = Z_95 * math.sqrt(p * (1 - p) / n + z2 / (4 * n * n)) / denominator
+     return max(0.0, center - half_width), min(1.0, center + half_width)
+@@ -134,18 +229,22 @@ def _max_drawdown(pnl: np.ndarray) -> float:
+ 
+ 
+ def _longest_losing_streak(won: np.ndarray) -> int:
+     longest = current = 0
+     for bet_won in won:
+         current = 0 if bet_won else current + 1
+         longest = max(longest, current)
+     return longest
+ 
+ 
++def _utc_month(start_ts: pd.Series) -> pd.Series:
++    return pd.to_datetime(start_ts, unit="s", utc=True).dt.strftime("%Y-%m")
++
++
+ def _entry_bucket(entry: pd.Series) -> pd.Categorical:
+     # Round away float noise such as 0.5499999999999999 so a price on an edge lands above it.
+     return pd.cut(
+         entry.round(9),
+         bins=[-math.inf, *ENTRY_EDGES, math.inf],
+         labels=list(ENTRY_BUCKETS),
+         right=False,
+     )
+diff --git a/tests/stats/test_metrics.py b/tests/stats/test_metrics.py
+index 77d02b3..104167f 100644
+--- a/tests/stats/test_metrics.py
++++ b/tests/stats/test_metrics.py
+@@ -1,29 +1,43 @@
+ import math
++import time
+ import warnings
+ 
+ import pandas as pd
+ import pytest
+ from scipy.stats import binomtest
+ 
+-from po3bt.stats.metrics import breakdown, equity_curve, split_summary, summary
++from po3bt.sim.fees import bet_result, fee_per_share
++from po3bt.stats.metrics import (
++    BOOT_REPS,
++    breakdown,
++    day_block_bootstrap,
++    edge_at,
++    equity_curve,
++    split_summary,
++    summary,
++)
+ 
+ BET_COLUMNS = [
+     "slug", "start_ts", "dir", "signal", "tfs", "kind", "mid", "cycles", "smt_cycle", "entry",
+     "fee_ps", "outcome", "won", "pnl", "stake", "session", "hour", "weekday", "regime",
+     "fee_regime", "holdout",
+ ]  # fmt: skip
+ SUMMARY_KEYS = [
+     "n", "wins", "win_rate", "break_even", "p_value", "ci_low", "ci_high",
+     "pnl", "roi", "max_drawdown", "longest_losing_streak", "avg_entry",
++    "p_boot", "edge_ci_low", "edge_ci_high",
++]  # fmt: skip
++RATE_KEYS = [
++    "win_rate", "break_even", "p_value", "ci_low", "ci_high", "roi", "avg_entry",
++    "p_boot", "edge_ci_low", "edge_ci_high",
+ ]  # fmt: skip
+-RATE_KEYS = ["win_rate", "break_even", "p_value", "ci_low", "ci_high", "roi", "avg_entry"]
+ BASE_TS = 1_800_000_000
+ DEFAULTS = {
+     "dir": 1, "signal": "mid", "tfs": "3m+5m", "kind": "bull", "mid": 0.5, "cycles": "",
+     "smt_cycle": "", "entry": 0.50, "fee_ps": 0.0175, "outcome": 1, "won": True, "pnl": 1.0,
+     "stake": 10.0,
+     "session": "NY", "hour": 9, "weekday": 0, "regime": "r1", "fee_regime": "0.07^1",
+     "holdout": False,
+ }  # fmt: skip
+ 
+ 
+@@ -247,21 +261,21 @@ def test_breakdown_sorts_numeric_groups_numerically():
+ 
+     result = breakdown(bets, "hour")
+ 
+     assert result["hour"].tolist() == [2, 9, 10]
+ 
+ 
+ @pytest.mark.parametrize(
+     "by",
+     [
+         "tfs", "kind", "session", "hour", "weekday", "regime", "fee_regime", "entry_bucket",
+-        "signal", "smt_cycle",
++        "signal", "smt_cycle", "month",
+     ],
+ )  # fmt: skip
+ def test_breakdown_accepts_every_documented_dimension(by):
+     result = breakdown(make_bets(3), by)
+ 
+     assert list(result.columns) == [by, *SUMMARY_KEYS]
+     assert len(result) == 1
+     assert result["n"].tolist() == [3]
+ 
+ 
+@@ -366,10 +380,178 @@ def test_equity_curve_is_cumulative_pnl_indexed_by_sorted_start_ts():
+     assert curve.index.tolist() == [BASE_TS, BASE_TS + 300, BASE_TS + 600]
+     assert curve.tolist() == [5.0, 2.0, 6.0]
+     assert curve.index.name == "start_ts"
+ 
+ 
+ def test_equity_curve_of_empty_frame_is_an_empty_series():
+     curve = equity_curve(make_bets(0))
+ 
+     assert isinstance(curve, pd.Series)
+     assert len(curve) == 0
++
++
++DAY = 86_400
++
++
++def day_bets(outcomes: list[str]) -> pd.DataFrame:
++    """One bet per character at 1 h spacing, a new UTC day every len(outcomes) bets / days."""
++    won = [c == "W" for c in outcomes]
++    n = len(won)
++    return make_bets(
++        n,
++        start_ts=[BASE_TS - BASE_TS % DAY + i * DAY for i in range(n)],
++        won=won,
++        pnl=[1.0 if w else -1.0 for w in won],
++    )
++
++
++def test_day_block_bootstrap_p_is_zero_when_every_day_wins():
++    p_boot, _, _ = day_block_bootstrap(day_bets(list("WWWWWW")))
++
++    assert p_boot == 0.0
++
++
++def test_day_block_bootstrap_p_is_one_when_every_day_loses():
++    p_boot, _, _ = day_block_bootstrap(day_bets(list("LLLLLL")))
++
++    assert p_boot == 1.0
++
++
++def test_day_block_bootstrap_is_deterministic_for_a_seed_and_varies_between_seeds():
++    bets = day_bets(list("WLWWLWLLWW"))
++
++    first = day_block_bootstrap(bets, seed=3)
++    second = day_block_bootstrap(bets, seed=3)
++    other = day_block_bootstrap(bets, seed=4)
++
++    assert first == second
++    assert first != other
++
++
++def test_day_block_bootstrap_of_one_day_is_degenerate_at_the_sample_edge():
++    bets = make_bets(4, won=[True, True, False, True], pnl=[1.0, 1.0, -1.0, 1.0])
++
++    p_boot, low, high = day_block_bootstrap(bets)
++
++    edge = 3 / 4 - 0.5175
++    assert low == pytest.approx(edge)
++    assert high == pytest.approx(edge)
++    assert p_boot == 0.0
++
++
++def test_day_block_bootstrap_groups_bets_by_utc_date_of_start_ts():
++    midnight = BASE_TS - BASE_TS % DAY
++    bets = make_bets(
++        3,
++        start_ts=[midnight - 1, midnight, midnight + DAY - 1],
++        won=[False, True, True],
++        pnl=[-1.0, 1.0, 1.0],
++    )
++
++    p_boot, _, _ = day_block_bootstrap(bets, reps=1000)
++
++    # Two days (the loss alone, then two wins): a rep loses only when it draws the first day twice.
++    assert p_boot == pytest.approx(0.25, abs=0.05)
++
++
++def test_day_block_bootstrap_of_empty_input_is_nan():
++    result = day_block_bootstrap(make_bets(0))
++
++    assert len(result) == 3
++    assert all(math.isnan(value) for value in result)
++
++
++def test_day_block_bootstrap_ci_brackets_the_sample_edge_and_is_ordered():
++    bets = day_bets(list("WLWWLWLLWWWLWLWWLWLW"))
++
++    _, low, high = day_block_bootstrap(bets)
++
++    sample_edge = 12 / 20 - 0.5175
++    assert low < sample_edge < high
++
++
++def test_day_block_bootstrap_250_days_of_20_bets_runs_in_under_a_second():
++    days = 250
++    rng_won = [(i * 7 + j * 3) % 5 < 3 for i in range(days) for j in range(20)]
++    bets = make_bets(
++        days * 20,
++        start_ts=[BASE_TS + (i // 20) * DAY + (i % 20) * 60 for i in range(days * 20)],
++        won=rng_won,
++        pnl=[1.0 if w else -1.0 for w in rng_won],
++    )
++
++    started = time.perf_counter()
++    day_block_bootstrap(bets, reps=BOOT_REPS)
++
++    assert time.perf_counter() - started < 1.0
++
++
++def test_summary_fills_the_bootstrap_keys():
++    bets = day_bets(list("WWWWWW"))
++
++    result = summary(bets)
++
++    assert result["p_boot"] == 0.0
++    assert result["edge_ci_low"] == pytest.approx(1.0 - 0.5175)
++    assert result["edge_ci_high"] == pytest.approx(1.0 - 0.5175)
++
++
++def test_breakdown_by_month_is_ordered_by_utc_year_month():
++    jan = 1_767_225_600  # 2026-01-01 00:00 UTC
++    bets = make_bets(
++        4, start_ts=[jan + 40 * DAY, jan - 1, jan + 1, jan + 70 * DAY]
++    )
++
++    result = breakdown(bets, "month")
++
++    assert result["month"].tolist() == ["2025-12", "2026-01", "2026-02", "2026-03"]
++    assert result["n"].tolist() == [1, 1, 1, 1]
++
++
++def fee_frame(entries: list[float], won: list[bool], **overrides) -> pd.DataFrame:
++    n = len(entries)
++    return make_bets(n, entry=entries, won=won).assign(
++        fee_rate=overrides.get("fee_rate", 0.07), fee_exponent=overrides.get("fee_exponent", 1.0)
++    )
++
++
++def test_edge_at_recomputes_price_fee_and_pnl_with_the_extra():
++    bets = fee_frame([0.50, 0.50], [True, False])
++
++    result = edge_at(bets, 0.01)
++
++    price = 0.51
++    fee = fee_per_share(price, 0.07, 1.0, True)
++    pnl = bet_result(10.0, price, fee, True) + bet_result(10.0, price, fee, False)
++    assert result["n"] == 2
++    assert result["win_rate"] == 0.5
++    assert result["break_even"] == pytest.approx(price + fee)
++    assert result["edge"] == pytest.approx(0.5 - (price + fee))
++    assert result["pnl"] == pytest.approx(pnl)
++    assert result["roi"] == pytest.approx(pnl / 20.0)
++    assert list(result) == ["n", "win_rate", "break_even", "edge", "pnl", "roi"]
++
++
++def test_edge_at_caps_the_price_at_0_99():
++    bets = fee_frame([0.985], [True])
++
++    result = edge_at(bets, 0.02)
++
++    fee = fee_per_share(0.99, 0.07, 1.0, True)
++    assert result["break_even"] == pytest.approx(0.99 + fee)
++
++
++def test_edge_at_without_fee_rate_charges_no_fee():
++    bets = fee_frame([0.50], [True], fee_rate=0.0)
++
++    result = edge_at(bets, 0.0)
++
++    assert result["break_even"] == pytest.approx(0.50)
++    assert result["pnl"] == pytest.approx(bet_result(10.0, 0.50, 0.0, True))
++
++
++def test_edge_at_of_empty_input_is_zero_n_and_nan_rates():
++    result = edge_at(fee_frame([], []), 0.01)
++
++    assert result["n"] == 0
++    assert result["pnl"] == 0.0
++    assert all(math.isnan(result[key]) for key in ("win_rate", "break_even", "edge", "roi"))

@@ -1,0 +1,626 @@
+# Review package: snapshot t4-fix1-base..t4-fix1-head
+
+## Stat
+ src/po3bt/search/report.py | 75 +++++++++++++++++++++++++++++++++++++++++++++++++++++----------------------
+ 1 file changed, 53 insertions(+), 22 deletions(-)
+ src/po3bt/search/space.py | 10 +++++-----
+ 1 file changed, 5 insertions(+), 5 deletions(-)
+ tests/search/test_finder_report.py | 169 ++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++--------------
+ 1 file changed, 151 insertions(+), 18 deletions(-)
+ tests/search/test_finder_space.py | 10 +++++++---
+ 1 file changed, 7 insertions(+), 3 deletions(-)
+
+## Diff
+diff --git a/src/po3bt/search/report.py b/src/po3bt/search/report.py
+index 6e8d628..a7c04b9 100644
+--- a/src/po3bt/search/report.py
++++ b/src/po3bt/search/report.py
+@@ -36,20 +36,21 @@ def default_reveals_path() -> Path:
+ 
+ def build_report(
+     spec: FinderSpec,
+     settings_by_hash: Mapping[str, BacktestSettings],
+     cands: Mapping[str, pd.DataFrame],
+     folds,
+     wf: WalkForward,
+     recommendation: str | None,
+ ) -> dict:
+     folds = [(int(lo), int(hi)) for lo, hi in folds]
++    _require_pre_holdout(spec, cands)
+     ranked = _ranked(cands)
+     adjusted = holm([_p_value(bets) for _, bets in ranked])
+     p_holm = {key: p for (key, _), p in zip(ranked, adjusted, strict=True)}
+     rows = [
+         _row(key, bets, settings_by_hash, folds, p_holm[key])
+         for key, bets in ranked[:LEADERBOARD_SIZE]
+     ]
+     report = {
+         "spec": json.loads(spec.to_json()),
+         "folds": [[lo, hi] for lo, hi in folds],
+@@ -75,74 +76,87 @@ def build_report(
+             cands[recommendation],
+             settings_by_hash,
+             folds,
+             p_holm.get(recommendation, float("nan")),
+         )
+     report = _json_safe(report)
+     report["verdict"] = verdict(report, None)
+     return report
+ 
+ 
++def _require_pre_holdout(spec: FinderSpec, cands: Mapping[str, pd.DataFrame]) -> None:
++    start = holdout_start(spec)
++    for key, bets in cands.items():
++        if len(bets) and int(bets["start_ts"].max()) >= start:
++            raise ValueError(f"candidate {key} has bets in the holdout (start_ts >= {start})")
++
++
+ def verdict(report: dict, holdout: dict | None) -> dict:
+     if report.get("recommendation") is None:
+         return {"status": "no_edge", "failed": ["no candidate had enough bets"]}
+     oos = report["walk_forward"]["summary"]
+     failed = []
+-    if not _positive(oos.get("edge")):
++    if not _above(oos.get("edge"), 0):
+         failed.append("walk-forward OOS edge ≤ 0")
+-    p_boot = oos.get("p_boot")
+-    if p_boot is None or p_boot >= P_BOOT_MAX:
++    if not _below(oos.get("p_boot"), P_BOOT_MAX):
+         failed.append("walk-forward p_boot ≥ 0.05")
+-    if oos.get("n", 0) < MIN_OOS_BETS:
++    if not _at_least(oos.get("n"), MIN_OOS_BETS):
+         failed.append("fewer than 200 walk-forward bets")
+-    picked = {pick[2].split("|")[0] for pick in report["walk_forward"]["picks"] if pick[2]}
+-    oos_pnl = oos.get("pnl") or 0.0
+-    for baseline in report["baselines"]:
+-        if baseline["key"].split("|")[0] in picked:
+-            continue
+-        if (baseline["oos"].get("pnl") or 0.0) >= oos_pnl:
+-            failed.append(f"a baseline beat the walk-forward: {baseline['description']}")
++    failed += _baseline_failures(report, oos)
+     row = _recommendation_row(report)
+-    if row is None or not _positive(row.get("edge_plus_1c")):
++    if row is None or not _above(row.get("edge_plus_1c"), 0):
+         failed.append("edge at +1¢ ≤ 0")
+-    if (
+-        row is None
+-        or row["folds_total"] == 0
+-        or row["folds_positive"] / row["folds_total"] < MIN_FOLDS_POSITIVE
+-    ):
++    if row is None or not _at_least(_ratio(row), MIN_FOLDS_POSITIVE):
+         failed.append("positive in fewer than 60% of folds")
+-    if holdout is not None and not _positive(holdout.get("edge")):
++    if holdout is not None and not _above(holdout.get("edge"), 0):
+         failed.append("holdout edge ≤ 0")
+     if failed:
+         status = "no_edge"
+     else:
+         status = "pre_holdout_pass" if holdout is None else "tradeable"
+     return {"status": status, "failed": failed}
+ 
+ 
++def _baseline_failures(report: dict, oos: dict) -> list[str]:
++    baselines = report["baselines"]
++    if not baselines:
++        return ["no baselines to compare against"]
++    picked = {pick[2].split("|")[0] for pick in report["walk_forward"]["picks"] if pick[2]}
++    oos_pnl = oos.get("pnl") or 0.0
++    failed = []
++    for baseline in baselines:
++        # a baseline is exempt only when the walk-forward is that baseline in every fold
++        if picked == {baseline["key"].split("|")[0]}:
++            continue
++        if not _below(baseline["oos"].get("pnl") or 0.0, oos_pnl):
++            failed.append(f"a baseline beat the walk-forward: {baseline['description']}")
++    return failed
++
++
+ def reveal_holdout(run_dir: Path, bets_dir: Path, reveals_path: Path) -> dict:
+     report_path = run_dir / "report.json"
+     report = json.loads(report_path.read_text(encoding="utf-8"))
+     key = report.get("recommendation")
+     if key is None:
+         raise FinderError("nothing to reveal: no recommendation")
+     spec = FinderSpec.from_json(json.dumps(report["spec"]))
+     digest, filter_id = key.split("|", 1)
+ 
+     bets = pd.read_parquet(Path(bets_dir) / f"{digest}.parquet")
+     bets = bets[bets["start_ts"] >= holdout_start(spec)]
+     result = _with_edge(summary(apply_filter(bets, _FILTERS_BY_ID[filter_id])))
+ 
+     report["holdout"] = _json_safe(result)
+     report["verdict"] = verdict(report, report["holdout"])
+-    _write_json(report_path, report)
++    # log first: if the log cannot be written, the holdout is not disclosed
+     _append_reveal(reveals_path, spec, key)
++    _write_json(report_path, report)
+     return {
+         "summary": report["holdout"],
+         "reveals": count_reveals(
+             reveals_path, spec.asset, spec.duration, spec.start_ts, spec.end_ts
+         ),
+     }
+ 
+ 
+ def count_reveals(path: Path, asset: str, duration: str, start_ts: int, end_ts: int) -> int:
+     """Holdout reveals logged for this asset and duration on a range overlapping
+@@ -188,22 +202,37 @@ def _write_json(path: Path, values: dict) -> None:
+         try:
+             os.replace(temp, path)
+             return
+         except PermissionError:  # Windows: a reader has the file open for a moment
+             if attempt == REPLACE_ATTEMPTS - 1:
+                 temp.unlink(missing_ok=True)
+                 raise
+             time.sleep(0.05)
+ 
+ 
+-def _positive(value) -> bool:
+-    return value is not None and value > 0
++def _above(value, limit) -> bool:
++    return value is not None and value > limit  # NaN compares false
++
++
++def _below(value, limit) -> bool:
++    return value is not None and value < limit
++
++
++def _at_least(value, limit) -> bool:
++    return value is not None and value >= limit
++
++
++def _ratio(row: dict) -> float | None:
++    total = row.get("folds_total")
++    if not total or row.get("folds_positive") is None:
++        return None
++    return row["folds_positive"] / total
+ 
+ 
+ def _recommendation_row(report: dict) -> dict | None:
+     key = report["recommendation"]
+     for row in report["leaderboard"]:
+         if row["key"] == key:
+             return row
+     return report.get("recommendation_row")
+ 
+ 
+@@ -213,21 +242,21 @@ def _with_edge(stats: dict) -> dict:
+ 
+ def _p_value(bets: pd.DataFrame) -> float:
+     n = len(bets)
+     break_even = float((bets["entry"] + bets["fee_ps"]).mean())
+     wins = int(bets["won"].sum())
+     return float(binomtest(wins, n, p=break_even, alternative="greater").pvalue)
+ 
+ 
+ def _ranked(cands: Mapping[str, pd.DataFrame]) -> list[tuple[str, pd.DataFrame]]:
+     live = [(key, bets) for key, bets in cands.items() if len(bets) > 0]
+-    return sorted(live, key=lambda item: (-score(item[1]), item[0]))
++    return sorted(live, key=lambda item: (-score(item[1]), -float(item[1]["pnl"].sum()), item[0]))
+ 
+ 
+ def _describe(key: str, settings_by_hash: Mapping[str, BacktestSettings]) -> str:
+     digest, filter_id = key.split("|", 1)
+     return f"{describe_settings(settings_by_hash[digest])} · {filter_id}"
+ 
+ 
+ def _row(key, bets, settings_by_hash, folds, p_holm) -> dict:
+     digest, filter_id = key.split("|", 1)
+     stats = summary(bets)
+@@ -255,20 +284,22 @@ def _row(key, bets, settings_by_hash, folds, p_holm) -> dict:
+ 
+ def _stability(wf: WalkForward, recommendation: str | None) -> float:
+     if recommendation is None or not wf.picks:
+         return 0.0
+     digest = recommendation.split("|")[0]
+     same = sum(1 for _, _, key in wf.picks if key is not None and key.split("|")[0] == digest)
+     return same / len(wf.picks)
+ 
+ 
+ def _equity(oos: pd.DataFrame) -> list[list[float]]:
++    if "start_ts" not in oos.columns or oos.empty:
++        return []
+     ordered = oos.sort_values("start_ts", kind="stable")
+     return [
+         [int(ts), float(total)]
+         for ts, total in zip(ordered["start_ts"], ordered["pnl"].cumsum(), strict=True)
+     ]
+ 
+ 
+ def _baselines(settings_by_hash, cands, wf) -> list[dict]:
+     rows = []
+     for key, bets in cands.items():
+diff --git a/src/po3bt/search/space.py b/src/po3bt/search/space.py
+index eeb0efe..2039c9b 100644
+--- a/src/po3bt/search/space.py
++++ b/src/po3bt/search/space.py
+@@ -57,25 +57,25 @@ def _base(spec: FinderSpec, **overrides) -> BacktestSettings:
+         premium=spec.premium,
+         latency_s=spec.latency_s,
+         stake=spec.stake,
+         price_cap=0.99,
+         **overrides,
+     )
+ 
+ 
+ def fixed_configs(spec: FinderSpec) -> list[BacktestSettings]:
+     configs = [_base(spec, signal=f) for f in spec.families if f != "baseline"]
+-    if "baseline" in spec.families:
+-        for name, ns in (("up", (1,)), ("down", (1,)), ("drift", (1,))):
+-            configs += [_base(spec, signal="baseline", baseline=name, baseline_n=n) for n in ns]
+-        for name in ("momentum", "mean_reversion"):
+-            configs += [_base(spec, signal="baseline", baseline=name, baseline_n=n) for n in (1, 2, 3)]
++    # the baselines are the bar the verdict compares against, so they are always run
++    for name, ns in (("up", (1,)), ("down", (1,)), ("drift", (1,))):
++        configs += [_base(spec, signal="baseline", baseline=name, baseline_n=n) for n in ns]
++    for name in ("momentum", "mean_reversion"):
++        configs += [_base(spec, signal="baseline", baseline=name, baseline_n=n) for n in (1, 2, 3)]
+     return configs
+ 
+ 
+ def _draw_tfs(rng: random.Random, available: list[str]) -> tuple[str, ...]:
+     size = rng.randint(1, min(MAX_TFS, len(available)))
+     return tuple(sorted(rng.sample(available, size), key=TF_SECONDS.__getitem__))
+ 
+ 
+ def _draw_rule(rng: random.Random, tfs: tuple[str, ...]) -> tuple[str, int]:
+     if len(tfs) == 1:
+diff --git a/tests/search/test_finder_report.py b/tests/search/test_finder_report.py
+index 97f3db0..6848f84 100644
+--- a/tests/search/test_finder_report.py
++++ b/tests/search/test_finder_report.py
+@@ -1,18 +1,18 @@
+ import copy
+ import json
+ from datetime import datetime, timezone
+ 
+ import pandas as pd
+ import pytest
+ 
+-from po3bt.search.evaluate import recommend, walk_forward
++from po3bt.search.evaluate import recommend, score, walk_forward
+ from po3bt.search.report import (
+     LEADERBOARD_SIZE,
+     REVEALS_ENV,
+     build_report,
+     count_reveals,
+     default_reveals_path,
+     reveal_holdout,
+     verdict,
+ )
+ from po3bt.search.spec import FinderError, FinderSpec, holdout_start
+@@ -88,25 +88,27 @@ def _report(cands, by_hash, folds=FOLDS):
+ 
+ def _handmade(**changes) -> dict:
+     row = {"key": "h|all|0.99", "folds_positive": 5, "folds_total": 6, "edge_plus_1c": 0.01}
+     report = {
+         "recommendation": "h|all|0.99",
+         "leaderboard": [row],
+         "walk_forward": {
+             "summary": {"n": 300, "edge": 0.05, "p_boot": 0.01, "pnl": 10.0},
+             "picks": [[0, 1, "h|all|0.99", "d"]],
+         },
+-        "baselines": [],
++        "baselines": [{"key": "b|all|0.99", "description": "BL", "oos": {"pnl": 1.0}}],
+     }
+     for name, value in changes.items():
+         section, _, field = name.partition("__")
+-        if field:
++        if section == "picks":
++            report["walk_forward"]["picks"] = value
++        elif field:
+             target = report["leaderboard"][0] if section == "row" else report["walk_forward"][section]
+             target[field] = value
+         else:
+             report[section] = value
+     return report
+ 
+ 
+ def test_verdict_clean_report_is_pre_holdout_pass():
+     assert verdict(_handmade(), None) == {"status": "pre_holdout_pass", "failed": []}
+ 
+@@ -124,22 +126,81 @@ def test_verdict_clean_report_with_good_holdout_is_tradeable():
+         ({"summary__n": 199}, None, "fewer than 200 walk-forward bets"),
+         ({"row__edge_plus_1c": 0.0}, None, "edge at +1¢ ≤ 0"),
+         ({"row__folds_positive": 3}, None, "positive in fewer than 60% of folds"),
+         ({}, {"edge": 0.0}, "holdout edge ≤ 0"),
+         ({}, {"edge": None}, "holdout edge ≤ 0"),
+     ],
+ )
+ def test_verdict_each_failure_gives_no_edge_with_its_message(changes, holdout, message):
+     result = verdict(_handmade(**changes), holdout)
+ 
+-    assert result["status"] == "no_edge"
+-    assert message in result["failed"]
++    assert result == {"status": "no_edge", "failed": [message]}
++
++
++@pytest.mark.parametrize("bad", [float("nan"), None])
++@pytest.mark.parametrize(
++    ("changes", "holdout", "message"),
++    [
++        ({"summary__edge": 1}, None, "walk-forward OOS edge ≤ 0"),
++        ({"summary__p_boot": 1}, None, "walk-forward p_boot ≥ 0.05"),
++        ({"summary__n": 1}, None, "fewer than 200 walk-forward bets"),
++        ({"row__edge_plus_1c": 1}, None, "edge at +1¢ ≤ 0"),
++        ({"row__folds_positive": 1}, None, "positive in fewer than 60% of folds"),
++        ({}, {"edge": 1}, "holdout edge ≤ 0"),
++    ],
++)
++def test_verdict_nan_or_missing_numbers_never_pass(changes, holdout, message, bad):
++    changes = {name: bad for name in changes}
++    holdout = None if holdout is None else {"edge": bad}
++
++    result = verdict(_handmade(**changes), holdout)
++
++    assert result == {"status": "no_edge", "failed": [message]}
++
++
++def test_verdict_without_baselines_fails():
++    result = verdict(_handmade(baselines=[]), None)
++
++    assert result == {"status": "no_edge", "failed": ["no baselines to compare against"]}
++
++
++def test_verdict_baseline_picked_in_only_some_folds_still_counts():
++    picks = [[0, 1, "b|NY|0.55", "d"], [1, 2, "h|all|0.99", "d"], [2, 3, "h|all|0.99", "d"]]
++    baselines = [{"key": "b|all|0.99", "description": "BL", "oos": {"pnl": 999.0}}]
++
++    result = verdict(_handmade(picks=picks, baselines=baselines), None)
++
++    assert result == {"status": "no_edge", "failed": ["a baseline beat the walk-forward: BL"]}
++
++
++def test_verdict_baseline_picked_in_every_fold_is_exempt_whatever_the_filter():
++    picks = [[0, 1, "b|NY|0.55", "d"], [1, 2, "b|all|0.99", "d"], [2, 3, None, None]]
++    baselines = [{"key": "b|all|0.99", "description": "BL", "oos": {"pnl": 999.0}}]
++
++    assert verdict(_handmade(picks=picks, baselines=baselines), None)["failed"] == []
++
++
++def test_verdict_zero_folds_fails_without_dividing():
++    result = verdict(_handmade(row__folds_total=0, row__folds_positive=0), None)
++
++    assert result == {
++        "status": "no_edge",
++        "failed": ["positive in fewer than 60% of folds"],
++    }
++
++
++def test_verdict_reads_the_recommendation_row_when_it_is_not_on_the_leaderboard():
++    report = _handmade()
++    report["recommendation_row"] = report["leaderboard"][0]
++    report["leaderboard"] = []
++
++    assert verdict(report, None) == {"status": "pre_holdout_pass", "failed": []}
+ 
+ 
+ def test_verdict_exactly_sixty_percent_of_folds_passes():
+     result = verdict(_handmade(row__folds_positive=3, row__folds_total=5), None)
+ 
+     assert result["status"] == "pre_holdout_pass"
+ 
+ 
+ def test_verdict_baseline_with_greater_or_equal_pnl_beats_the_walk_forward():
+     baselines = [{"key": "b|all|0.99", "description": "BL", "oos": {"pnl": 10.0}}]
+@@ -202,35 +263,48 @@ def test_build_report_caps_leaderboard_orders_by_score_and_holm_is_not_smaller()
+     report = _report(cands, by_hash)
+ 
+     rows = report["leaderboard"]
+     assert len(rows) == LEADERBOARD_SIZE
+     scores = [r["score"] for r in rows]
+     assert scores == sorted(scores, reverse=True)
+     assert all(r["p_holm"] >= r["p_value"] for r in rows)
+     assert any(r["p_holm"] > r["p_value"] for r in rows)
+ 
+ 
+-def test_build_report_stability_is_share_of_picks_with_the_recommended_hash():
+-    strong, _, by_hash, cands = _strong_world()
+-    other = _settings(signal="mid", stake=7.0)
+-    by_hash[other.settings_hash()] = other
+-    # strong in weeks 0-4 only; the other one is better from week 5 on
+-    cands[_key(strong)] = _weeks(range(8), 40, 5)
+-    cands[_key(other)] = _weeks(range(8), 40, 5, entry=0.45)
++def _weekly_wins(wins_per_week, per_week=40) -> pd.DataFrame:
++    rows = []
++    for week, wins in enumerate(wins_per_week):
++        for j in range(per_week):
++            rows.append((MONDAY + week * WEEK + (j % 7) * DAY + j * 10, j < wins, 0.5))
++    return _bets(rows)
++
++
++def test_build_report_stability_compares_hashes_not_keys():
++    first = _settings(signal="mid")
++    second = _settings(signal="mid", stake=7.0)
++    by_hash = {first.settings_hash(): first, second.settings_hash(): second}
++    # picks for folds 2..7: second x4 (strong early, then fading), first|all x1, first|NY x1
++    cands = {
++        _key(second): _weekly_wins([40, 40, 40, 40, 0, 0, 0, 0]),
++        _key(first, "all|0.99"): _weekly_wins([28] * 8),
++        _key(first, "NY|0.99"): _weekly_wins([20, 20, 20, 20, 40, 40, 40, 40]),
++    }
+ 
+     report = _report(cands, by_hash)
+ 
+-    recommended = report["recommendation"].split("|")[0]
+-    picks = report["walk_forward"]["picks"]
+-    expected = sum(p[2].split("|")[0] == recommended for p in picks) / len(picks)
+-    assert report["walk_forward"]["stability"] == pytest.approx(expected)
+-    assert 0 < len(picks) == 6
++    picked = [p[2] for p in report["walk_forward"]["picks"]]
++    assert picked == [
++        _key(second), _key(second), _key(second), _key(second),
++        _key(first, "all|0.99"), _key(first, "NY|0.99"),
++    ]  # fmt: skip
++    assert report["recommendation"] == _key(first, "NY|0.99")
++    assert report["walk_forward"]["stability"] == pytest.approx(2 / 6)
+ 
+ 
+ def test_build_report_equity_is_cumulative_oos_pnl_in_time_order():
+     _, _, by_hash, cands = _strong_world()
+ 
+     equity = _report(cands, by_hash)["walk_forward"]["equity"]
+ 
+     assert len(equity) == 240
+     assert [e[0] for e in equity] == sorted(e[0] for e in equity)
+     assert equity[-1][1] == pytest.approx(240 * 0.8 * 0.5 - 240 * 0.2 * 0.5)
+@@ -255,20 +329,66 @@ def test_build_report_unpicked_baseline_with_more_pnl_gives_no_edge():
+             rows.append((MONDAY + week * WEEK + (j % 7) * DAY + j, j % 20 < 11, 0.5))
+     cands[_key(baseline)] = _bets(rows)
+ 
+     report = _report(cands, by_hash)
+ 
+     assert report["recommendation"] == _key(strong)
+     assert report["verdict"]["status"] == "no_edge"
+     assert report["verdict"]["failed"] == [f"a baseline beat the walk-forward: {report['baselines'][0]['description']}"]
+ 
+ 
++def test_build_report_ties_on_score_break_by_pnl_then_key():
++    low, high = _settings(signal="mid"), _settings(signal="mid", stake=7.0)
++    by_hash = {x.settings_hash(): x for x in (low, high)}
++    frame = _weeks(range(8), 20, 5)
++    rich = frame.assign(pnl=frame["pnl"] * 2)
++    # the richer candidate has the later key, so a plain key tie-break would put it second
++    first, second = sorted([_key(low), _key(high)])
++    cands = {first: frame, second: rich}
++
++    rows = _report(cands, by_hash)["leaderboard"]
++
++    assert [r["key"] for r in rows] == [second, first]
++
++
++def test_build_report_rejects_candidates_with_holdout_bets():
++    strong, _, by_hash, cands = _strong_world()
++    leak = _bets([(holdout_start(SPEC), True, 0.5)])
++    cands[_key(strong)] = pd.concat([cands[_key(strong)], leak])
++
++    with pytest.raises(ValueError, match="holdout"):
++        _report(cands, by_hash)
++
++
++def test_build_report_keeps_the_recommendation_row_when_it_ranks_below_the_leaderboard():
++    by_hash, cands = {}, {}
++    for i in range(30):
++        settings = _settings(signal="mid", stake=float(i + 1))
++        by_hash[settings.settings_hash()] = settings
++        cands[_key(settings)] = _weeks(range(8), 20, 3 + i % 4)
++    wf = walk_forward(cands, FOLDS, SPEC.min_bets_per_fold)
++    last = max(cands, key=lambda k: (-score(cands[k]), -cands[k]["pnl"].sum(), k))
++
++    report = build_report(SPEC, by_hash, cands, FOLDS, wf, last)
++
++    assert last not in [r["key"] for r in report["leaderboard"]]
++    assert report["recommendation_row"]["key"] == last
++
++
++def test_build_report_with_no_candidates_has_empty_equity():
++    report = build_report(SPEC, {}, {}, FOLDS, walk_forward({}, FOLDS, 5), None)
++
++    assert report["walk_forward"]["equity"] == []
++    assert report["verdict"]["status"] == "no_edge"
++    json.dumps(report, allow_nan=False)
++
++
+ def test_build_report_without_enough_bets_has_no_recommendation():
+     strong, _, by_hash, _ = _strong_world()
+     cands = {_key(strong): _weeks(range(8), 1, 5)}
+ 
+     report = _report(cands, by_hash)
+ 
+     assert report["recommendation"] is None
+     assert report["verdict"] == {"status": "no_edge", "failed": ["no candidate had enough bets"]}
+     json.dumps(report, allow_nan=False)
+ 
+@@ -335,21 +455,34 @@ def test_reveal_holdout_counts_reveals_and_logs_them(tmp_path):
+ 
+     first = reveal_holdout(run_dir, bets_dir, reveals)
+     second = reveal_holdout(run_dir, bets_dir, reveals)
+ 
+     assert (first["reveals"], second["reveals"]) == (1, 2)
+     lines = [json.loads(line) for line in reveals.read_text().splitlines()]
+     assert lines[0]["kind"] == "holdout_reveal"
+     assert lines[0]["asset"] == "btc"
+     assert lines[0]["duration"] == "5m"
+     assert lines[0]["key"] == _key(_settings(signal="mid"))
+-    assert {"start_ts", "end_ts", "timestamp"} <= set(lines[0])
++    assert set(lines[0]) == {"kind", "asset", "duration", "start_ts", "end_ts", "key", "timestamp"}
++    assert (lines[0]["start_ts"], lines[0]["end_ts"]) == (SPEC.start_ts, SPEC.end_ts)
++
++
++def test_reveal_holdout_leaves_the_report_alone_when_the_log_cannot_be_written(tmp_path):
++    _, run_dir, bets_dir = _holdout_world(tmp_path)
++    blocker = tmp_path / "blocker"
++    blocker.write_text("a file, not a directory")
++    before = (run_dir / "report.json").read_text()
++
++    with pytest.raises(OSError):
++        reveal_holdout(run_dir, bets_dir, blocker / "reveals.jsonl")
++
++    assert (run_dir / "report.json").read_text() == before
+ 
+ 
+ def test_reveal_holdout_without_recommendation_raises(tmp_path):
+     strong, _, by_hash, _ = _strong_world()
+     report = _report({_key(strong): _weeks(range(8), 1, 5)}, by_hash)
+     run_dir = _run_dir(tmp_path, report)
+ 
+     with pytest.raises(FinderError, match="nothing to reveal: no recommendation"):
+         reveal_holdout(run_dir, tmp_path, tmp_path / "reveals.jsonl")
+ 
+diff --git a/tests/search/test_finder_space.py b/tests/search/test_finder_space.py
+index 347e4ba..3ec3b30 100644
+--- a/tests/search/test_finder_space.py
++++ b/tests/search/test_finder_space.py
+@@ -40,21 +40,24 @@ def test_fixed_configs_with_all_families_is_three_plus_nine():
+     baselines = [(c.baseline, c.baseline_n) for c in configs if c.signal == "baseline"]
+     assert len(baselines) == 9
+     assert ("up", 1) in baselines
+     assert ("down", 1) in baselines
+     assert ("drift", 1) in baselines
+     assert {("momentum", n) for n in (1, 2, 3)} <= set(baselines)
+     assert {("mean_reversion", n) for n in (1, 2, 3)} <= set(baselines)
+ 
+ 
+ def test_fixed_configs_respects_the_families():
+-    assert [c.signal for c in fixed_configs(make(families=("smt",)))] == ["smt"]
++    signals = [c.signal for c in fixed_configs(make(families=("mid",)))]
++
++    assert signals == ["mid"] + ["baseline"] * 9
++    assert [c.signal for c in fixed_configs(make(families=("baseline",)))] == ["baseline"] * 9
+ 
+ 
+ def test_sample_configs_is_deterministic_per_seed():
+     spec = make(budget=40, seed=3)
+ 
+     first = [c.settings_hash() for c in sample_configs(spec)]
+     second = [c.settings_hash() for c in sample_configs(spec)]
+     other = [c.settings_hash() for c in sample_configs(make(budget=40, seed=4))]
+ 
+     assert first == second
+@@ -95,23 +98,24 @@ def test_sample_configs_draw_intrabar_only_when_asked():
+     after_close = sample_configs(make(budget=60))
+     both = sample_configs(make(budget=120, modes=("after_close", "intrabar")))
+ 
+     assert {c.mode for c in after_close} == {"after_close"}
+     assert {c.mode for c in both} == {"after_close", "intrabar"}
+     assert all(c.signal != "baseline" for c in both if c.mode == "intrabar")
+     assert all(c.confluence_k == 0 for c in both if c.mode == "intrabar")
+ 
+ 
+ def test_sample_configs_smt_cycles_run_on_a_drawn_timeframe():
+-    drawn = sample_configs(make(budget=80, families=("smt", "confluence")))[2:]  # after the fixed
++    fixed = 2 + 9  # two families and the nine baselines
++    drawn = sample_configs(make(budget=80, families=("smt", "confluence")))[fixed:]
+ 
+-    assert len(drawn) == 78
++    assert len(drawn) == 69
+     for c in drawn:
+         secs = [TF_SECONDS[tf] for tf in c.smt_tfs]
+         assert all(any(runs_on(cy, s) for s in secs) for cy in c.smt.cycles)
+         assert 1 <= c.smt.min_corr <= 3
+ 
+ 
+ def test_sample_configs_respect_ranges():
+     for c in sample_configs(make(budget=80, modes=("after_close", "intrabar"))):
+         assert 1 <= len(c.tfs) <= 3
+         assert len(c.tfs) > 1 or c.rule == "any"

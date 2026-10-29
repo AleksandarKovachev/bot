@@ -1,0 +1,723 @@
+# Review package: snapshot t6a-base..t6a-head
+
+## Stat
+ /dev/null => src/po3bt/jobs.py | 198 ++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++
+ 1 file changed, 198 insertions(+)
+ src/po3bt/data/sync.py | 73 ++++++++++++++++++++++++++++++++++++++++++++++---------------------------
+ 1 file changed, 46 insertions(+), 27 deletions(-)
+ src/po3bt/data/sync_trades.py | 22 ++++++++++++++++------
+ 1 file changed, 16 insertions(+), 6 deletions(-)
+ /dev/null => tests/test_jobs.py | 161 +++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++
+ 1 file changed, 161 insertions(+)
+ tests/data/test_sync.py | 102 ++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++
+ 1 file changed, 102 insertions(+)
+
+## Diff
+diff --git a/src/po3bt/jobs.py b/src/po3bt/jobs.py
+new file mode 100644
+index 0000000..1098b19
+--- /dev/null
++++ b/src/po3bt/jobs.py
+@@ -0,0 +1,198 @@
++import json
++import os
++import secrets
++import signal
++import subprocess
++import sys
++import time
++from collections.abc import Sequence
++from dataclasses import asdict, dataclass, fields
++from datetime import datetime, timezone
++from pathlib import Path
++
++JOBS_ENV = "PO3BT_JOBS"
++REPO_DIR = Path(__file__).resolve().parents[2]  # src/po3bt/jobs.py is in the repository
++RUNNING, DONE, FAILED, STOPPED = "running", "done", "failed", "stopped"
++WINDOWS = sys.platform == "win32"
++STILL_ACTIVE = 259
++PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
++REPLACE_ATTEMPTS = 20
++
++
++@dataclass
++class JobState:
++    id: str
++    kind: str
++    argv: list[str]
++    state: str  # running, done, failed or stopped
++    done: int
++    total: int
++    message: str
++    pid: int
++    started: str
++    finished: str | None
++    error: str | None
++    lock: str | None
++
++
++class JobBusy(Exception):
++    """A live job already holds the lock."""
++
++
++def default_jobs_dir() -> Path:
++    return Path(os.environ.get(JOBS_ENV) or REPO_DIR / "runs" / "jobs")
++
++
++def _now() -> str:
++    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
++
++
++def _write(path: Path, values: dict) -> None:
++    temp = path.with_name(f"{path.name}.{os.getpid()}.tmp")
++    temp.write_text(json.dumps(values))
++    for attempt in range(REPLACE_ATTEMPTS):
++        try:
++            os.replace(temp, path)
++            return
++        except PermissionError:  # Windows: a reader has the file open for a moment
++            if attempt == REPLACE_ATTEMPTS - 1:
++                temp.unlink(missing_ok=True)
++                raise
++            time.sleep(0.05)
++
++
++def pid_alive(pid: int) -> bool:
++    if pid <= 0:
++        return False
++    if WINDOWS:
++        return _windows_pid_alive(pid)
++    try:
++        os.kill(pid, 0)
++    except ProcessLookupError:
++        return False
++    except PermissionError:
++        return True
++    return True
++
++
++def _windows_pid_alive(pid: int) -> bool:
++    import ctypes
++    from ctypes import wintypes
++
++    kernel32 = ctypes.windll.kernel32
++    kernel32.OpenProcess.restype = wintypes.HANDLE
++    handle = kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
++    if not handle:
++        return False
++    try:
++        code = wintypes.DWORD()
++        if not kernel32.GetExitCodeProcess(handle, ctypes.byref(code)):
++            return False
++        return code.value == STILL_ACTIVE
++    finally:
++        kernel32.CloseHandle(handle)
++
++
++def read_job(path: Path) -> JobState:
++    try:
++        values = json.loads(path.read_text())
++        state = JobState(**{field.name: values[field.name] for field in fields(JobState)})
++    except (OSError, ValueError, KeyError, TypeError):
++        return JobState(
++            id=path.stem, kind="", argv=[], state=FAILED, done=0, total=0, message="",
++            pid=0, started="", finished=None, error="unreadable job file", lock=None,
++        )  # fmt: skip
++    if state.state == RUNNING and not pid_alive(state.pid):
++        state.state = STOPPED
++    return state
++
++
++def list_jobs(jobs_dir: Path) -> list[JobState]:
++    """The jobs in jobs_dir, newest first (ids start with their UTC start time)."""
++    paths = sorted(jobs_dir.glob("*.json"), key=lambda path: path.stem, reverse=True)
++    return [read_job(path) for path in paths]
++
++
++def start_job(
++    kind: str, argv: Sequence[str], jobs_dir: Path, lock: str | None = None
++) -> JobState:
++    """Spawn `python *argv --job-file <job file>` detached and return its state.
++
++    Raises JobBusy when a running job holds the lock.
++    """
++    jobs_dir.mkdir(parents=True, exist_ok=True)
++    if lock is not None and any(
++        job.lock == lock and job.state == RUNNING for job in list_jobs(jobs_dir)
++    ):
++        raise JobBusy(lock)
++    job_id = f"{datetime.now(timezone.utc):%Y%m%d-%H%M%S}-{secrets.token_hex(3)}"
++    path = jobs_dir / f"{job_id}.json"
++    state = JobState(
++        id=job_id, kind=kind, argv=list(argv), state=RUNNING, done=0, total=0, message="",
++        pid=0, started=_now(), finished=None, error=None, lock=lock,
++    )  # fmt: skip
++    _write(path, asdict(state))
++    command = [sys.executable, *argv, "--job-file", str(path)]
++    if WINDOWS:
++        flags = (
++            subprocess.DETACHED_PROCESS
++            | subprocess.CREATE_NEW_PROCESS_GROUP
++            | subprocess.CREATE_NO_WINDOW
++        )
++        options = {"creationflags": flags}
++    else:
++        options = {"start_new_session": True}
++    with (jobs_dir / f"{job_id}.log").open("wb") as log:
++        process = subprocess.Popen(
++            command, stdin=subprocess.DEVNULL, stdout=log, stderr=log, **options
++        )
++    state.pid = process.pid
++    values = json.loads(path.read_text())
++    if values["pid"] in (0, state.pid):  # the job has not yet written its own pid
++        values["pid"] = state.pid
++        _write(path, values)
++    return state
++
++
++class JobReporter:
++    """Writes a job's progress into its job file; every write replaces the file atomically."""
++
++    def __init__(self, path: Path) -> None:
++        self._path = path
++
++    def _update(self, **changes) -> None:
++        values = json.loads(self._path.read_text())
++        values["pid"] = os.getpid()
++        values.update(changes)
++        _write(self._path, values)
++
++    def progress(self, done: int, total: int, message: str = "") -> None:
++        self._update(done=done, total=total, message=message)
++
++    def finish(self, message: str = "") -> None:
++        changes = {"state": DONE, "finished": _now()}
++        if message:
++            changes["message"] = message
++        self._update(**changes)
++
++    def fail(self, error: str) -> None:
++        self._update(state=FAILED, finished=_now(), error=error)
++
++
++def stop_job(state: JobState, jobs_dir: Path) -> None:
++    """Kill the job's process tree and mark it stopped."""
++    if WINDOWS:
++        subprocess.run(
++            ["taskkill", "/PID", str(state.pid), "/T", "/F"],
++            capture_output=True,
++            check=False,
++        )
++    else:
++        try:
++            os.killpg(state.pid, signal.SIGTERM)
++        except ProcessLookupError:
++            pass
++    path = jobs_dir / f"{state.id}.json"
++    values = json.loads(path.read_text())
++    values.update(state=STOPPED, finished=_now())
++    _write(path, values)
+diff --git a/src/po3bt/data/sync.py b/src/po3bt/data/sync.py
+index ea1501c..38dff8d 100644
+--- a/src/po3bt/data/sync.py
++++ b/src/po3bt/data/sync.py
+@@ -15,20 +15,21 @@ from po3bt.data.binance import load_1m
+ from po3bt.data.polymarket import (
+     FetchError,
+     MalformedEvent,
+     Market,
+     PermanentFetchError,
+     PolymarketClient,
+     parse_event,
+     slug_for,
+     window_starts,
+ )
++from po3bt.jobs import JobReporter
+ 
+ BATCH_SIZE = 500
+ WORKERS = 8
+ PRICE_LEAD_S = 300  # prices are fetched from this long before the window opens...
+ PRICE_TRAIL_S = 60  # ...until this long after it closes
+ RESOLVED_OUTCOMES = (0, 1)
+ UNRESOLVED = -1
+ 
+ # UTC midnight from which each duration's markets charge fees; fee-free after it is suspect.
+ FEE_LAUNCH_TS = {
+@@ -325,60 +326,78 @@ def _utc_midnight(text: str) -> int:
+     except ValueError:
+         raise argparse.ArgumentTypeError(f"expected YYYY-MM-DD, got {text!r}") from None
+     return int(day.replace(tzinfo=timezone.utc).timestamp())
+ 
+ 
+ def _build_parser() -> argparse.ArgumentParser:
+     parser = argparse.ArgumentParser(
+         prog="python -m po3bt.data.sync",
+         description="Download Polymarket Up/Down markets and Binance 1m candles into the cache.",
+     )
+-    parser.add_argument("--asset", required=True, choices=sorted(BINANCE_SYMBOLS))
+-    parser.add_argument("--duration", required=True, choices=DURATIONS)
++    parser.add_argument("--asset", required=True, nargs="+", choices=sorted(BINANCE_SYMBOLS))
++    parser.add_argument("--duration", required=True, nargs="+", choices=DURATIONS)
+     parser.add_argument("--start", required=True, type=_utc_midnight, help="YYYY-MM-DD, 00:00Z")
+     parser.add_argument(
+         "--end", required=True, type=_utc_midnight, help="YYYY-MM-DD, 00:00Z, exclusive"
+     )
+     parser.add_argument(
+         "--cache-dir", type=Path, help=f"default: ${CACHE_ENV} if set, else ./data"
+     )
++    parser.add_argument("--job-file", type=Path, help="report progress to this job file")
+     return parser
+ 
+ 
+-def _print_progress(done: int, total: int) -> None:
+-    print(f"fetched {done}/{total} slugs", flush=True)
++def progress_printer(
++    asset: str, duration: str, reporter: JobReporter | None
++) -> Callable[[int, int], None]:
++    """Print each batch, and also report it to the job when there is one."""
++
++    def report(done: int, total: int) -> None:
++        print(f"fetched {done}/{total} slugs", flush=True)
++        if reporter is not None:
++            reporter.progress(done, total, f"{asset} {duration}: {done}/{total} slugs")
++
++    return report
+ 
+ 
+ def main(argv: Sequence[str] | None = None) -> int:
+     parser = _build_parser()
+     args = parser.parse_args(argv)
+     if args.end <= args.start:
+         parser.error("--end must be after --start")
+     cache_dir = args.cache_dir or default_cache_dir()
+-
+-    try:
+-        report = sync_polymarket(
+-            args.asset,
+-            args.duration,
+-            args.start,
+-            args.end,
+-            cache_dir,
+-            PolymarketClient(),
+-            progress=_print_progress,
+-        )
+-    except FetchError as exc:
+-        print(f"Polymarket sync aborted, rerun to resume: {exc}", file=sys.stderr)
+-        return 1
+-    print(report)
+-    warning = sync_warning(report)
+-    if warning:
+-        print(f"WARNING: {warning}", file=sys.stderr)
+-
+-    counts = sync_binance(args.asset, args.start, args.end, cache_dir)
+-    print("Binance 1m rows:")
+-    for symbol, rows in counts.items():
+-        print(f"  {symbol}: {rows}")
++    reporter = JobReporter(args.job_file) if args.job_file else None
++
++    for asset in args.asset:
++        for duration in args.duration:
++            try:
++                report = sync_polymarket(
++                    asset,
++                    duration,
++                    args.start,
++                    args.end,
++                    cache_dir,
++                    PolymarketClient(),
++                    progress=progress_printer(asset, duration, reporter),
++                )
++            except FetchError as exc:
++                print(f"Polymarket sync aborted, rerun to resume: {exc}", file=sys.stderr)
++                if reporter is not None:
++                    reporter.fail(str(exc))
++                return 1
++            print(report)
++            warning = sync_warning(report)
++            if warning:
++                print(f"WARNING: {warning}", file=sys.stderr)
++
++    for asset in args.asset:
++        counts = sync_binance(asset, args.start, args.end, cache_dir)
++        print("Binance 1m rows:")
++        for symbol, rows in counts.items():
++            print(f"  {symbol}: {rows}")
++    if reporter is not None:
++        reporter.finish()
+     return 0
+ 
+ 
+ if __name__ == "__main__":
+     raise SystemExit(main())
+diff --git a/src/po3bt/data/sync_trades.py b/src/po3bt/data/sync_trades.py
+index 9dfc188..5a5669d 100644
+--- a/src/po3bt/data/sync_trades.py
++++ b/src/po3bt/data/sync_trades.py
+@@ -1,57 +1,67 @@
+ import argparse
+ import sys
+ from collections.abc import Sequence
+ from pathlib import Path
+ 
+ from po3bt.data.polymarket import FetchError, PolymarketClient
+-from po3bt.data.sync import BINANCE_SYMBOLS, CACHE_ENV, DURATIONS, default_cache_dir, sync_trades
++from po3bt.data.sync import (
++    BINANCE_SYMBOLS,
++    CACHE_ENV,
++    DURATIONS,
++    default_cache_dir,
++    progress_printer,
++    sync_trades,
++)
++from po3bt.jobs import JobReporter
+ 
+ 
+ def _build_parser() -> argparse.ArgumentParser:
+     parser = argparse.ArgumentParser(
+         prog="python -m po3bt.data.sync_trades",
+         description="Download Polymarket taker trades of already-synced markets into the cache.",
+     )
+     parser.add_argument("--asset", required=True, choices=sorted(BINANCE_SYMBOLS))
+     parser.add_argument("--duration", required=True, choices=DURATIONS)
+     parser.add_argument("--slugs-file", required=True, type=Path, help="one market slug per line")
+     parser.add_argument(
+         "--cache-dir", type=Path, help=f"default: ${CACHE_ENV} if set, else ./data"
+     )
++    parser.add_argument("--job-file", type=Path, help="report progress to this job file")
+     return parser
+ 
+ 
+-def _print_progress(done: int, total: int) -> None:
+-    print(f"fetched {done}/{total} slugs", flush=True)
+-
+-
+ def main(argv: Sequence[str] | None = None) -> int:
+     args = _build_parser().parse_args(argv)
+     cache_dir = args.cache_dir or default_cache_dir()
+     lines = args.slugs_file.read_text().splitlines()
+     slugs = [line.strip() for line in lines if line.strip()]
++    reporter = JobReporter(args.job_file) if args.job_file else None
+ 
+     try:
+         report = sync_trades(
+             args.asset,
+             args.duration,
+             slugs,
+             cache_dir,
+             PolymarketClient(),
+-            progress=_print_progress,
++            progress=progress_printer(args.asset, args.duration, reporter),
+         )
+     except FetchError as exc:
+         print(f"Trades sync aborted, rerun to resume: {exc}", file=sys.stderr)
++        if reporter is not None:
++            reporter.fail(str(exc))
+         return 1
+     print(report)
+     if report.failed:
+         print(
+             f"WARNING: {report.failed} slugs were refused by the API and not stored; "
+             "they are retried on the next sync (failed).",
+             file=sys.stderr,
+         )
++    if reporter is not None:
++        reporter.finish()
+     return 0
+ 
+ 
+ if __name__ == "__main__":
+     raise SystemExit(main())
+diff --git a/tests/test_jobs.py b/tests/test_jobs.py
+new file mode 100644
+index 0000000..fc4179a
+--- /dev/null
++++ b/tests/test_jobs.py
+@@ -0,0 +1,161 @@
++import json
++import subprocess
++import sys
++import time
++
++import pytest
++
++from po3bt import jobs
++from po3bt.jobs import JobBusy, JobReporter, JobState, list_jobs, pid_alive, read_job, start_job, stop_job
++
++REPORTING_SCRIPT = (
++    "import sys; from po3bt.jobs import JobReporter; "
++    "r = JobReporter(__import__('pathlib').Path(sys.argv[-1])); "
++    "r.progress(1, 2, 'half'); r.finish()"
++)
++
++
++def wait_for(predicate, timeout=30.0):
++    deadline = time.monotonic() + timeout
++    while time.monotonic() < deadline:
++        if predicate():
++            return True
++        time.sleep(0.1)
++    return False
++
++
++def job_path(jobs_dir, state):
++    return jobs_dir / f"{state.id}.json"
++
++
++def write_job(jobs_dir, **fields):
++    values = {
++        "id": "20260101-000000-abcdef",
++        "kind": "t",
++        "argv": [],
++        "state": "running",
++        "done": 0,
++        "total": 0,
++        "message": "",
++        "pid": 0,
++        "started": "2026-01-01T00:00:00Z",
++        "finished": None,
++        "error": None,
++        "lock": None,
++    }
++    values.update(fields)
++    jobs_dir.mkdir(parents=True, exist_ok=True)
++    path = jobs_dir / f"{values['id']}.json"
++    path.write_text(json.dumps(values))
++    return path
++
++
++def exited_pid():
++    process = subprocess.Popen([sys.executable, "-c", "pass"])
++    process.wait()
++    return process.pid
++
++
++def test_default_jobs_dir_uses_env_then_repo_runs(monkeypatch, tmp_path):
++    monkeypatch.setenv(jobs.JOBS_ENV, str(tmp_path / "env-jobs"))
++    assert jobs.default_jobs_dir() == tmp_path / "env-jobs"
++
++    monkeypatch.delenv(jobs.JOBS_ENV)
++    assert jobs.default_jobs_dir() == jobs.REPO_DIR / "runs" / "jobs"
++    assert (jobs.REPO_DIR / "pyproject.toml").exists()
++
++
++def test_job_reports_progress_and_finishes(tmp_path):
++    state = start_job("t", ["-c", REPORTING_SCRIPT], tmp_path)
++    try:
++        assert wait_for(lambda: read_job(job_path(tmp_path, state)).state == "done")
++        final = read_job(job_path(tmp_path, state))
++    finally:
++        stop_job_quietly(state, tmp_path)
++
++    assert (final.done, final.total, final.message) == (1, 2, "half")
++    assert final.finished is not None
++    assert final.kind == "t"
++    assert final.argv[0] == "-c"
++    assert (tmp_path / f"{state.id}.log").exists()
++
++
++def stop_job_quietly(state, jobs_dir):
++    if pid_alive(state.pid):
++        stop_job(state, jobs_dir)
++
++
++def test_dead_running_job_reads_stopped_and_frees_its_lock(tmp_path):
++    path = write_job(tmp_path, pid=exited_pid(), lock="sync-btc-5m")
++
++    assert read_job(path).state == "stopped"
++    state = start_job("t", ["-c", "pass"], tmp_path, lock="sync-btc-5m")
++    wait_for(lambda: not pid_alive(state.pid))
++
++    assert state.lock == "sync-btc-5m"
++
++
++def test_live_lock_raises_job_busy_and_stop_job_ends_it(tmp_path):
++    state = start_job("t", ["-c", "import time; time.sleep(60)"], tmp_path, lock="L")
++    try:
++        assert pid_alive(state.pid)
++        with pytest.raises(JobBusy):
++            start_job("t", ["-c", "pass"], tmp_path, lock="L")
++        start_job("t", ["-c", "pass"], tmp_path, lock="other")
++
++        stop_job(state, tmp_path)
++
++        assert wait_for(lambda: not pid_alive(state.pid))
++        assert read_job(job_path(tmp_path, state)).state == "stopped"
++    finally:
++        stop_job_quietly(state, tmp_path)
++
++
++def test_unreadable_job_file_reads_failed(tmp_path):
++    path = tmp_path / "bad.json"
++    path.write_text("{not json")
++
++    state = read_job(path)
++
++    assert state.state == "failed"
++    assert state.error == "unreadable job file"
++
++
++def test_list_jobs_is_newest_first(tmp_path):
++    write_job(tmp_path, id="20260101-000000-aaaaaa", state="done")
++    write_job(tmp_path, id="20260102-000000-bbbbbb", state="done")
++
++    assert [job.id for job in list_jobs(tmp_path)] == [
++        "20260102-000000-bbbbbb",
++        "20260101-000000-aaaaaa",
++    ]
++    assert list_jobs(tmp_path / "missing") == []
++
++
++def test_reporter_fail_records_the_error_and_keeps_the_rest(tmp_path):
++    path = write_job(tmp_path, pid=exited_pid(), kind="sync", lock="x")
++
++    JobReporter(path).progress(3, 9, "m")
++    JobReporter(path).fail("boom")
++
++    state = read_job(path)
++    assert (state.state, state.error, state.done, state.total) == ("failed", "boom", 3, 9)
++    assert (state.kind, state.lock) == ("sync", "x")
++    assert state.finished is not None
++    assert not list(tmp_path.glob("*.tmp"))
++
++
++def test_pid_alive_for_self_and_an_exited_process():
++    import os
++
++    assert pid_alive(os.getpid())
++    assert not pid_alive(exited_pid())
++
++
++def test_job_state_is_a_dataclass_of_the_documented_fields():
++    fields = list(JobState.__dataclass_fields__)
++
++    assert fields == [
++        "id", "kind", "argv", "state", "done", "total", "message", "pid",
++        "started", "finished", "error", "lock",
++    ]  # fmt: skip
+diff --git a/tests/data/test_sync.py b/tests/data/test_sync.py
+index e03cc12..0509cc5 100644
+--- a/tests/data/test_sync.py
++++ b/tests/data/test_sync.py
+@@ -709,20 +709,122 @@ def test_cli_fetch_error_returns_nonzero(tmp_path, monkeypatch, capsys):
+ 
+ 
+ def test_cli_rejects_an_empty_range(tmp_path):
+     with pytest.raises(SystemExit):
+         main(
+             ["--asset", "btc", "--duration", "5m", "--start", "2026-10-21", "--end", "2026-10-21",
+              "--cache-dir", str(tmp_path)]
+         )  # fmt: skip
+ 
+ 
++def test_cli_syncs_every_asset_duration_pair_in_order(tmp_path, monkeypatch):
++    seen = []
++
++    def fake_sync_polymarket(asset, duration, start_ts, end_ts, cache_dir, client, progress):
++        seen.append(("pm", asset, duration))
++        return SyncReport(fetched=1, skipped_existing=0, missing=0, unresolved=0)
++
++    def fake_sync_binance(asset, start_ts, end_ts, cache_dir):
++        seen.append(("bn", asset))
++        return {}
++
++    monkeypatch.setattr(sync, "sync_polymarket", fake_sync_polymarket)
++    monkeypatch.setattr(sync, "sync_binance", fake_sync_binance)
++    monkeypatch.setattr(sync, "PolymarketClient", lambda: object())
++
++    code = main(
++        ["--asset", "btc", "eth", "--duration", "5m", "15m", "--start", "2026-10-20",
++         "--end", "2026-10-21", "--cache-dir", str(tmp_path)]
++    )  # fmt: skip
++
++    assert code == 0
++    assert [entry for entry in seen if entry[0] == "pm"] == [
++        ("pm", "btc", "5m"), ("pm", "btc", "15m"), ("pm", "eth", "5m"), ("pm", "eth", "15m"),
++    ]  # fmt: skip
++    assert [entry for entry in seen if entry[0] == "bn"] == [("bn", "btc"), ("bn", "eth")]
++
++
++def test_sync_cli_reports_to_the_job_file(tmp_path, monkeypatch):
++    job = tmp_path / "job.json"
++    job.write_text(json.dumps({
++        "id": "j", "kind": "sync", "argv": [], "state": "running", "done": 0, "total": 0,
++        "message": "", "pid": 1, "started": "2026-01-01T00:00:00Z", "finished": None,
++        "error": None, "lock": None,
++    }))  # fmt: skip
++    seen = []
++
++    def fake_sync_polymarket(asset, duration, start_ts, end_ts, cache_dir, client, progress):
++        progress(250, 288)
++        seen.append(json.loads(job.read_text()))
++        progress(288, 288)
++        return SyncReport(fetched=288, skipped_existing=0, missing=0, unresolved=0)
++
++    monkeypatch.setattr(sync, "sync_polymarket", fake_sync_polymarket)
++    monkeypatch.setattr(sync, "sync_binance", lambda *args: {})
++    monkeypatch.setattr(sync, "PolymarketClient", lambda: object())
++    args = ["--asset", "btc", "--duration", "5m", "--start", "2026-10-20", "--end", "2026-10-21",
++            "--cache-dir", str(tmp_path), "--job-file", str(job)]  # fmt: skip
++
++    code = main(args)
++
++    assert code == 0
++    assert (seen[0]["done"], seen[0]["total"]) == (250, 288)
++    assert seen[0]["message"] == "btc 5m: 250/288 slugs"
++    final = json.loads(job.read_text())
++    assert final["state"] == "done"
++    assert final["done"] == 288
++
++    def failing(*args, **kwargs):
++        raise FetchError("retries exhausted")
++
++    monkeypatch.setattr(sync, "sync_polymarket", failing)
++
++    assert main(args) == 1
++    failed = json.loads(job.read_text())
++    assert failed["state"] == "failed"
++    assert "retries exhausted" in failed["error"]
++
++
++def test_sync_trades_cli_reports_to_the_job_file(tmp_path, monkeypatch):
++    from po3bt.data import sync_trades as cli
++
++    job = tmp_path / "job.json"
++    job.write_text(json.dumps({
++        "id": "j", "kind": "sync", "argv": [], "state": "running", "done": 0, "total": 0,
++        "message": "", "pid": 1, "started": "2026-01-01T00:00:00Z", "finished": None,
++        "error": None, "lock": None,
++    }))  # fmt: skip
++    slugs_file = tmp_path / "slugs.txt"
++    slugs_file.write_text("a\nb\n")
++
++    def fake_sync_trades(asset, duration, slugs, cache_dir, client, progress):
++        progress(2, 2)
++        return TradesReport(fetched=2, skipped_existing=0, missing=0, failed=0)
++
++    monkeypatch.setattr(cli, "sync_trades", fake_sync_trades)
++    monkeypatch.setattr(cli, "PolymarketClient", lambda: object())
++    args = ["--asset", "btc", "--duration", "5m", "--slugs-file", str(slugs_file),
++            "--cache-dir", str(tmp_path), "--job-file", str(job)]  # fmt: skip
++
++    assert cli.main(args) == 0
++    final = json.loads(job.read_text())
++    assert (final["state"], final["done"], final["message"]) == ("done", 2, "btc 5m: 2/2 slugs")
++
++    def failing(*args, **kwargs):
++        raise FetchError("retries exhausted")
++
++    monkeypatch.setattr(cli, "sync_trades", failing)
++
++    assert cli.main(args) == 1
++    assert json.loads(job.read_text())["state"] == "failed"
++
++
+ # sync_trades
+ 
+ 
+ class FakeTradesClient:
+     def __init__(self, trades, refuse=(), abort=()):
+         self.trades = trades
+         self.refuse = set(refuse)
+         self.abort = set(abort)
+         self.calls = []
+ 

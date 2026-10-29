@@ -1,0 +1,940 @@
+# Review package: snapshot ui2-base..ui2-head
+
+## Stat
+ src/po3bt/ui_model.py | 56 ++++++++++++++++++++++++++++++++++++++++++++++++++------
+ 1 file changed, 50 insertions(+), 6 deletions(-)
+ app/streamlit_app.py | 60 +++++++++++++++++++++++++++++++++++++++++++++++-------------
+ 1 file changed, 47 insertions(+), 13 deletions(-)
+ tests/test_ui_model.py | 71 +++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++--
+ 1 file changed, 69 insertions(+), 2 deletions(-)
+ tests/test_app.py | 124 +++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++-
+ 1 file changed, 123 insertions(+), 1 deletion(-)
+
+## Diff
+diff --git a/src/po3bt/ui_model.py b/src/po3bt/ui_model.py
+index 9e69e7a..2c8b4c2 100644
+--- a/src/po3bt/ui_model.py
++++ b/src/po3bt/ui_model.py
+@@ -18,21 +18,34 @@ from po3bt.signals.smt_signal import SmtCfg
+ from po3bt.sim.backtest import SYMBOLS
+ from po3bt.sim.forming import MINUTE_SECS
+ from po3bt.sim.intrabar import max_minute_for
+ from po3bt.stats.metrics import equity_curve, split_summary
+ from po3bt.timeutil import DEFAULT_SESSIONS
+ 
+ ASSETS = tuple(SYMBOLS)
+ DURATIONS = tuple(WINDOW_S)
+ RULE_LABELS = {"any": "any", "all": "all", "atleast": "at least N"}
+ MODE_LABELS = {"after_close": "After close", "intrabar": "Intrabar"}
+-SIGNAL_LABELS = {"mid": "Mid reaction", "smt": "SMT", "confluence": "Confluence"}
++SIGNAL_LABELS = {
++    "mid": "Mid reaction",
++    "smt": "SMT",
++    "confluence": "Confluence",
++    "baseline": "Baseline",
++}
++BASELINE_LABELS = {
++    "up": "Always Up",
++    "down": "Always Down",
++    "momentum": "Momentum",
++    "mean_reversion": "Mean reversion",
++    "drift": "Pre-start drift",
++}
++BASELINES_WITH_N = ("momentum", "mean_reversion")  # the kinds that look back n windows
+ SMT_STATE_LABELS = {
+     "new": "New (line created this step)",
+     "forming": "Forming (current window)",
+     "carried": "Carried over (protected, still on chart)",
+     "on_chart": "Any SMT on chart (forming or carried)",
+ }
+ KIND_OPTIONS = ("RHRL", "FCL", "EQ")
+ TOUCH_OPTIONS = ("mid", "band")
+ CLOSE_RULE_OPTIONS = ("beyond_mid", "outside_band", "inside_band", "any")
+ DIRECTION_OPTIONS = ("reversal", "continuation")
+@@ -136,47 +149,53 @@ def default_form(today: date) -> dict:
+         "max_minute": None,
+         "signal": base.signal,
+         "smt_tfs": list(base.smt_tfs),
+         "smt_rule": base.smt_rule,
+         "smt_rule_n": base.smt_rule_n,
+         "smt_cycles": [cycle for cycle in CYCLES if cycle in base.smt.cycles],
+         "smt_state": base.smt.state,
+         "smt_min_corr": base.smt.min_corr,
+         "smt_tol_pct": base.smt.tol_pct,
+         "confluence_k": base.confluence_k,
++        "baseline": base.baseline,
++        "baseline_n": base.baseline_n,
+     }
+ 
+ 
+ def settings_from_form(form: dict) -> BacktestSettings:
+     """Turn the sidebar values into settings, normalised so equal choices hash equally.
+ 
+     Timeframes (A's and B's) are ordered by length without duplicates, rule_n and smt_rule_n
+     only count for "atleast", dr_width only for an Auto PO3, max_minute only for the intrabar
+     mode (None there means the duration's default), confluence_k only after close, and a
+-    filter that is empty or lists every value is no filter. Raises ValueError for a form that
++    filter that is empty or lists every value is no filter. The baseline signal is decided
++    after close only, and its kind and n are kept only for it (n only for the kinds that look
++    back). Raises ValueError for a form that
+     cannot run.
+     """
+     start_ts = utc_midnight(form["start_date"])
+     end_ts = utc_midnight(form["end_date"])
+     if end_ts <= start_ts:
+         raise ValueError("The end date must be after the start date.")
+ 
+     duration = form["duration"]
+     tfs = _timeframes(form["tfs"], duration)
+     smt_tfs = _timeframes(form["smt_tfs"], duration, "SMT timeframe")
+     signal = form["signal"]
+     cycles = frozenset(form["smt_cycles"])
+-    if signal != "mid" and not cycles:
++    if signal in ("smt", "confluence") and not cycles:
+         raise ValueError("Pick at least one SMT cycle.")
+ 
+     po3 = _po3(form["po3"])
+-    mode = form["mode"]
++    baseline = signal == "baseline"
++    mode = "after_close" if baseline else form["mode"]
++    kind = form["baseline"] if baseline else BacktestSettings.baseline
+     return BacktestSettings(
+         asset=form["asset"],
+         duration=duration,
+         start_ts=start_ts,
+         end_ts=end_ts,
+         tfs=tfs,
+         rule=form["rule"],
+         rule_n=_rule_n(form["rule"], form["rule_n"], tfs, "timeframe"),
+         mid=MidReactionCfg(
+             kinds=frozenset(form["kinds"]),
+@@ -199,20 +218,22 @@ def settings_from_form(form: dict) -> BacktestSettings:
+         smt=SmtCfg(
+             cycles=cycles,
+             state=form["smt_state"],
+             min_corr=int(form["smt_min_corr"]),
+             tol_pct=float(form["smt_tol_pct"]),
+         ),
+         smt_tfs=smt_tfs,
+         smt_rule=form["smt_rule"],
+         smt_rule_n=_rule_n(form["smt_rule"], form["smt_rule_n"], smt_tfs, "SMT timeframe"),
+         confluence_k=int(form["confluence_k"]) if mode == "after_close" else 0,
++        baseline=kind,
++        baseline_n=int(form["baseline_n"]) if baseline and kind in BASELINES_WITH_N else 1,
+     )
+ 
+ 
+ def window_minutes(duration: str) -> int:
+     return WINDOW_S[duration] // MINUTE_SECS
+ 
+ 
+ def default_max_minute(duration: str) -> int:
+     return max_minute_for(BacktestSettings(asset="btc", duration=duration, start_ts=0, end_ts=0))
+ 
+@@ -237,22 +258,23 @@ def holdout_from(s: BacktestSettings) -> float:
+ 
+ 
+ def describe_settings(s: BacktestSettings) -> str:
+     decided = "after close"
+     if s.mode == "intrabar":
+         decided = f"intrabar, up to minute {max_minute_for(s)}"
+     parts = [
+         f"{s.asset.upper()} {s.duration}, {_utc_text(s.start_ts)} to {_utc_text(s.end_ts)} UTC",
+         f"decided {decided}",
+         f"signal: {SIGNAL_LABELS[s.signal]}",
+-        *(_mid_parts(s) if s.signal != "smt" else []),
+-        *(_smt_parts(s) if s.signal != "mid" else []),
++        *(_mid_parts(s) if s.signal in ("mid", "confluence") else []),
++        *(_smt_parts(s) if s.signal in ("smt", "confluence") else []),
++        *([_baseline_part(s)] if s.signal == "baseline" else []),
+         f"stake ${s.stake:g}, premium {s.premium:g}, price cap {s.price_cap:g}",
+         f"holdout {s.holdout_frac * 100:g}%",
+     ]
+     filters = []
+     if s.sessions is not None:
+         filters.append("sessions " + ", ".join(sorted(s.sessions)))
+     if s.hours is not None:
+         filters.append("hours " + ", ".join(str(hour) for hour in sorted(s.hours)))
+     if s.weekdays is not None:
+         filters.append("weekdays " + ", ".join(WEEKDAY_NAMES[day] for day in sorted(s.weekdays)))
+@@ -265,20 +287,25 @@ def _mid_parts(s: BacktestSettings) -> list[str]:
+     rule = f"at least {s.rule_n}" if s.rule == "atleast" else s.rule
+     kinds = "+".join(kind for kind in KIND_OPTIONS if kind in s.mid.kinds) or "no levels"
+     po3 = f"PO3 {s.po3}" + (f" (DR width {s.dr_width})" if s.po3 == "Auto" else "")
+     return [
+         f"timeframes {'+'.join(s.tfs)} ({rule})",
+         f"{s.mid.direction} on {s.mid.touch} touch, close {s.mid.close_rule}, levels {kinds}",
+         po3,
+     ]
+ 
+ 
++def _baseline_part(s: BacktestSettings) -> str:
++    text = f"Baseline: {BASELINE_LABELS[s.baseline]}"
++    return f"{text} (n={s.baseline_n})" if s.baseline in BASELINES_WITH_N else text
++
++
+ def _smt_parts(s: BacktestSettings) -> list[str]:
+     rule = f"at least {s.smt_rule_n}" if s.smt_rule == "atleast" else s.smt_rule
+     cycles = "+".join(cycle for cycle in CYCLES if cycle in s.smt.cycles) or "no cycles"
+     state = SMT_STATE_LABELS[s.smt.state]
+     parts = [
+         f"SMT timeframes {'+'.join(s.smt_tfs)} ({rule})",
+         f"SMT cycles {cycles}, state {state[0].lower()}{state[1:]}, "
+         f"min correlates {s.smt.min_corr}, tolerance {s.smt.tol_pct:g}%",
+     ]
+     if s.signal == "confluence" and s.mode == "intrabar":
+@@ -443,20 +470,37 @@ def empty_breakdown_note(sample: pd.DataFrame, by: str) -> str:
+ 
+ def coverage_block_message(share: float) -> str | None:
+     if share >= COVERAGE_MIN:
+         return None
+     return (
+         f"Only {fmt_pct(share)} of the range's windows are synced (minimum 95%). "
+         "Press Sync data, or tick 'Run anyway on partial data'."
+     )
+ 
+ 
++def partial_data_banner(share: float) -> str | None:
++    if share >= COVERAGE_MIN:
++        return None
++    return f"Partial data: {fmt_pct(share)} coverage — these results do not represent the range."
++
++
++def coverage_view(months: pd.DataFrame) -> pd.DataFrame:
++    return pd.DataFrame(
++        {
++            "Month": months["month"],
++            "Expected": months["expected"],
++            "Stored": months["stored"],
++            "Share (%)": months["share"] * 100,
++        }
++    )
++
++
+ def coverage(counts: dict[str, int]) -> float:
+     expected = counts["expected"]
+     return counts["windows"] / expected if expected else math.nan
+ 
+ 
+ def skip_table(counts: dict[str, int]) -> pd.DataFrame:
+     windows = counts["windows"]
+     return pd.DataFrame(
+         {
+             "Outcome": [label for _, label in OUTCOME_LABELS],
+diff --git a/app/streamlit_app.py b/app/streamlit_app.py
+index c929b85..f97e83d 100644
+--- a/app/streamlit_app.py
++++ b/app/streamlit_app.py
+@@ -4,33 +4,35 @@ from dataclasses import asdict
+ from datetime import datetime, timezone
+ from pathlib import Path
+ 
+ import pandas as pd
+ import requests
+ import streamlit as st
+ 
+ from po3bt.data import sync as data_sync
+ from po3bt.data.bars import TF_SECONDS
+ from po3bt.data.binance import load_1m
++from po3bt.data.coverage import coverage_by_month, range_share
+ from po3bt.data.polymarket import FetchError, PolymarketClient
+-from po3bt.data.coverage import COVERAGE_MIN, coverage_by_month, range_share
+ from po3bt.data.store import load_markets, markets_path, prices_path
+ from po3bt.indicator.cycles import CYCLES
+ from po3bt.indicator.po3 import DR_WIDTH
+ from po3bt.indicator.smt import CORRELATES
+ from po3bt.settings import BacktestSettings
+ from po3bt.sim.backtest import SYMBOLS, WARMUP_BARS, run_backtest
+ from po3bt.stats import runlog
+ from po3bt.stats.metrics import breakdown, split_summary
+ from po3bt.stats.proxy import proxy_disagreement
+ from po3bt.ui_model import (
+     ASSETS,
++    BASELINE_LABELS,
++    BASELINES_WITH_N,
+     BREAKDOWN_TABS,
+     CLOSE_RULE_OPTIONS,
+     DIRECTION_OPTIONS,
+     DURATIONS,
+     INDEPENDENT_HEADING,
+     KIND_OPTIONS,
+     MODE_LABELS,
+     PO3_OPTIONS,
+     RULE_LABELS,
+     SESSION_OPTIONS,
+@@ -39,32 +41,34 @@ from po3bt.ui_model import (
+     SMT_STATE_LABELS,
+     TOUCH_OPTIONS,
+     TRIED_WARN_ABOVE,
+     WEEKDAY_NAMES,
+     approximation_note,
+     available_tfs,
+     breakdown_view,
+     conflict_note,
+     coverage,
+     coverage_block_message,
++    coverage_view,
+     default_form,
+     default_max_minute,
+     describe_settings,
+     drilldown_timeframes,
+     empty_breakdown_note,
+     equity_figure,
+     fmt_pct,
+     grid_at,
+     independent_split,
+     independent_tiles,
+     ordered_trades,
+     overlap_note,
++    partial_data_banner,
+     proxy_view,
+     settings_from_form,
+     skip_table,
+     smt_cycles_note,
+     smt_line_of,
+     summary_note,
+     summary_tiles,
+     trade_figure,
+     trade_labels,
+     trades_csv,
+@@ -89,20 +93,22 @@ CONFLUENCE_INTRABAR_NOTE = (
+     "In intrabar mode the mid reaction and the SMT must point the same way at the same minute."
+ )
+ # how each decision mode reads the bar of a timeframe
+ TF_READ = {
+     "after_close": "at its last closed bar",
+     "intrabar": "on its bar still forming at each minute",
+ }
+ MID_FORM_KEYS = (
+     "tfs", "rule", "rule_n", "kinds", "touch", "close_rule", "direction", "po3", "dr_width"
+ )  # fmt: skip
++BASELINE_FORM_KEYS = ("baseline", "baseline_n")
++BASELINE_DECISION_NOTE = "A baseline is decided after close, when the window opens."
+ SMT_FORM_KEYS = (
+     "smt_tfs", "smt_rule", "smt_rule_n", "smt_cycles", "smt_state", "smt_min_corr", "smt_tol_pct"
+ )  # fmt: skip
+ 
+ BREAKDOWN_FORMATS = {
+     "win rate (%)": "%.1f",
+     "break-even (%)": "%.1f",
+     "p-value": "%.3f",
+     "PnL": "$%.2f",
+     "ROI (%)": "%.1f",
+@@ -153,22 +159,25 @@ def proxy_table(
+ 
+ def data_stamp(cache_dir: Path, asset: str, duration: str) -> tuple[int, int]:
+     paths = (markets_path(cache_dir, asset, duration), prices_path(cache_dir, asset, duration))
+     return tuple(path.stat().st_mtime_ns if path.exists() else 0 for path in paths)
+ 
+ 
+ def index_of(options, value) -> int:
+     return list(options).index(value)
+ 
+ 
+-def mode_controls(defaults: dict, duration: str) -> dict:
++def mode_controls(defaults: dict, signal: str, duration: str) -> dict:
+     st.subheader("Decision")
++    if signal == "baseline":  # no bar is read, so there is no minute to replay
++        st.caption(BASELINE_DECISION_NOTE)
++        return {"mode": "after_close", "max_minute": defaults["max_minute"]}
+     mode = st.radio(
+         "Decision mode",
+         list(MODE_LABELS),
+         index=index_of(MODE_LABELS, defaults["mode"]),
+         format_func=MODE_LABELS.__getitem__,
+         horizontal=True,
+         help=(
+             "After close: decide when the window opens, from the bars closed by then. "
+             "Intrabar: replay the window minute by minute and bet at the first minute "
+             "the signal fires, on the bar still forming."
+@@ -190,28 +199,56 @@ def signal_controls(defaults: dict) -> dict:
+     st.subheader("Signal")
+     signal = st.radio(
+         "Signal",
+         list(SIGNAL_LABELS),
+         index=index_of(SIGNAL_LABELS, defaults["signal"]),
+         format_func=SIGNAL_LABELS.__getitem__,
+         help=(
+             "Mid reaction: a candle reacts at a PO3 band's mid line. "
+             "SMT: the chart makes a new high or low that its correlated assets do not confirm. "
+             "Confluence: both point the same way. "
++            "Baseline: a naive rule (always Up, momentum, ...) that a real signal has to beat. "
+             "Settings of a hidden section reset to their defaults when you switch signals."
+         ),
+     )
+     return {"signal": signal}
+ 
+ 
++def baseline_controls(defaults: dict, signal: str) -> dict:
++    if signal != "baseline":
++        return {key: defaults[key] for key in BASELINE_FORM_KEYS}
++
++    kind = st.selectbox(
++        "Baseline",
++        list(BASELINE_LABELS),
++        index=index_of(BASELINE_LABELS, defaults["baseline"]),
++        format_func=BASELINE_LABELS.__getitem__,
++        help=(
++            "Always Up / Always Down: the same side every window. "
++            "Momentum: follow the last n windows' move. Mean reversion: bet against it. "
++            "Pre-start drift: follow where the last minute closed within its own range."
++        ),
++    )
++    n = defaults["baseline_n"]
++    if kind in BASELINES_WITH_N:
++        n = st.number_input(
++            "n (look-back, market windows)",
++            min_value=1,
++            value=defaults["baseline_n"],
++            step=1,
++            help="How many market windows back the move is measured from.",
++        )
++    return {"baseline": kind, "baseline_n": n}
++
++
+ def mid_controls(defaults: dict, signal: str, duration: str, mode: str) -> dict:
+-    if signal == "smt":
++    if signal in ("smt", "baseline"):
+         return {key: defaults[key] for key in MID_FORM_KEYS}
+     form = {}
+ 
+     st.subheader("Indicator timeframes")
+     options = available_tfs(duration)
+     form["tfs"] = st.multiselect(
+         "Timeframes",
+         options,
+         default=[tf for tf in defaults["tfs"] if tf in options],
+         help=f"Only timeframes up to the market duration. Each is read {TF_READ[mode]}.",
+@@ -271,21 +308,21 @@ def mid_controls(defaults: dict, signal: str, duration: str, mode: str) -> dict:
+         "DR width (Auto PO3 bias)",
+         list(DR_WIDTH),
+         index=index_of(DR_WIDTH, defaults["dr_width"]),
+         disabled=form["po3"] != "Auto",
+         help="Only used when PO3 number is Auto.",
+     )
+     return form
+ 
+ 
+ def smt_controls(defaults: dict, signal: str, duration: str, asset: str, mode: str) -> dict:
+-    if signal == "mid":
++    if signal in ("mid", "baseline"):
+         return {key: defaults[key] for key in SMT_FORM_KEYS}
+     form = {}
+     correlates = CORRELATES[asset]
+ 
+     with st.expander("SMT", expanded=True):
+         options = available_tfs(duration)
+         form["smt_tfs"] = st.multiselect(
+             "SMT timeframes",
+             options,
+             default=[tf for tf in defaults["smt_tfs"] if tf in options],
+@@ -387,22 +424,23 @@ def sidebar_form(defaults: dict) -> dict:
+     st.subheader("Market")
+     form["asset"] = st.selectbox(
+         "Asset", ASSETS, index=index_of(ASSETS, defaults["asset"]), format_func=str.upper
+     )
+     form["duration"] = st.selectbox(
+         "Duration", DURATIONS, index=index_of(DURATIONS, defaults["duration"])
+     )
+     form["start_date"] = st.date_input("Start date (UTC)", value=defaults["start_date"])
+     form["end_date"] = st.date_input("End date (UTC, exclusive)", value=defaults["end_date"])
+ 
+-    form.update(mode_controls(defaults, form["duration"]))
+     form.update(signal_controls(defaults))
++    form.update(mode_controls(defaults, form["signal"], form["duration"]))
++    form.update(baseline_controls(defaults, form["signal"]))
+     form.update(mid_controls(defaults, form["signal"], form["duration"], form["mode"]))
+     form.update(
+         smt_controls(defaults, form["signal"], form["duration"], form["asset"], form["mode"])
+     )
+     form.update(confluence_controls(defaults, form["signal"], form["mode"]))
+ 
+     st.subheader("Bet")
+     form["stake"] = st.number_input("Stake ($)", min_value=1.0, value=defaults["stake"], step=1.0)
+     form["premium"] = st.number_input(
+         "Entry premium",
+@@ -604,23 +642,21 @@ def show_skips(counts: dict[str, int], signal: str) -> None:
+     st.dataframe(table, hide_index=True, column_config=number_columns(table, SKIP_FORMATS))
+     note = conflict_note(counts, signal)
+     if note:
+         st.caption(note)
+     if counts["windows"] == 0:
+         st.caption("No markets are stored for this range. Press Sync data to download them.")
+ 
+ 
+ def show_coverage(months: pd.DataFrame) -> None:
+     with st.expander("Data coverage"):
+-        view = months.rename(
+-            columns={"month": "Month", "expected": "Expected", "stored": "Stored"}
+-        ).assign(**{"Share (%)": months["share"] * 100}).drop(columns="share")
++        view = coverage_view(months)
+         st.dataframe(view, hide_index=True, column_config=number_columns(view, COVERAGE_FORMATS))
+ 
+ 
+ def show_proxy(proxy: pd.DataFrame) -> None:
+     st.subheader("Binance proxy versus Polymarket")
+     st.caption(
+         "Bets are always scored on Polymarket's own resolution. This is how often Binance 1m "
+         "candles would have picked the other side, per resolution regime."
+     )
+     if proxy.empty:
+@@ -696,25 +732,23 @@ def show_drilldown(ordered: pd.DataFrame, s: BacktestSettings, cache_dir: Path)
+         "so the marker sits at the Binance price known at the decision."
+     )
+     if smt_line_of(bet) is not None:
+         note += " The violet line is the SMT the backtest reacted to, from the longest fired cycle."
+     st.caption(note)
+ 
+ 
+ def show_results(run: dict, current: BacktestSettings | None, cache_dir: Path) -> None:
+     s, result = run["settings"], run["result"]
+     bets = result.bets
+-    share = range_share(run["coverage"])
+-    if share < COVERAGE_MIN:
+-        st.error(
+-            f"Partial data: {fmt_pct(share)} coverage — these results do not represent the range."
+-        )
++    banner = partial_data_banner(range_share(run["coverage"]))
++    if banner:
++        st.error(banner)
+     st.caption(describe_settings(s))
+     if current != s:
+         st.caption("The sidebar differs from this run. Press Run to refresh.")
+ 
+     if bets.empty:
+         st.info("No bets in this range")
+     else:
+         show_tiles(run["split"])
+         show_approximation(bets)
+         show_overlap(bets, result.counts)
+diff --git a/tests/test_ui_model.py b/tests/test_ui_model.py
+index ab17133..a8bf6dd 100644
+--- a/tests/test_ui_model.py
++++ b/tests/test_ui_model.py
+@@ -7,58 +7,61 @@ import pytest
+ from fixtures.synthetic_cache import (
+     LOSS_OFFSET,
+     SMT_LINE,
+     START_TS,
+     SYMBOL,
+     WIN_OFFSET,
+     build_synthetic_cache,
+ )
+ 
+ from po3bt.data.binance import load_1m
+-from po3bt.settings import MODES, SIGNALS, BacktestSettings
++from po3bt.settings import BASELINES, MODES, SIGNALS, BacktestSettings
+ from po3bt.signals.combine import RULES
+ from po3bt.signals.mid_reaction import BAND_KINDS, CLOSE_RULES, DIRECTIONS, TOUCHES
+ from po3bt.signals.smt_signal import SMT_STATES, SmtCfg
+ from po3bt.sim.backtest import COUNT_KEYS, SYMBOLS, run_backtest
+ from po3bt.stats.metrics import BREAKDOWN_BY, breakdown, split_summary, summary
+ from po3bt.ui_model import (
+     APPROX_WARN_ABOVE,
+     ASSETS,
++    BASELINE_LABELS,
+     BREAKDOWN_TABS,
+     CLOSE_RULE_OPTIONS,
+     DIRECTION_OPTIONS,
+     INDEPENDENT_HEADING,
+     KIND_OPTIONS,
+     MODE_LABELS,
+     RULE_LABELS,
+     SIGNAL_LABELS,
+     SMT_STATE_LABELS,
+     TOUCH_OPTIONS,
+     approximation_note,
+     available_tfs,
+-    coverage_block_message,
+     breakdown_view,
+     conflict_note,
+     coverage,
++    coverage_block_message,
++    coverage_view,
+     describe_settings,
+     drilldown_timeframes,
+     empty_breakdown_note,
+     equity_figure,
+     fmt_money,
+     fmt_p,
+     fmt_pct,
+     grid_at,
+     holdout_from,
+     independent_split,
+     independent_tiles,
+     ordered_trades,
+     overlap_note,
++    partial_data_banner,
+     proxy_view,
+     skip_table,
+     smt_cycles_note,
+     stale_quote_share,
+     summary_note,
+     summary_tiles,
+     trade_figure,
+     trade_labels,
+     trades_csv,
+     trades_view,
+@@ -149,31 +152,71 @@ def test_summary_note_describes_the_sample_or_says_there_is_none(synthetic):
+ 
+     with_bets = summary_note(summary(result.bets))
+     without = summary_note(summary(result.bets.iloc[0:0]))
+ 
+     assert with_bets.startswith("1 win of 2 bets")
+     assert "95% CI" in with_bets
+     assert "longest losing streak 1" in with_bets
+     assert without == "No bets in this period."
+ 
+ 
++# --- coverage -----------------------------------------------------------------------------
++
++
++@pytest.mark.parametrize("share", [0.95, 0.99, 1.0])
++def test_partial_data_banner_is_none_from_the_coverage_minimum(share):
++    assert partial_data_banner(share) is None
++
++
++@pytest.mark.parametrize(
++    "share, text",
++    [
++        (0.9499, "Partial data: 95.0% coverage — these results do not represent the range."),
++        (0.014, "Partial data: 1.4% coverage — these results do not represent the range."),
++        (0.0, "Partial data: 0.0% coverage — these results do not represent the range."),
++    ],
++)
++def test_partial_data_banner_names_the_coverage_below_the_minimum(share, text):
++    assert partial_data_banner(share) == text
++
++
++def test_coverage_view_renames_the_columns_and_scales_the_share_to_percent():
++    months = pd.DataFrame(
++        {
++            "month": ["2025-01", "2025-02"],
++            "expected": [288, 100],
++            "stored": [144, 100],
++            "share": [0.5, 1.0],
++        }
++    )
++
++    view = coverage_view(months)
++
++    assert list(view.columns) == ["Month", "Expected", "Stored", "Share (%)"]
++    assert view["Month"].tolist() == ["2025-01", "2025-02"]
++    assert view["Expected"].tolist() == [288, 100]
++    assert view["Stored"].tolist() == [144, 100]
++    assert view["Share (%)"].tolist() == [50.0, 100.0]
++
++
+ # --- settings and ranges ------------------------------------------------------------------
+ 
+ 
+ def test_form_options_are_exactly_what_the_engine_accepts():
+     assert set(KIND_OPTIONS) == BAND_KINDS
+     assert set(TOUCH_OPTIONS) == TOUCHES
+     assert set(CLOSE_RULE_OPTIONS) == CLOSE_RULES
+     assert set(DIRECTION_OPTIONS) == DIRECTIONS
+     assert set(RULE_LABELS) == RULES
+     assert set(MODE_LABELS) == set(MODES)
+     assert set(SIGNAL_LABELS) == set(SIGNALS)
++    assert set(BASELINE_LABELS) == set(BASELINES)
+     assert set(SMT_STATE_LABELS) == set(SMT_STATES)
+     assert set(ASSETS) == set(SYMBOLS)
+     assert {by for by, _ in BREAKDOWN_TABS} == BREAKDOWN_BY
+ 
+ 
+ def test_available_tfs_stop_at_the_market_duration():
+     assert available_tfs("5m") == ["1m", "3m", "5m"]
+     assert available_tfs("15m") == ["1m", "3m", "5m", "15m"]
+     assert available_tfs("1h") == ["1m", "3m", "5m", "15m", "1h"]
+ 
+@@ -269,20 +312,44 @@ def test_describe_settings_mentions_signal(synthetic):
+     assert "SMT in the same window" in same_window
+     assert "SMT up to 3 windows earlier" in look_back
+     # K applies after close only: intrabar, A and B must agree at one minute
+     assert "A and B at the same minute" in intrabar
+     assert "windows earlier" not in intrabar
+     assert "same window" not in intrabar
+     assert "SMT cycles 30M+W" in intrabar_smt
+     assert "same minute" not in intrabar_smt
+ 
+ 
++@pytest.mark.parametrize(
++    "kind, n, expected",
++    [
++        ("momentum", 2, "Baseline: Momentum (n=2)"),
++        ("mean_reversion", 3, "Baseline: Mean reversion (n=3)"),
++        ("up", 1, "Baseline: Always Up"),
++        ("down", 1, "Baseline: Always Down"),
++        ("drift", 1, "Baseline: Pre-start drift"),
++    ],
++)
++def test_describe_settings_names_the_baseline_and_its_n_where_it_counts(
++    synthetic, kind, n, expected
++):
++    settings, _, _ = synthetic
++
++    text = describe_settings(replace(settings, signal="baseline", baseline=kind, baseline_n=n))
++
++    assert "signal: Baseline" in text
++    assert expected in text.split(" | ")
++    assert "PO3" not in text
++    assert "SMT" not in text
++    assert "timeframes" not in text
++
++
+ def test_describe_settings_mentions_filters_only_when_set(synthetic):
+     settings, _, _ = synthetic
+     filtered = replace(settings, sessions=frozenset({"NY"}), hours=frozenset({9, 10}))
+ 
+     assert "filters" not in describe_settings(settings)
+     assert "sessions NY" in describe_settings(filtered)
+     assert "hours 9, 10" in describe_settings(filtered)
+ 
+ 
+ @pytest.mark.parametrize(
+diff --git a/tests/test_app.py b/tests/test_app.py
+index 5def4ae..131d4dc 100644
+--- a/tests/test_app.py
++++ b/tests/test_app.py
+@@ -239,20 +239,72 @@ def test_settings_from_form_maps_smt_fields():
+         end_ts=utc_ts(date(2026, 10, 21)),
+         signal="confluence",
+         smt=SmtCfg(cycles=frozenset({"30M", "W"}), state="on_chart", min_corr=2, tol_pct=0.25),
+         smt_tfs=("1m", "5m"),
+         smt_rule="atleast",
+         smt_rule_n=2,
+         confluence_k=3,
+     )
+ 
+ 
++@pytest.mark.parametrize(
++    "kind, n, kept_n",
++    [("momentum", 2, 2), ("mean_reversion", 3, 3), ("up", 2, 1), ("down", 2, 1), ("drift", 2, 1)],
++)
++def test_settings_from_form_maps_the_baseline_and_keeps_n_only_where_it_counts(kind, n, kept_n):
++    form = {**default_form(TODAY), "signal": "baseline", "baseline": kind, "baseline_n": n}
++
++    settings = settings_from_form(form)
++
++    assert (settings.signal, settings.baseline, settings.baseline_n) == ("baseline", kind, kept_n)
++
++
++def test_settings_from_form_baseline_round_trips_through_the_form_values():
++    form = {**default_form(TODAY), "signal": "baseline", "baseline": "momentum", "baseline_n": 3}
++
++    settings = settings_from_form(form)
++    again = settings_from_form(
++        {
++            **form,
++            "signal": settings.signal,
++            "baseline": settings.baseline,
++            "baseline_n": settings.baseline_n,
++        }
++    )
++
++    assert again == settings
++    assert default_form(TODAY)["baseline"] == "momentum"
++    assert default_form(TODAY)["baseline_n"] == 1
++
++
++def test_settings_from_form_decides_a_baseline_after_close_whatever_the_mode_says():
++    form = {**default_form(TODAY), "signal": "baseline", "mode": "intrabar", "max_minute": 3}
++
++    settings = settings_from_form(form)
++
++    assert (settings.mode, settings.max_minute) == ("after_close", None)
++
++
++def test_settings_from_form_ignores_the_baseline_choice_of_other_signals():
++    mid = settings_from_form(default_form(TODAY))
++    other = settings_from_form({**default_form(TODAY), "baseline": "drift", "baseline_n": 4})
++
++    assert other == mid
++    assert other.settings_hash() == mid.settings_hash()
++
++
++def test_settings_from_form_needs_no_smt_cycle_for_a_baseline():
++    settings = settings_from_form({**default_form(TODAY), "signal": "baseline", "smt_cycles": []})
++
++    assert settings.signal == "baseline"
++
++
+ @pytest.mark.parametrize("signal", ["smt", "confluence"])
+ def test_settings_from_form_maps_intrabar_mode_for_every_signal(signal):
+     form = {**default_form(TODAY), "mode": "intrabar", "max_minute": 3, "signal": signal}
+ 
+     settings = settings_from_form(form)
+ 
+     assert (settings.mode, settings.max_minute, settings.signal) == ("intrabar", 3, signal)
+ 
+ 
+ def test_settings_from_form_drops_confluence_k_in_intrabar_mode():
+@@ -313,20 +365,22 @@ def test_settings_from_form_defaults_the_minute_to_half_the_window(duration, min
+         ({"smt_tfs": ["15m"]}, "SMT timeframe 15m is longer than"),
+         ({"smt_tfs": ["2m"]}, "unsupported SMT timeframe"),
+         ({"smt_rule": "atleast", "smt_rule_n": 2}, "cannot exceed the number of selected SMT"),
+         ({"signal": "smt", "smt_cycles": []}, "at least one SMT cycle"),
+         ({"signal": "confluence", "smt_cycles": []}, "at least one SMT cycle"),
+         ({"smt_cycles": ["Z9"]}, "unknown cycles"),
+         ({"smt_state": "stale"}, "unknown state"),
+         ({"smt_min_corr": 0}, "min_corr"),
+         ({"smt_tol_pct": -0.1}, "tol_pct"),
+         ({"confluence_k": -1}, "confluence_k"),
++        ({"signal": "baseline", "baseline": "sideways"}, "unknown baseline"),
++        ({"signal": "baseline", "baseline_n": 0}, "baseline_n"),
+     ],
+ )
+ def test_settings_from_form_rejects_unusable_forms(changes, message):
+     form = {**default_form(TODAY), **changes}
+ 
+     with pytest.raises(ValueError, match=message):
+         settings_from_form(form)
+ 
+ 
+ # --- the app -------------------------------------------------------------------------------
+@@ -732,20 +786,47 @@ def test_app_blocks_a_run_on_partial_data_unless_allowed(monkeypatch, tmp_path):
+     build_synthetic_cache(tmp_path)
+     at = open_app(monkeypatch, tmp_path)
+     set_fixture_range(at)
+ 
+     strict_run_button(at).click().run()
+ 
+     assert not at.exception
+     assert any("Only 1.4% of the range's windows are synced" in t for t in texts(at.error))
+     assert not at.metric
+     assert not [e for e in at.main if e.type == "expander"]
++    assert "last_run" not in at.session_state
++    assert not run_log(tmp_path).exists()
++
++
++def test_app_runs_a_fully_stored_range_without_the_partial_data_box(monkeypatch, tmp_path):
++    build_synthetic_cache(tmp_path)
++    day_start = utc_ts(FIXTURE_DAY)
++    stored = load_markets(tmp_path, "btc", "5m")
++    others = [
++        synthetic_market(t0, outcome=-1)
++        for t0 in range(day_start, day_start + 86400, 300)
++        if t0 not in set(stored["start_ts"])
++    ]
++    save_markets(
++        tmp_path, "btc", "5m", pd.concat([stored, markets_frame(others)], ignore_index=True)
++    )
++    at = open_app(monkeypatch, tmp_path)
++    set_fixture_range(at)
++    assert at.sidebar.checkbox(key="allow_partial").value is False
++
++    strict_run_button(at).click().run()
++
++    assert not at.exception
++    assert not at.error
++    assert at.metric
++    assert "last_run" in at.session_state
++    assert len(run_log(tmp_path).read_text().splitlines()) == 1
+ 
+ 
+ def test_app_run_anyway_on_partial_data_shows_the_results_and_the_banner(monkeypatch, tmp_path):
+     build_synthetic_cache(tmp_path)
+     at = open_app(monkeypatch, tmp_path)
+     set_fixture_range(at)
+ 
+     run_button(at).click().run()
+ 
+     assert not at.exception
+@@ -926,20 +1007,21 @@ def test_app_intrabar_drilldown_draws_a_vertical_line_at_the_decision_minute(
+ SMT_WIDGETS = {
+     "multiselect": ["SMT timeframes", "SMT cycles"],
+     "selectbox": ["SMT rule", "SMT state"],
+     "number_input": ["Minimum correlates", "Tolerance (%)"],
+ }
+ MID_WIDGETS = {
+     "multiselect": ["Timeframes", "Band kinds"],
+     "selectbox": ["Rule", "Touch", "Close rule", "Direction", "PO3 number"],
+ }
+ K_LABEL = "Look-back K (windows)"
++BASELINE_N_LABEL = "n (look-back, market windows)"
+ 
+ 
+ def labels(elements) -> list[str]:
+     return [element.label for element in elements]
+ 
+ 
+ def shows(at: AppTest, widgets: dict[str, list[str]]) -> bool:
+     return all(
+         set(names) <= set(labels(getattr(at.sidebar, kind))) for kind, names in widgets.items()
+     )
+@@ -1014,34 +1096,74 @@ EXPECTED_SMT_LINE = (
+ 
+ @pytest.mark.parametrize(
+     "signal, mid, smt, k",
+     [("mid", True, False, False), ("smt", False, True, False), ("confluence", True, True, True)],
+ )
+ def test_app_signal_radio_shows_the_sections_of_the_chosen_signal(
+     monkeypatch, tmp_path, signal, mid, smt, k
+ ):
+     at = open_app(monkeypatch, tmp_path)
+     radio = widget(at.sidebar.radio, "Signal")
+-    assert radio.options == ["Mid reaction", "SMT", "Confluence"]
++    assert radio.options == ["Mid reaction", "SMT", "Confluence", "Baseline"]
+     assert radio.value == "mid"
+ 
+     radio.set_value(signal)
+     at.run()
+ 
+     assert not at.exception
+     assert shows(at, MID_WIDGETS) is mid
+     assert shows(at, SMT_WIDGETS) is smt
+     assert ("SMT" in labels(at.sidebar.expander)) is smt
+     assert (K_LABEL in labels(at.sidebar.number_input)) is k
+     assert run_button(at).disabled is False
+ 
+ 
++def test_app_baseline_shows_its_kind_and_n_and_hides_the_a_and_b_controls(monkeypatch, tmp_path):
++    at = open_app(monkeypatch, tmp_path)
++    widget(at.sidebar.radio, "Signal").set_value("baseline")
++
++    at.run()
++
++    assert not at.exception
++    kind = widget(at.sidebar.selectbox, "Baseline")
++    assert kind.options == [
++        "Always Up", "Always Down", "Momentum", "Mean reversion", "Pre-start drift"
++    ]  # fmt: skip
++    assert kind.value == "momentum"
++    assert BASELINE_N_LABEL in labels(at.sidebar.number_input)
++    assert not shows(at, MID_WIDGETS)
++    assert not shows(at, SMT_WIDGETS)
++    assert "SMT" not in labels(at.sidebar.expander)
++    assert K_LABEL not in labels(at.sidebar.number_input)
++    assert run_button(at).disabled is False
++
++    kind.select("up")
++    at.run()
++
++    assert BASELINE_N_LABEL not in labels(at.sidebar.number_input)
++
++
++def test_app_baseline_has_no_intrabar_mode(monkeypatch, tmp_path):
++    at = open_app(monkeypatch, tmp_path)
++    widget(at.sidebar.radio, "Decision mode").set_value("intrabar")
++    at.run()
++    assert MINUTE_LABEL in labels(at.sidebar.number_input)
++
++    widget(at.sidebar.radio, "Signal").set_value("baseline")
++    at.run()
++
++    assert not at.exception
++    assert "Decision mode" not in labels(at.sidebar.radio)
++    assert MINUTE_LABEL not in labels(at.sidebar.number_input)
++    assert run_button(at).disabled is False
++
++
+ def test_app_smt_section_starts_on_the_indicator_defaults(monkeypatch, tmp_path):
+     at = open_app(monkeypatch, tmp_path)
+     widget(at.sidebar.radio, "Signal").set_value("confluence")
+ 
+     at.run()
+ 
+     sidebar = at.sidebar
+     assert widget(sidebar.multiselect, "SMT timeframes").value == ["5m"]
+     cycles = widget(sidebar.multiselect, "SMT cycles")
+     assert cycles.value == DEFAULT_SMT_CYCLES

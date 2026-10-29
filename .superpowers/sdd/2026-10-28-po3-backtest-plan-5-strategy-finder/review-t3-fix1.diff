@@ -1,0 +1,417 @@
+# Review package: snapshot t3-fix1-base..t3-fix1-head
+
+## Stat
+ src/po3bt/search/evaluate.py | 58 ++++++++++++++++++++++++++++++++++++++++++++--------------
+ 1 file changed, 44 insertions(+), 14 deletions(-)
+ tests/search/test_finder_evaluate.py | 150 +++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++-------
+ 1 file changed, 142 insertions(+), 8 deletions(-)
+
+## Diff
+diff --git a/src/po3bt/search/evaluate.py b/src/po3bt/search/evaluate.py
+index 06834a4..6730481 100644
+--- a/src/po3bt/search/evaluate.py
++++ b/src/po3bt/search/evaluate.py
+@@ -1,15 +1,16 @@
+ import math
+ from collections.abc import Mapping, Sequence
+ from dataclasses import dataclass
+ from datetime import datetime, timedelta, timezone
+ 
++import numpy as np
+ import pandas as pd
+ 
+ from po3bt.search.space import FILTERS, Filter
+ 
+ Z_ONE_SIDED_95 = 1.6448536269514722
+ MONTHS_MIN_SPAN_S = 183 * 86_400
+ WEEK_S = 7 * 86_400
+ _EPOCH_MONDAY = 4 * 86_400  # 1970-01-05, the first Monday 00:00 UTC
+ 
+ 
+@@ -37,25 +38,29 @@ def candidates(
+     return out
+ 
+ 
+ def score(bets: pd.DataFrame) -> float:
+     """Wilson lower bound of the win rate minus the break-even (mean entry + fee_ps).
+ 
+     The same win rate and break-even that metrics.summary reports, without its bootstrap, which
+     is too slow to run once per candidate and fold.
+     """
+     n = len(bets)
++    return _score_from(
++        n, int(bets["won"].sum()), float((bets["entry"] + bets["fee_ps"]).sum()) if n else 0.0
++    )
++
++
++def _score_from(n: int, wins: int, break_even_sum: float) -> float:
+     if n == 0:
+         return -math.inf
+-    wins = int(bets["won"].sum())
+-    break_even = float((bets["entry"] + bets["fee_ps"]).mean())
+-    return _wilson_lower(wins, n, Z_ONE_SIDED_95) - break_even
++    return _wilson_lower(wins, n, Z_ONE_SIDED_95) - break_even_sum / n
+ 
+ 
+ def _wilson_lower(wins: int, n: int, z: float) -> float:
+     p = wins / n
+     z2 = z * z
+     center = p + z2 / (2 * n)
+     half_width = z * math.sqrt(p * (1 - p) / n + z2 / (4 * n * n))
+     return max(0.0, (center - half_width) / (1 + z2 / n))
+ 
+ 
+@@ -87,58 +92,83 @@ def _month_bounds(start_ts: int, stop_ts: int) -> list[int]:
+         if bounds[-1] >= stop_ts:
+             return bounds
+         cursor = (cursor + timedelta(days=32)).replace(day=1)
+ 
+ 
+ def walk_forward(
+     cands: Mapping[str, pd.DataFrame], folds: list[tuple[int, int]], min_bets_per_fold: int
+ ) -> WalkForward:
+     if len(folds) < 3:
+         raise ValueError(f"need at least 3 folds before the holdout, got {len(folds)}")
++    keys = list(cands)
++    totals = {key: _cumulative_totals(cands[key], folds) for key in keys}
+     picks: list[tuple[int, int, str | None]] = []
+     parts = []
+     for i in range(2, len(folds)):
+         lo, hi = folds[i]
+-        train = {
+-            key: bets[bets["start_ts"] < lo]
+-            for key, bets in cands.items()
+-        }
+-        key = _best(train, min_bets_per_fold * i)
++        # Bin 0 holds the bets before the first fold, bin k + 1 fold k: training is bins 0..i.
++        stats = {key: tuple(column[i] for column in totals[key]) for key in keys}
++        key = _best_of(stats, min_bets_per_fold * i)
+         picks.append((lo, hi, key))
+         if key is not None:
+             bets = cands[key]
+             parts.append(bets[(bets["start_ts"] >= lo) & (bets["start_ts"] < hi)])
+-    oos = pd.concat(parts) if parts else _empty_like(cands)
++    oos = pd.concat(parts, ignore_index=True) if parts else _empty_like(cands)
+     return WalkForward(picks, oos)
+ 
+ 
++def _cumulative_totals(bets: pd.DataFrame, folds: list[tuple[int, int]]) -> tuple:
++    """Cumulative (n, wins, entry + fee_ps, pnl) over the bins before each fold's start."""
++    bins = len(folds) + 1
++    lows = [lo for lo, _ in folds]
++    index = np.searchsorted(lows, bets["start_ts"].to_numpy(), side="right")
++    weights = (
++        None,
++        bets["won"].to_numpy(dtype=float),
++        (bets["entry"] + bets["fee_ps"]).to_numpy(dtype=float),
++        bets["pnl"].to_numpy(dtype=float),
++    )
++    return tuple(
++        np.cumsum(np.bincount(index, weights=w, minlength=bins)) for w in weights
++    )
++
++
+ def _empty_like(cands: Mapping[str, pd.DataFrame]) -> pd.DataFrame:
+     for bets in cands.values():
+         return bets.iloc[0:0]
+     return pd.DataFrame()
+ 
+ 
+-def _best(cands: Mapping[str, pd.DataFrame], min_bets: int) -> str | None:
++def _best_of(stats: Mapping[str, tuple], min_bets: int) -> str | None:
+     best = None
+-    for key, bets in cands.items():
+-        if len(bets) < min_bets or len(bets) == 0:
++    for key, (n, wins, break_even_sum, pnl) in stats.items():
++        if n < min_bets or n == 0:
+             continue
+-        rank = (-score(bets), -float(bets["pnl"].sum()), key)
++        rank = (-_score_from(int(n), int(round(wins)), float(break_even_sum)), -float(pnl), key)
+         if best is None or rank < best[0]:
+             best = (rank, key)
+     return None if best is None else best[1]
+ 
+ 
+ def recommend(
+     cands: Mapping[str, pd.DataFrame], n_folds: int, min_bets_per_fold: int
+ ) -> str | None:
+-    return _best(cands, min_bets_per_fold * n_folds)
++    stats = {
++        key: (
++            len(bets),
++            float(bets["won"].sum()),
++            float((bets["entry"] + bets["fee_ps"]).sum()),
++            float(bets["pnl"].sum()),
++        )
++        for key, bets in cands.items()
++    }
++    return _best_of(stats, min_bets_per_fold * n_folds)
+ 
+ 
+ def fold_pnls(bets: pd.DataFrame, folds: list[tuple[int, int]]) -> list[float]:
+     return [
+         float(bets.loc[(bets["start_ts"] >= lo) & (bets["start_ts"] < hi), "pnl"].sum())
+         for lo, hi in folds
+     ]
+ 
+ 
+ def holm(pvalues: Sequence[float]) -> list[float]:
+diff --git a/tests/search/test_finder_evaluate.py b/tests/search/test_finder_evaluate.py
+index 9e22fa7..57fad56 100644
+--- a/tests/search/test_finder_evaluate.py
++++ b/tests/search/test_finder_evaluate.py
+@@ -1,13 +1,15 @@
+ import math
++import time
+ from datetime import datetime, timezone
+ 
++import numpy as np
+ import pandas as pd
+ import pytest
+ 
+ from po3bt.search.evaluate import (
+     Z_ONE_SIDED_95,
+     WalkForward,
+     apply_filter,
+     candidates,
+     fold_pnls,
+     holm,
+@@ -25,30 +27,30 @@ WEEK = 7 * DAY
+ 
+ def _bets(rows):
+     """rows: (start_ts, won, entry, session)"""
+     return pd.DataFrame(
+         {
+             "start_ts": [r[0] for r in rows],
+             "session": [r[3] if len(r) > 3 else "NY" for r in rows],
+             "entry": [r[2] if len(r) > 2 else 0.5 for r in rows],
+             "fee_ps": [0.0] * len(rows),
+             "won": [bool(r[1]) for r in rows],
+-            "pnl": [0.5 if r[1] else -0.5 for r in rows],
++            "pnl": [r[4] if len(r) > 4 else (0.5 if r[1] else -0.5) for r in rows],
+         }
+     ).astype({"start_ts": "int64"})
+ 
+ 
+-def _per_fold(wins_per_fold, n=10, start=MONDAY):
++def _per_fold(wins_per_fold, n=10, start=MONDAY, shift=0):
+     rows = []
+     for k, wins in enumerate(wins_per_fold):
+         for j in range(n if wins is not None else 0):
+-            rows.append((start + k * WEEK + j * 60, j < wins))
++            rows.append((start + k * WEEK + j * 60 + shift, j < wins))
+     return _bets(rows)
+ 
+ 
+ def _weekly_folds(count=5):
+     return [(MONDAY + k * WEEK, MONDAY + (k + 1) * WEEK) for k in range(count)]
+ 
+ 
+ def test_apply_filter_keeps_sessions_and_cap():
+     bets = _bets(
+         [(1, 1, 0.50, "Asia"), (2, 1, 0.58, "Asia"), (3, 1, 0.50, "NY"), (4, 1, 0.50, "none")]
+@@ -113,56 +115,57 @@ def test_make_folds_weeks_start_on_monday_and_clip():
+     assert folds[0] == (start, MONDAY + WEEK)
+     assert folds[1] == (MONDAY + WEEK, MONDAY + 2 * WEEK)
+     assert folds[2] == (MONDAY + 2 * WEEK, MONDAY + 15 * DAY)
+ 
+ 
+ def test_make_folds_drops_empty_fold():
+     assert make_folds(MONDAY, MONDAY + WEEK) == [(MONDAY, MONDAY + WEEK)]
+ 
+ 
+ def test_walk_forward_picks_best_on_unseen_training_data():
+-    a = _per_fold([8, 8, 0, 0, 0])
+-    b = _per_fold([6, 6, 10, 10, 10])
++    a = _per_fold([8, 8, 0, 0, 0], shift=1)
++    b = _per_fold([6, 6, 10, 10, 10], shift=2)
+     folds = _weekly_folds()
+ 
+     result = walk_forward({"A": a, "B": b}, folds, 1)
+ 
+     assert isinstance(result, WalkForward)
+     assert result.picks == [
+         (folds[2][0], folds[2][1], "A"),
+         (folds[3][0], folds[3][1], "B"),
+         (folds[4][0], folds[4][1], "B"),
+     ]
+     expected = pd.concat(
+         [
+             a[(a.start_ts >= folds[2][0]) & (a.start_ts < folds[2][1])],
+             b[(b.start_ts >= folds[3][0]) & (b.start_ts < folds[4][1])],
+-        ]
++        ],
++        ignore_index=True,
+     )
+-    assert result.oos_bets["start_ts"].tolist() == expected["start_ts"].tolist()
+-    assert result.oos_bets["pnl"].sum() == pytest.approx(expected["pnl"].sum())
++    pd.testing.assert_frame_equal(result.oos_bets, expected)
+ 
+ 
+ def test_walk_forward_never_picks_candidate_below_minimum():
+     good = _per_fold([6, 6, 6, 6, 6])
+     thin = _bets([(MONDAY + k * WEEK, True) for k in range(5)])
+ 
+     result = walk_forward({"good": good, "thin": thin}, _weekly_folds(), 5)
+ 
+     assert [key for _, _, key in result.picks] == ["good"] * 3
+ 
+ 
+ def test_walk_forward_all_ineligible_gives_none_and_empty():
+     result = walk_forward({"A": _per_fold([5] * 5)}, _weekly_folds(), 100)
+ 
+     assert [key for _, _, key in result.picks] == [None, None, None]
+     assert len(result.oos_bets) == 0
++    assert list(result.oos_bets.columns) == list(_per_fold([5]).columns)
+ 
+ 
+ def test_walk_forward_tie_prefers_smaller_key():
+     same = _per_fold([5] * 5)
+ 
+     result = walk_forward({"b": same, "a": same.copy()}, _weekly_folds(), 1)
+ 
+     assert [key for _, _, key in result.picks] == ["a"] * 3
+ 
+ 
+@@ -194,10 +197,141 @@ def test_fold_pnls_sums_half_open_and_zero_when_empty():
+ def test_holm_step_down():
+     assert holm([0.01, 0.04, 0.03]) == pytest.approx([0.03, 0.06, 0.06])
+ 
+ 
+ def test_holm_caps_at_one_and_keeps_nan():
+     result = holm([0.9, float("nan"), 0.5])
+ 
+     assert result[0] == pytest.approx(1.0)
+     assert math.isnan(result[1])
+     assert result[2] == pytest.approx(1.0)
++
++
++def test_make_folds_threshold_is_months_at_183_days_and_weeks_below():
++    at = make_folds(MONDAY, MONDAY + 183 * DAY)
++    below = make_folds(MONDAY, MONDAY + 183 * DAY - 1)
++
++    assert len(at) == 7
++    assert at[1][0] == int(datetime(2024, 2, 1, tzinfo=timezone.utc).timestamp())
++    assert len(below) == 27
++    assert below[1][0] == MONDAY + WEEK
++
++
++def _spread_candidate(win_pnl, loss_pnl, entries, per_fold=10):
++    rows = []
++    for k in range(5):
++        for j in range(per_fold):
++            won = j < 5
++            rows.append(
++                (MONDAY + k * WEEK + j * 60, won, entries[j % 2], "NY", win_pnl if won else loss_pnl)
++            )
++    return _bets(rows)
++
++
++def test_walk_forward_tie_on_score_prefers_higher_pnl_over_smaller_key():
++    low = _spread_candidate(0.5, -0.5, (0.5, 0.5))
++    high = _spread_candidate(1.0, -0.5, (0.25, 0.75))
++
++    result = walk_forward({"a": low, "z": high}, _weekly_folds(), 1)
++
++    assert score(low) == score(high)
++    assert [key for _, _, key in result.picks] == ["z"] * 3
++
++
++def test_recommend_tie_on_score_prefers_higher_pnl_over_smaller_key():
++    low = _spread_candidate(0.5, -0.5, (0.5, 0.5))
++    high = _spread_candidate(1.0, -0.5, (0.25, 0.75))
++
++    assert recommend({"a": low, "z": high}, 5, 1) == "z"
++
++
++def test_walk_forward_bet_at_fold_start_is_not_training_data():
++    folds = _weekly_folds()
++    a = _per_fold([8, 8, 0, 0, 0])
++    b = _per_fold([6, 6, 0, 0, 0])
++    decisive = _bets([(folds[2][0], True)] * 100)
++    b = pd.concat([b, decisive], ignore_index=True)
++
++    result = walk_forward({"A": a, "B": b}, folds, 1)
++
++    assert result.picks[0] == (folds[2][0], folds[2][1], "A")
++
++
++def test_walk_forward_eligibility_is_inclusive_of_exactly_min_times_fold_bets():
++    folds = _weekly_folds()
++    exact = _bets([(MONDAY + k * WEEK + j, True) for k in range(2) for j in range(3)])
++    short = _bets([(MONDAY + k * WEEK + j, True) for k in range(2) for j in range(3)][:5])
++
++    result = walk_forward({"exact": exact, "short": short}, folds, 3)
++    only_short = walk_forward({"short": short}, folds, 3)
++
++    assert [key for _, _, key in result.picks] == ["exact", None, None]
++    assert [key for _, _, key in only_short.picks] == [None, None, None]
++
++
++def test_holm_nan_does_not_count_towards_m():
++    result = holm([0.01, float("nan"), 0.02])
++
++    assert result[0] == pytest.approx(0.02)
++    assert math.isnan(result[1])
++    assert result[2] == pytest.approx(0.02)
++
++
++def _random_candidates(rng, count, rows, weeks):
++    cands = {}
++    for c in range(count):
++        ts = np.sort(rng.integers(MONDAY - 3 * DAY, MONDAY + weeks * WEEK + 3 * DAY, rows))
++        entry = rng.choice([0.4, 0.5, 0.55, 0.6], rows)
++        won = rng.random(rows) < rng.uniform(0.4, 0.6)
++        cands[f"c{c:03d}"] = pd.DataFrame(
++            {
++                "start_ts": ts.astype("int64"),
++                "session": "NY",
++                "entry": entry,
++                "fee_ps": 0.01,
++                "won": won,
++                "pnl": np.where(won, 1 - entry, -entry),
++            }
++        )
++    return cands
++
++
++def _reference_walk_forward(cands, folds, min_bets):
++    picks, parts = [], []
++    for i in range(2, len(folds)):
++        lo, hi = folds[i]
++        best = None
++        for key, bets in cands.items():
++            train = bets[bets["start_ts"] < lo]
++            if len(train) < min_bets * i or len(train) == 0:
++                continue
++            rank = (-score(train), -float(train["pnl"].sum()), key)
++            if best is None or rank < best[0]:
++                best = (rank, key)
++        key = None if best is None else best[1]
++        picks.append((lo, hi, key))
++        if key is not None:
++            bets = cands[key]
++            parts.append(bets[(bets["start_ts"] >= lo) & (bets["start_ts"] < hi)])
++    return picks, pd.concat(parts, ignore_index=True)
++
++
++def test_walk_forward_matches_reference_loop_on_random_candidates():
++    cands = _random_candidates(np.random.default_rng(7), 25, 300, 8)
++    folds = _weekly_folds(8)
++
++    result = walk_forward(cands, folds, 5)
++    picks, oos = _reference_walk_forward(cands, folds, 5)
++
++    assert result.picks == picks
++    assert len({key for _, _, key in picks}) > 1
++    pd.testing.assert_frame_equal(result.oos_bets, oos)
++
++
++def test_walk_forward_is_fast_on_many_candidates():
++    cands = _random_candidates(np.random.default_rng(1), 600, 5000, 10)
++    folds = _weekly_folds(10)
++
++    started = time.perf_counter()
++    walk_forward(cands, folds, 5)
++
++    assert time.perf_counter() - started < 3.0

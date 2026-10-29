@@ -1,0 +1,509 @@
+# Review package: snapshot t5-fix1-base..t5-fix1-head
+
+## Stat
+ src/po3bt/search/report.py | 19 +++++++++++++------
+ 1 file changed, 13 insertions(+), 6 deletions(-)
+ src/po3bt/search/job.py | 19 ++++++++++++++-----
+ 1 file changed, 14 insertions(+), 5 deletions(-)
+ tests/search/test_finder_report.py | 64 +++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++-
+ 1 file changed, 63 insertions(+), 1 deletion(-)
+ tests/search/test_finder_cli.py | 138 +++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++------------------
+ 1 file changed, 119 insertions(+), 19 deletions(-)
+
+## Diff
+diff --git a/src/po3bt/search/report.py b/src/po3bt/search/report.py
+index 150c45e..e48f11e 100644
+--- a/src/po3bt/search/report.py
++++ b/src/po3bt/search/report.py
+@@ -145,21 +145,21 @@ def reveal_holdout(run_dir: Path, bets_dir: Path, reveals_path: Path) -> dict:
+     digest, filter_id = key.split("|", 1)
+ 
+     bets = pd.read_parquet(Path(bets_dir) / f"{digest}.parquet")
+     bets = bets[bets["start_ts"] >= holdout_start(spec)]
+     result = _with_edge(summary(apply_filter(bets, _FILTERS_BY_ID[filter_id])))
+ 
+     report["holdout"] = _json_safe(result)
+     report["verdict"] = verdict(report, report["holdout"])
+     # log first: if the log cannot be written, the holdout is not disclosed
+     _append_reveal(reveals_path, spec, key)
+-    _write_json(report_path, report)
++    write_json(report_path, report)
+     return {
+         "summary": report["holdout"],
+         "reveals": count_reveals(
+             reveals_path, spec.asset, spec.duration, spec.start_ts, spec.end_ts
+         ),
+     }
+ 
+ 
+ def count_reveals(path: Path, asset: str, duration: str, start_ts: int, end_ts: int) -> int:
+     """Holdout reveals logged for this asset and duration on a range overlapping
+@@ -191,21 +191,21 @@ def _append_reveal(path: Path, spec: FinderSpec, key: str) -> None:
+         "start_ts": spec.start_ts,
+         "end_ts": spec.end_ts,
+         "key": key,
+         "timestamp": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+     }
+     path.parent.mkdir(parents=True, exist_ok=True)
+     with path.open("a", encoding="utf-8", newline="\n") as handle:
+         handle.write(json.dumps(entry, allow_nan=False) + "\n")
+ 
+ 
+-def _write_json(path: Path, values: dict) -> None:
++def write_json(path: Path, values: dict) -> None:
+     temp = path.with_name(f"{path.name}.{os.getpid()}.tmp")
+     temp.write_text(json.dumps(values, allow_nan=False), encoding="utf-8")
+     for attempt in range(REPLACE_ATTEMPTS):
+         try:
+             os.replace(temp, path)
+             return
+         except PermissionError:  # Windows: a reader has the file open for a moment
+             if attempt == REPLACE_ATTEMPTS - 1:
+                 temp.unlink(missing_ok=True)
+                 raise
+@@ -302,22 +302,29 @@ def _equity(oos: pd.DataFrame) -> list[list[float]]:
+         for ts, total in zip(ordered["start_ts"], ordered["pnl"].cumsum(), strict=True)
+     ]
+ 
+ 
+ def _baselines(settings_by_hash, cands, wf) -> list[dict]:
+     rows = []
+     for key, bets in cands.items():
+         digest, filter_id = key.split("|", 1)
+         if filter_id != BASELINE_FILTER or settings_by_hash[digest].signal != "baseline":
+             continue
+-        in_test = pd.Series(False, index=bets.index)
+-        for lo, hi, _ in wf.picks:
+-            in_test |= (bets["start_ts"] >= lo) & (bets["start_ts"] < hi)
++        # like for like: in each test fold with a pick, the baseline on that pick's filter
++        parts = [
++            apply_filter(
++                bets[(bets["start_ts"] >= lo) & (bets["start_ts"] < hi)],
++                _FILTERS_BY_ID[pick.split("|", 1)[1]],
++            )
++            for lo, hi, pick in wf.picks
++            if pick is not None
++        ]
++        in_test = pd.concat(parts, ignore_index=True) if parts else bets.iloc[0:0]
+         rows.append(
+             {
+                 "key": key,
+                 "description": _describe(key, settings_by_hash),
+                 "pre": _with_edge(summary(bets)),
+-                "oos": _with_edge(summary(bets[in_test])),
++                "oos": _with_edge(summary(in_test)),
+             }
+         )
+     return rows
+diff --git a/src/po3bt/search/job.py b/src/po3bt/search/job.py
+index 7a1538d..55ac54f 100644
+--- a/src/po3bt/search/job.py
++++ b/src/po3bt/search/job.py
+@@ -1,22 +1,23 @@
+ """The strategy finder job: sample configurations, backtest them, walk forward, write the report."""
+ 
+ import json
++import math
+ from pathlib import Path
+ 
+ import pandas as pd
+ 
+ from po3bt.data.coverage import COVERAGE_MIN, coverage_by_month, range_share
+ from po3bt.data.store import data_stamp
+ from po3bt.jobs import JobReporter
+ from po3bt.search.evaluate import candidates, make_folds, recommend, walk_forward
+-from po3bt.search.report import _write_json, build_report
++from po3bt.search.report import write_json, build_report
+ from po3bt.search.runner import bets_cache_dir, run_configs
+ from po3bt.search.space import sample_configs
+ from po3bt.search.spec import FinderError, FinderSpec, effective_start, holdout_start
+ 
+ MIN_FOLDS = 3
+ 
+ 
+ def run_finder(
+     spec: FinderSpec,
+     cache_dir: Path,
+@@ -25,26 +26,29 @@ def run_finder(
+     workers: int = 1,
+     reporter: JobReporter | None = None,
+ ) -> dict:
+     """Run the finder for spec, write run_dir/spec.json and report.json and return the report."""
+ 
+     def step(message: str, done: int = 0, total: int = 0) -> None:
+         if reporter is not None:
+             reporter.progress(done, total, message)
+ 
+     step("coverage")
+-    start = effective_start(spec)
++    try:
++        start = effective_start(spec)
++    except ValueError as error:
++        raise FinderError(str(error)) from error
+     share = range_share(
+         coverage_by_month(cache_dir, spec.asset, spec.duration, start, spec.end_ts)
+     )
+     if share < COVERAGE_MIN:
+-        raise FinderError(f"Only {share:.0%} of the range is synced; sync it first.")
++        raise FinderError(f"Only {_floor_pct(share)} of the range is synced; sync it first.")
+     holdout = holdout_start(spec)
+     folds = make_folds(start, holdout)
+     if len(folds) < MIN_FOLDS:
+         raise FinderError(f"need at least {MIN_FOLDS} folds before the holdout, got {len(folds)}")
+ 
+     step("sampling")
+     configs = sample_configs(spec)
+     settings_by_hash = {s.settings_hash(): s for s in configs}
+ 
+     stamp = data_stamp(cache_dir, spec.asset, spec.duration)
+@@ -59,15 +63,20 @@ def run_finder(
+ 
+     step("walk-forward")
+     cands = candidates({digest: pd.read_parquet(path) for digest, path in paths.items()}, holdout)
+     wf = walk_forward(cands, folds, spec.min_bets_per_fold)
+     recommendation = recommend(cands, len(folds), spec.min_bets_per_fold)
+ 
+     step("report")
+     report = build_report(spec, settings_by_hash, cands, folds, wf, recommendation)
+     report["bets_dir"] = str(bets_dir)
+     run_dir.mkdir(parents=True, exist_ok=True)
+-    _write_json(run_dir / "spec.json", json.loads(spec.to_json()))
+-    _write_json(run_dir / "report.json", report)
++    write_json(run_dir / "spec.json", json.loads(spec.to_json()))
++    write_json(run_dir / "report.json", report)
+     if reporter is not None:
+         reporter.finish("done")
+     return report
++
++
++def _floor_pct(share: float) -> str:
++    # floor, so 94.96% never reads as 95.0% next to the 95% minimum
++    return f"{math.floor(share * 1000) / 10:.1f}%"
+diff --git a/tests/search/test_finder_report.py b/tests/search/test_finder_report.py
+index 4d8112e..54a7e10 100644
+--- a/tests/search/test_finder_report.py
++++ b/tests/search/test_finder_report.py
+@@ -1,18 +1,18 @@
+ import copy
+ import json
+ from datetime import datetime, timezone
+ 
+ import pandas as pd
+ import pytest
+ 
+-from po3bt.search.evaluate import recommend, score, walk_forward
++from po3bt.search.evaluate import WalkForward, recommend, score, walk_forward
+ from po3bt.search.report import (
+     LEADERBOARD_SIZE,
+     REVEALS_ENV,
+     build_report,
+     count_reveals,
+     default_reveals_path,
+     reveal_holdout,
+     verdict,
+ )
+ from po3bt.search.spec import FinderError, FinderSpec, holdout_start
+@@ -354,20 +354,82 @@ def test_build_report_unpicked_baseline_with_more_pnl_gives_no_edge():
+             rows.append((MONDAY + week * WEEK + (j % 7) * DAY + j, j % 20 < 11, 0.5))
+     cands[_key(baseline)] = _bets(rows)
+ 
+     report = _report(cands, by_hash)
+ 
+     assert report["recommendation"] == _key(strong)
+     assert report["verdict"]["status"] == "no_edge"
+     assert report["verdict"]["failed"] == [f"a baseline beat the walk-forward: {report['baselines'][0]['description']}"]
+ 
+ 
++def _in_session(bets: pd.DataFrame, session: str) -> pd.DataFrame:
++    return bets.assign(session=session)
++
++
++def _like_for_like_world(baseline_ny: pd.DataFrame, baseline_asia: pd.DataFrame):
++    strong = _settings(signal="mid")
++    baseline = _settings(signal="baseline", baseline="up", baseline_n=1)
++    cands = {
++        _key(strong, "NY|0.99"): _in_session(_weeks(range(8), 40, 5), "NY"),
++        _key(baseline): pd.concat(
++            [_in_session(baseline_ny, "NY"), _in_session(baseline_asia, "Asia")],
++            ignore_index=True,
++        ),
++    }
++    by_hash = {strong.settings_hash(): strong, baseline.settings_hash(): baseline}
++    return strong, baseline, by_hash, cands
++
++
++def test_build_report_baseline_is_compared_on_the_picked_filter_not_unfiltered():
++    # unfiltered the baseline earns more than the walk-forward, but only on Asia windows
++    ny = _weeks(range(8), 40, 2)
++    asia = _weeks(range(8), 2000, 2)
++    asia["won"] = [j % 20 < 11 for j in range(len(asia))]
++    asia["pnl"] = [0.5 if w else -0.5 for w in asia["won"]]
++    strong, baseline, by_hash, cands = _like_for_like_world(ny, asia)
++
++    report = _report(cands, by_hash)
++
++    assert report["recommendation"] == _key(strong, "NY|0.99")
++    assert cands[_key(baseline)]["pnl"][cands[_key(baseline)]["start_ts"] >= FOLDS[2][0]].sum() > (
++        report["walk_forward"]["summary"]["pnl"]
++    )
++    assert report["baselines"][0]["oos"]["n"] == 6 * 40
++    assert report["verdict"]["status"] == "pre_holdout_pass"
++
++
++def test_build_report_baseline_that_beats_on_the_picked_filter_fails():
++    ny = _bets(
++        [(MONDAY + w * WEEK + (j % 7) * DAY + j, j % 20 < 11, 0.5) for w in range(8) for j in range(400)]
++    )
++    strong, baseline, by_hash, cands = _like_for_like_world(ny, _weeks([], 0, 2))
++
++    report = _report(cands, by_hash)
++
++    assert report["recommendation"] == _key(strong, "NY|0.99")
++    assert report["verdict"]["failed"] == [
++        f"a baseline beat the walk-forward: {report['baselines'][0]['description']}"
++    ]
++
++
++def test_build_report_baseline_counts_only_the_folds_with_a_pick():
++    strong, baseline, by_hash, cands = _like_for_like_world(_weeks(range(8), 40, 2), _weeks([], 0, 2))
++    wf = walk_forward(cands, FOLDS, SPEC.min_bets_per_fold)
++    lo, hi, _ = wf.picks[2]
++    picks = [*wf.picks[:2], (lo, hi, None), *wf.picks[3:]]
++    rec = recommend(cands, len(FOLDS), SPEC.min_bets_per_fold)
++
++    report = build_report(SPEC, by_hash, cands, FOLDS, WalkForward(picks, wf.oos_bets), rec)
++
++    assert report["baselines"][0]["oos"]["n"] == (len(picks) - 1) * 40
++
++
+ def test_build_report_ties_on_score_break_by_pnl_then_key():
+     low, high = _settings(signal="mid"), _settings(signal="mid", stake=7.0)
+     by_hash = {x.settings_hash(): x for x in (low, high)}
+     frame = _weeks(range(8), 20, 5)
+     rich = frame.assign(pnl=frame["pnl"] * 2)
+     # the richer candidate has the later key, so a plain key tie-break would put it second
+     first, second = sorted([_key(low), _key(high)])
+     cands = {first: frame, second: rich}
+ 
+     rows = _report(cands, by_hash)["leaderboard"]
+diff --git a/tests/search/test_finder_cli.py b/tests/search/test_finder_cli.py
+index 78fc91f..78b4552 100644
+--- a/tests/search/test_finder_cli.py
++++ b/tests/search/test_finder_cli.py
+@@ -1,86 +1,102 @@
+ import dataclasses
+ import json
+ import os
++import shutil
+ import subprocess
+ import sys
+ from pathlib import Path
+ 
+ import pytest
+ from fixtures.finder_cache import START_TS, build_finder_cache
+ 
+ from po3bt.data.store import load_markets, save_markets
+ from po3bt.jobs import JOBS_ENV, read_job
++from po3bt.search import __main__ as cli
+ from po3bt.search import runner
+ from po3bt.search.job import run_finder
+ from po3bt.search.report import REVEALS_ENV, reveal_holdout
+ from po3bt.search.spec import FinderError
+ 
+ DAY_S = 86_400
+ 
+ 
+-@pytest.fixture(scope="module")
+-def noise(tmp_path_factory):
++class Recorder:
++    def __init__(self):
++        self.calls = []
++
++    def progress(self, done, total, message=""):
++        self.calls.append(("progress", message))
++
++    def finish(self, message=""):
++        self.calls.append(("finish", message))
++
++    def fail(self, error):
++        self.calls.append(("fail", error))
++
++
++@pytest.fixture(scope="module", params=[0, 1])
++def noise(request, tmp_path_factory):
+     root = tmp_path_factory.mktemp("noise")
+-    spec = build_finder_cache(root / "cache")
++    spec = build_finder_cache(root / "cache", seed=request.param)
+     report = run_finder(spec, root / "cache", root / "run", root / "runs")
+     return spec, report, root
+ 
+ 
+-@pytest.fixture(scope="module")
+-def momentum(tmp_path_factory):
++@pytest.fixture(scope="module", params=[0, 1, 2, 3])
++def momentum(request, tmp_path_factory):
+     root = tmp_path_factory.mktemp("momentum")
+-    spec = build_finder_cache(root / "cache", edge="momentum")
++    spec = build_finder_cache(root / "cache", edge="momentum", seed=request.param)
+     report = run_finder(spec, root / "cache", root / "run", root / "runs")
+     return spec, report, root
+ 
+ 
+ def test_run_finder_on_a_random_walk_finds_no_edge(noise):
+     _, report, root = noise
+ 
+     assert json.loads((root / "run" / "report.json").read_text()) == report
+     assert report["verdict"]["status"] == "no_edge"
+     assert len(report["folds"]) == 4
+     assert [pick[:2] for pick in report["walk_forward"]["picks"]] == report["folds"][2:]
+     assert len(report["baselines"]) == 9
+     assert report["bets_dir"].startswith(str(root / "runs" / "search" / "cache"))
+     assert (root / "run" / "spec.json").exists()
+ 
+ 
+-def test_run_finder_on_a_momentum_walk_recommends_the_momentum_baseline(momentum):
+-    _, report, _ = momentum
+-
+-    row = next(r for r in report["leaderboard"] if r["key"] == report["recommendation"])
+-    assert row["settings"]["signal"] == "baseline"
+-    assert row["settings"]["baseline"] == "momentum"
+-    assert row["settings"]["baseline_n"] == 1
+-    assert report["verdict"] == {"status": "pre_holdout_pass", "failed": []}
+-
+-
+-def test_reveal_holdout_makes_the_momentum_walk_tradeable(momentum, tmp_path):
++def test_run_finder_on_a_momentum_walk_passes_and_is_tradeable_after_the_reveal(
++    momentum, tmp_path
++):
+     _, report, root = momentum
+ 
+-    result = reveal_holdout(root / "run", Path(report["bets_dir"]), tmp_path / "reveals.jsonl")
++    settings = report["recommendation_row"]["settings"]
++    assert settings["signal"] == "baseline"
++    assert settings["baseline"] == "momentum"
++    assert settings["baseline_n"] == 1
++    assert report["verdict"] == {"status": "pre_holdout_pass", "failed": []}
+ 
+-    revealed = json.loads((root / "run" / "report.json").read_text())
++    shutil.copytree(root / "run", tmp_path / "run")
++    result = reveal_holdout(tmp_path / "run", Path(report["bets_dir"]), tmp_path / "reveals.jsonl")
++    revealed = json.loads((tmp_path / "run" / "report.json").read_text())
+     assert result["reveals"] == 1
+     assert revealed["verdict"]["status"] == "tradeable"
+ 
+ 
+ def test_run_finder_rejects_a_half_synced_range(tmp_path):
+     spec = build_finder_cache(tmp_path / "cache")
+     markets = load_markets(tmp_path / "cache", spec.asset, spec.duration)
+     save_markets(tmp_path / "cache", spec.asset, spec.duration, markets.iloc[::2])
+ 
+     with pytest.raises(FinderError, match="sync it first"):
+         run_finder(spec, tmp_path / "cache", tmp_path / "run", tmp_path / "runs")
+ 
++    assert not (tmp_path / "runs").exists()
++
+ 
+ def test_run_finder_rejects_a_range_with_fewer_than_three_folds(tmp_path):
+     spec = build_finder_cache(tmp_path / "cache")
+     short = dataclasses.replace(spec, end_ts=START_TS + 10 * DAY_S)
+ 
+     with pytest.raises(FinderError, match="need at least 3 folds"):
+         run_finder(short, tmp_path / "cache", tmp_path / "run", tmp_path / "runs")
+ 
+ 
+ def test_run_finder_rerun_computes_no_new_backtests(noise, monkeypatch):
+@@ -114,10 +130,94 @@ def test_cli_ends_the_job_done(tmp_path):
+     done = subprocess.run(
+         [sys.executable, "-m", "po3bt.search", "--spec", str(spec_path),
+          "--run-dir", str(tmp_path / "run"), "--cache-dir", str(tmp_path / "cache"),
+          "--runs-root", str(tmp_path / "runs"), "--workers", "1", "--job-file", str(job_file)],
+         capture_output=True, text=True, env=env, timeout=600,
+     )  # fmt: skip
+ 
+     assert done.returncode == 0, done.stderr
+     assert read_job(job_file).state == "done"
+     assert (tmp_path / "run" / "report.json").exists()
++
++
++def test_run_finder_reports_its_steps_in_order(tmp_path):
++    spec = build_finder_cache(tmp_path / "cache")
++    recorder = Recorder()
++
++    run_finder(spec, tmp_path / "cache", tmp_path / "run", tmp_path / "runs", reporter=recorder)
++
++    messages = [message for _, message in recorder.calls]
++    backtests = [m for m in messages if m.startswith("backtests ")]
++    total = backtests[-1].split("/")[1]
++    assert backtests[-1] == f"backtests {total}/{total}"
++    assert [m for m in messages if not m.startswith("backtests ")] == [
++        "coverage", "sampling", "walk-forward", "report", "done",
++    ]  # fmt: skip
++    assert messages.index("sampling") < messages.index(backtests[0]) < messages.index("walk-forward")
++    assert recorder.calls[-1][0] == "finish"
++
++
++def test_run_finder_floors_the_coverage_percentage(tmp_path):
++    spec = build_finder_cache(tmp_path / "cache")
++    markets = load_markets(tmp_path / "cache", spec.asset, spec.duration)
++    keep = int(len(markets) * 0.9496)
++    save_markets(tmp_path / "cache", spec.asset, spec.duration, markets.iloc[:keep])
++
++    with pytest.raises(FinderError, match=r"Only 94\.9% of the range"):
++        run_finder(spec, tmp_path / "cache", tmp_path / "run", tmp_path / "runs")
++
++
++def test_run_finder_turns_a_range_without_current_regime_data_into_a_finder_error(tmp_path):
++    spec = dataclasses.replace(build_finder_cache(tmp_path / "cache"), regime="current")
++
++    with pytest.raises(FinderError, match="no data in the current regime"):
++        run_finder(spec, tmp_path / "cache", tmp_path / "run", tmp_path / "runs")
++
++
++def _cli_args(tmp_path, spec, job_file):
++    spec_path = tmp_path / "spec.json"
++    spec_path.write_text(spec.to_json())
++    job_file.write_text(json.dumps(_JOB))
++    return [
++        "--spec", str(spec_path), "--run-dir", str(tmp_path / "run"),
++        "--cache-dir", str(tmp_path / "cache"), "--runs-root", str(tmp_path / "runs"),
++        "--workers", "1", "--job-file", str(job_file),
++    ]  # fmt: skip
++
++
++_JOB = dict(
++    id="j", kind="finder", argv=[], state="running", done=0, total=0, message="",
++    pid=0, started="", finished=None, error=None, lock=None,
++)  # fmt: skip
++
++
++def test_main_exits_1_and_fails_the_job_on_a_finder_error(tmp_path, capsys):
++    spec = build_finder_cache(tmp_path / "cache")
++    markets = load_markets(tmp_path / "cache", spec.asset, spec.duration)
++    save_markets(tmp_path / "cache", spec.asset, spec.duration, markets.iloc[::2])
++    job_file = tmp_path / "job.json"
++
++    code = cli.main(_cli_args(tmp_path, spec, job_file))
++
++    job = read_job(job_file)
++    assert code == 1
++    assert "sync it first" in capsys.readouterr().err
++    assert job.state == "failed"
++    assert "sync it first" in job.error
++
++
++def test_main_exits_2_and_fails_the_job_on_an_unexpected_error(tmp_path, monkeypatch, capsys):
++    spec = build_finder_cache(tmp_path / "cache")
++    job_file = tmp_path / "job.json"
++
++    def boom(*args, **kwargs):
++        raise RuntimeError("boom")
++
++    monkeypatch.setattr(cli, "run_finder", boom)
++
++    code = cli.main(_cli_args(tmp_path, spec, job_file))
++
++    job = read_job(job_file)
++    assert code == 2
++    assert "boom" in capsys.readouterr().err
++    assert job.state == "failed"
++    assert "boom" in job.error

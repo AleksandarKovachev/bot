@@ -1,0 +1,248 @@
+# Review package: snapshot t2c-base..t2c-head
+
+## Stat
+ tests/sim/test_lookahead.py | 86 ++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++
+ 1 file changed, 86 insertions(+)
+ tests/sim/test_backtest.py | 47 ++++++++++++++++++++++++++++++++++++++++++++++-
+ 1 file changed, 46 insertions(+), 1 deletion(-)
+
+## Diff
+diff --git a/tests/sim/test_lookahead.py b/tests/sim/test_lookahead.py
+index 62eabc6..ef8e1d2 100644
+--- a/tests/sim/test_lookahead.py
++++ b/tests/sim/test_lookahead.py
+@@ -1,34 +1,37 @@
+ """The lookahead guard: what a bet may and may not depend on.
+ 
+ A bet decided at decision_ts must not change when the candles from decision_ts on are
+ rewritten, and its entry must not change when the quotes and trades before
+ decision_ts + latency are rewritten (the fill reads only what comes after them).
+ """
+ 
+ import dataclasses
+ import itertools
++import shutil
+ 
+ import pandas as pd
+ import pytest
+ import requests
++from fixtures import finder_cache
+ from fixtures.synthetic_cache import (
+     ASSET,
+     DURATION,
+     LOSS_OFFSET,
+     START_TS,
+     WIN_OFFSET,
+     build_synthetic_cache,
+ )
+ 
+ from po3bt.data.polymarket import slug_for
+ from po3bt.data.store import load_prices, load_trades, save_prices, save_trades
++from po3bt.settings import BacktestSettings
+ from po3bt.sim.backtest import run_backtest
+ 
+ SAME = [
+     "dir", "decision_ts", "minute", "kind", "mid", "strength", "first_touch", "smt_cycle",
+     "entry", "quote_ts",
+ ]  # fmt: skip
+ SIGNALS = ["mid", "smt", "confluence", "baseline"]
+ MODES = ["after_close", "intrabar"]
+ FILLS = ["next_quote", "trades"]
+ WIN_SLUG = slug_for(ASSET, DURATION, START_TS + WIN_OFFSET)
+@@ -162,10 +165,93 @@ def test_gated_bets_never_change_with_the_candles_from_the_decision(tmp_path, ga
+     for i, (slug, bet) in enumerate(clean.iterrows()):
+         cache = tmp_path / f"gated_{i}"
+         s = _build(cache, "mid", "after_close", "next_quote", **gates)
+         _corrupt_candles_from(cache, int(bet["decision_ts"]))
+ 
+         again = _bets(s, cache)
+ 
+         assert slug in again.index
+         for col in SAME:
+             assert _same(again.loc[slug, col], bet[col]), f"{slug}: {col}"
++
++
++# --- all four gates on the finder cache --------------------------------------------------------
++# The synthetic cache is too short for the trend and volatility warm-up; the finder cache has it.
++
++ALL_GATES = {
++    "vol_filter": "high", "trend_filter": "with", "min_strength": 0.1, "first_touch_only": True,
++}  # fmt: skip
++CHECKED_BETS = 5
++# The gated run loads the features' warm-up (7 days of 5m bars) before start_ts, more than the
++# fixture's 26 h: starting 3 days in keeps that load inside the cached month and off the network.
++GATED_START_TS = finder_cache.START_TS + 3 * 86_400
++# (signal, fill): a mid reaction and a baseline, on the fills the finder cache has data for
++FINDER_CASES = [("mid", "next_quote"), ("mid", "last_quote"), ("baseline", "next_quote")]
++
++
++@pytest.fixture(scope="module")
++def finder_clean(tmp_path_factory):
++    cache = tmp_path_factory.mktemp("finder_clean")
++    finder_cache.build_finder_cache(cache)
++    return cache
++
++
++def _finder_settings(signal, fill):
++    return BacktestSettings(
++        asset=finder_cache.ASSET,
++        duration=finder_cache.DURATION,
++        start_ts=GATED_START_TS,
++        end_ts=finder_cache.END_TS,
++        signal=signal,
++        fill=fill,
++        baseline="momentum",
++        **ALL_GATES,
++    )
++
++
++def _spread(bets, count=CHECKED_BETS):
++    """count bets spread evenly over the chronological list, the first and last included."""
++    ordered = bets.sort_values("decision_ts")
++    picks = sorted({round(i * (len(ordered) - 1) / (count - 1)) for i in range(count)})
++    return ordered.iloc[picks]
++
++
++def _check_gated_bets_survive(tmp_path, clean_cache, settings, corrupt):
++    clean = _bets(settings, clean_cache)
++    assert len(clean) > 0, f"no bets for {settings.signal}/{settings.fill}: nothing to guard"
++
++    for i, (slug, bet) in enumerate(_spread(clean.reset_index()).set_index("slug").iterrows()):
++        cache = tmp_path / f"corrupt_{i}"
++        shutil.copytree(clean_cache, cache)
++        corrupt(cache, int(bet["decision_ts"]))
++
++        again = _bets(settings, cache)
++
++        assert slug in again.index
++        for col in SAME:
++            assert _same(again.loc[slug, col], bet[col]), f"{slug}: {col}"
++        shutil.rmtree(cache)
++
++
++@pytest.mark.parametrize("signal,fill", FINDER_CASES, ids=str)
++def test_all_gates_never_change_a_bet_with_the_candles_from_the_decision(
++    tmp_path, finder_clean, signal, fill
++):
++    _check_gated_bets_survive(
++        tmp_path, finder_clean, _finder_settings(signal, fill), _corrupt_candles_from
++    )
++
++
++@pytest.mark.parametrize("signal", ["mid", "baseline"])
++def test_all_gates_never_change_the_entry_with_the_quotes_before_decision_plus_latency(
++    tmp_path, finder_clean, signal
++):
++    settings = _finder_settings(signal, "next_quote")
++
++    _check_gated_bets_survive(
++        tmp_path,
++        finder_clean,
++        settings,
++        lambda cache, ts: _corrupt_quotes_before(
++            cache, finder_cache.ASSET, finder_cache.DURATION, ts + settings.latency_s
++        ),
++    )
+diff --git a/tests/sim/test_backtest.py b/tests/sim/test_backtest.py
+index 93b9fab..6642108 100644
+--- a/tests/sim/test_backtest.py
++++ b/tests/sim/test_backtest.py
+@@ -1,19 +1,20 @@
+ import dataclasses
+ import math
+ import re
+ from collections import defaultdict
+ 
+ import numpy as np
+ import pandas as pd
+ import pytest
+ import requests
++from fixtures import finder_cache
+ from fixtures.synthetic_cache import (
+     ASSET,
+     BAR_S,
+     CORRELATE_LEVELS,
+     CORRELATE_SYMBOLS,
+     DURATION,
+     FEE_EXPONENT,
+     FEE_RATE,
+     LOSS_OFFSET,
+     MONTH_END_TS,
+@@ -46,21 +47,21 @@ from po3bt.data.store import (
+ )
+ from po3bt.data.sync import BINANCE_SYMBOLS
+ from po3bt.indicator.smt import CORRELATES, SmtLine
+ from po3bt.settings import FILLS, BacktestSettings
+ from po3bt.signals.intrabar import TfReading
+ from po3bt.signals.mid_reaction import MidReactionCfg, mid_reaction_series
+ from po3bt.signals.smt_signal import SmtCfg
+ from po3bt.sim import backtest
+ from po3bt.sim.backtest import run_backtest
+ from po3bt.sim.fees import bet_result, fee_per_share
+-from po3bt.stats.features import TOUCH_WINDOWS
++from po3bt.stats.features import TOUCH_WINDOWS, add_features
+ from po3bt.stats.features import warmup_s as features_warmup_s
+ 
+ WIN_T0 = START_TS + WIN_OFFSET
+ NO_PRICE_T0 = START_TS + NO_PRICE_OFFSET
+ LOSS_T0 = START_TS + LOSS_OFFSET
+ 
+ BET_COLUMNS = [
+     "slug", "start_ts", "decision_ts", "minute", "dir", "signal", "tfs", "kind", "mid",
+     "strength", "first_touch", "cycles", "smt_cycle", "overlap", "smt_x1", "smt_y1", "smt_x2",
+     "smt_y2", "entry", "entry_delay_s", "quote_ts", "fill", "fee_ps", "fee_rate", "fee_exponent",
+@@ -1738,10 +1739,54 @@ def test_baseline_outcome_counts_sum_to_the_signals(tmp_path, settings, kind, di
+ def test_baseline_without_candles_counts_no_data(tmp_path, settings, kind):
+     s = dataclasses.replace(settings, signal="baseline", baseline=kind)
+     path = one_minute_path(tmp_path)
+     candles = pd.read_parquet(path)
+     candles[candles["ts"] < 0].to_parquet(path, index=False)
+ 
+     counts = run_backtest(s, tmp_path).counts
+ 
+     assert counts == counts_of(windows=4, no_data=3, unresolved=1)
+     assert counts["signals"] == 0
++
++
++# --- the trend and volatility gates against the diagnostics' features ---------------------------
++
++# The gated run loads the features' warm-up (7 days of 5m bars) before start_ts, more than the
++# finder cache's 26 h: starting 3 days in keeps that load inside the cached month.
++FINDER_GATE_START_TS = finder_cache.START_TS + 3 * 86_400
++
++
++@pytest.fixture(scope="module")
++def finder_mid(tmp_path_factory):
++    cache = tmp_path_factory.mktemp("finder_gates")
++    finder_cache.build_finder_cache(cache)
++    s = BacktestSettings(
++        asset=finder_cache.ASSET,
++        duration=finder_cache.DURATION,
++        start_ts=FINDER_GATE_START_TS,
++        end_ts=finder_cache.END_TS,
++        signal="mid",
++    )
++    ungated = run_backtest(s, cache)
++    return s, cache, ungated, add_features(ungated.bets, s, cache)
++
++
++@pytest.mark.parametrize(
++    ("gate", "column", "value"),
++    [("trend_filter", "trend_rel", "with"), ("vol_filter", "vol_bucket", "high")],
++)
++def test_real_features_gate_exactly_the_bets_the_diagnostics_label_otherwise(
++    finder_mid, gate, column, value
++):
++    s, cache, ungated, featured = finder_mid
++
++    gated = run_backtest(dataclasses.replace(s, **{gate: value}), cache)
++
++    keep = featured[column] == value
++    assert 0 < keep.sum() < len(featured), "the gate must pass some bets and stop others"
++    assert gated.bets["slug"].tolist() == featured.loc[keep, "slug"].tolist()
++    assert gated.bets.equals(ungated.bets[keep.to_numpy()].reset_index(drop=True))
++    assert gated.counts["gated"] == (~keep).sum()
++    assert gated.counts["bets"] == keep.sum()
++    assert gated.counts["bets"] + gated.counts["gated"] == ungated.counts["bets"]
++    assert gated.counts["signals"] == ungated.counts["signals"]
++    assert sum(gated.counts[outcome] for outcome in OUTCOMES) == gated.counts["windows"]

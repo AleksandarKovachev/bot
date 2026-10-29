@@ -1,0 +1,289 @@
+"""The strategy finder's report: leaderboard, walk-forward, baselines, verdict and holdout reveal."""
+
+import json
+import os
+import time
+from collections.abc import Mapping
+from datetime import datetime, timezone
+from pathlib import Path
+
+import pandas as pd
+from scipy.stats import binomtest
+
+from po3bt.search.evaluate import WalkForward, apply_filter, fold_pnls, holm, score
+from po3bt.search.space import FILTERS
+from po3bt.search.spec import FinderError, FinderSpec, holdout_start
+from po3bt.settings import BacktestSettings
+from po3bt.stats.metrics import edge_at, summary
+from po3bt.stats.runlog import _json_safe
+from po3bt.ui_model import describe_settings
+
+LEADERBOARD_SIZE = 25
+REVEALS_ENV = "PO3BT_REVEALS"
+REPO_DIR = Path(__file__).resolve().parents[3]  # src/po3bt/search/report.py is in the repository
+REPLACE_ATTEMPTS = 20
+BASELINE_FILTER = "all|0.99"
+MIN_OOS_BETS = 200
+MIN_FOLDS_POSITIVE = 0.6
+P_BOOT_MAX = 0.05
+REVEAL_KIND = "holdout_reveal"
+_FILTERS_BY_ID = {f.id: f for f in FILTERS}
+
+
+def default_reveals_path() -> Path:
+    return Path(os.environ.get(REVEALS_ENV) or REPO_DIR / "runs" / "reveals.jsonl")
+
+
+def build_report(
+    spec: FinderSpec,
+    settings_by_hash: Mapping[str, BacktestSettings],
+    cands: Mapping[str, pd.DataFrame],
+    folds,
+    wf: WalkForward,
+    recommendation: str | None,
+) -> dict:
+    folds = [(int(lo), int(hi)) for lo, hi in folds]
+    ranked = _ranked(cands)
+    adjusted = holm([_p_value(bets) for _, bets in ranked])
+    p_holm = {key: p for (key, _), p in zip(ranked, adjusted, strict=True)}
+    rows = [
+        _row(key, bets, settings_by_hash, folds, p_holm[key])
+        for key, bets in ranked[:LEADERBOARD_SIZE]
+    ]
+    report = {
+        "spec": json.loads(spec.to_json()),
+        "folds": [[lo, hi] for lo, hi in folds],
+        "leaderboard": rows,
+        "walk_forward": {
+            "summary": _with_edge(summary(wf.oos_bets)),
+            "picks": [
+                [lo, hi, key, None if key is None else _describe(key, settings_by_hash)]
+                for lo, hi, key in wf.picks
+            ],
+            "stability": _stability(wf, recommendation),
+            "equity": _equity(wf.oos_bets),
+        },
+        "baselines": _baselines(settings_by_hash, cands, wf),
+        "recommendation": recommendation,
+        # the recommendation can rank below the leaderboard: the verdict reads its stats here
+        "recommendation_row": None,
+        "holdout": None,
+    }
+    if recommendation is not None and recommendation in cands:
+        report["recommendation_row"] = _row(
+            recommendation,
+            cands[recommendation],
+            settings_by_hash,
+            folds,
+            p_holm.get(recommendation, float("nan")),
+        )
+    report = _json_safe(report)
+    report["verdict"] = verdict(report, None)
+    return report
+
+
+def verdict(report: dict, holdout: dict | None) -> dict:
+    if report.get("recommendation") is None:
+        return {"status": "no_edge", "failed": ["no candidate had enough bets"]}
+    oos = report["walk_forward"]["summary"]
+    failed = []
+    if not _positive(oos.get("edge")):
+        failed.append("walk-forward OOS edge ≤ 0")
+    p_boot = oos.get("p_boot")
+    if p_boot is None or p_boot >= P_BOOT_MAX:
+        failed.append("walk-forward p_boot ≥ 0.05")
+    if oos.get("n", 0) < MIN_OOS_BETS:
+        failed.append("fewer than 200 walk-forward bets")
+    picked = {pick[2].split("|")[0] for pick in report["walk_forward"]["picks"] if pick[2]}
+    oos_pnl = oos.get("pnl") or 0.0
+    for baseline in report["baselines"]:
+        if baseline["key"].split("|")[0] in picked:
+            continue
+        if (baseline["oos"].get("pnl") or 0.0) >= oos_pnl:
+            failed.append(f"a baseline beat the walk-forward: {baseline['description']}")
+    row = _recommendation_row(report)
+    if row is None or not _positive(row.get("edge_plus_1c")):
+        failed.append("edge at +1¢ ≤ 0")
+    if (
+        row is None
+        or row["folds_total"] == 0
+        or row["folds_positive"] / row["folds_total"] < MIN_FOLDS_POSITIVE
+    ):
+        failed.append("positive in fewer than 60% of folds")
+    if holdout is not None and not _positive(holdout.get("edge")):
+        failed.append("holdout edge ≤ 0")
+    if failed:
+        status = "no_edge"
+    else:
+        status = "pre_holdout_pass" if holdout is None else "tradeable"
+    return {"status": status, "failed": failed}
+
+
+def reveal_holdout(run_dir: Path, bets_dir: Path, reveals_path: Path) -> dict:
+    report_path = run_dir / "report.json"
+    report = json.loads(report_path.read_text(encoding="utf-8"))
+    key = report.get("recommendation")
+    if key is None:
+        raise FinderError("nothing to reveal: no recommendation")
+    spec = FinderSpec.from_json(json.dumps(report["spec"]))
+    digest, filter_id = key.split("|", 1)
+
+    bets = pd.read_parquet(Path(bets_dir) / f"{digest}.parquet")
+    bets = bets[bets["start_ts"] >= holdout_start(spec)]
+    result = _with_edge(summary(apply_filter(bets, _FILTERS_BY_ID[filter_id])))
+
+    report["holdout"] = _json_safe(result)
+    report["verdict"] = verdict(report, report["holdout"])
+    _write_json(report_path, report)
+    _append_reveal(reveals_path, spec, key)
+    return {
+        "summary": report["holdout"],
+        "reveals": count_reveals(
+            reveals_path, spec.asset, spec.duration, spec.start_ts, spec.end_ts
+        ),
+    }
+
+
+def count_reveals(path: Path, asset: str, duration: str, start_ts: int, end_ts: int) -> int:
+    """Holdout reveals logged for this asset and duration on a range overlapping
+    [start_ts, end_ts). A missing file counts as 0; blank or corrupt lines are skipped."""
+    if not path.exists():
+        return 0
+    count = 0
+    for line in path.read_text(encoding="utf-8").splitlines():
+        try:
+            entry = json.loads(line)
+            if (
+                entry["kind"] == REVEAL_KIND
+                and entry["asset"] == asset
+                and entry["duration"] == duration
+                and entry["start_ts"] < end_ts
+                and start_ts < entry["end_ts"]
+            ):
+                count += 1
+        except (ValueError, KeyError, TypeError):
+            continue
+    return count
+
+
+def _append_reveal(path: Path, spec: FinderSpec, key: str) -> None:
+    entry = {
+        "kind": REVEAL_KIND,
+        "asset": spec.asset,
+        "duration": spec.duration,
+        "start_ts": spec.start_ts,
+        "end_ts": spec.end_ts,
+        "key": key,
+        "timestamp": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+    }
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("a", encoding="utf-8", newline="\n") as handle:
+        handle.write(json.dumps(entry, allow_nan=False) + "\n")
+
+
+def _write_json(path: Path, values: dict) -> None:
+    temp = path.with_name(f"{path.name}.{os.getpid()}.tmp")
+    temp.write_text(json.dumps(values, allow_nan=False), encoding="utf-8")
+    for attempt in range(REPLACE_ATTEMPTS):
+        try:
+            os.replace(temp, path)
+            return
+        except PermissionError:  # Windows: a reader has the file open for a moment
+            if attempt == REPLACE_ATTEMPTS - 1:
+                temp.unlink(missing_ok=True)
+                raise
+            time.sleep(0.05)
+
+
+def _positive(value) -> bool:
+    return value is not None and value > 0
+
+
+def _recommendation_row(report: dict) -> dict | None:
+    key = report["recommendation"]
+    for row in report["leaderboard"]:
+        if row["key"] == key:
+            return row
+    return report.get("recommendation_row")
+
+
+def _with_edge(stats: dict) -> dict:
+    return {**stats, "edge": stats["win_rate"] - stats["break_even"]}
+
+
+def _p_value(bets: pd.DataFrame) -> float:
+    n = len(bets)
+    break_even = float((bets["entry"] + bets["fee_ps"]).mean())
+    wins = int(bets["won"].sum())
+    return float(binomtest(wins, n, p=break_even, alternative="greater").pvalue)
+
+
+def _ranked(cands: Mapping[str, pd.DataFrame]) -> list[tuple[str, pd.DataFrame]]:
+    live = [(key, bets) for key, bets in cands.items() if len(bets) > 0]
+    return sorted(live, key=lambda item: (-score(item[1]), item[0]))
+
+
+def _describe(key: str, settings_by_hash: Mapping[str, BacktestSettings]) -> str:
+    digest, filter_id = key.split("|", 1)
+    return f"{describe_settings(settings_by_hash[digest])} · {filter_id}"
+
+
+def _row(key, bets, settings_by_hash, folds, p_holm) -> dict:
+    digest, filter_id = key.split("|", 1)
+    stats = summary(bets)
+    pnls = fold_pnls(bets, folds)
+    return {
+        "key": key,
+        "settings": json.loads(settings_by_hash[digest].canonical_json()),
+        "filter": filter_id,
+        "description": _describe(key, settings_by_hash),
+        "n": stats["n"],
+        "win_rate": stats["win_rate"],
+        "break_even": stats["break_even"],
+        "edge": stats["win_rate"] - stats["break_even"],
+        "pnl": stats["pnl"],
+        "roi": stats["roi"],
+        "score": score(bets),
+        "p_value": stats["p_value"],
+        "p_boot": stats["p_boot"],
+        "p_holm": p_holm,
+        "folds_positive": sum(1 for pnl in pnls if pnl > 0),
+        "folds_total": len(pnls),
+        "edge_plus_1c": edge_at(bets, 0.01)["edge"],
+    }
+
+
+def _stability(wf: WalkForward, recommendation: str | None) -> float:
+    if recommendation is None or not wf.picks:
+        return 0.0
+    digest = recommendation.split("|")[0]
+    same = sum(1 for _, _, key in wf.picks if key is not None and key.split("|")[0] == digest)
+    return same / len(wf.picks)
+
+
+def _equity(oos: pd.DataFrame) -> list[list[float]]:
+    ordered = oos.sort_values("start_ts", kind="stable")
+    return [
+        [int(ts), float(total)]
+        for ts, total in zip(ordered["start_ts"], ordered["pnl"].cumsum(), strict=True)
+    ]
+
+
+def _baselines(settings_by_hash, cands, wf) -> list[dict]:
+    rows = []
+    for key, bets in cands.items():
+        digest, filter_id = key.split("|", 1)
+        if filter_id != BASELINE_FILTER or settings_by_hash[digest].signal != "baseline":
+            continue
+        in_test = pd.Series(False, index=bets.index)
+        for lo, hi, _ in wf.picks:
+            in_test |= (bets["start_ts"] >= lo) & (bets["start_ts"] < hi)
+        rows.append(
+            {
+                "key": key,
+                "description": _describe(key, settings_by_hash),
+                "pre": _with_edge(summary(bets)),
+                "oos": _with_edge(summary(bets[in_test])),
+            }
+        )
+    return rows

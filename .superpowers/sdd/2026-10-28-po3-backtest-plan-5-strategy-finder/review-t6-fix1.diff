@@ -1,0 +1,1043 @@
+# Review package: snapshot t6-fix1-base..t6-fix1-head
+
+## Stat
+ app/streamlit_app.py | 26 ++++++++++++++++++++++++--
+ 1 file changed, 24 insertions(+), 2 deletions(-)
+ app/backtest_page.py | 13 +++++++++++--
+ 1 file changed, 11 insertions(+), 2 deletions(-)
+ app/finder_page.py | 66 +++++++++++++++++++++++++++++++++++++++---------------------------
+ 1 file changed, 39 insertions(+), 27 deletions(-)
+ src/po3bt/search/view.py | 28 +++++++++++++++++++++-------
+ 1 file changed, 21 insertions(+), 7 deletions(-)
+ src/po3bt/search/__main__.py | 9 +++++----
+ 1 file changed, 5 insertions(+), 4 deletions(-)
+ /dev/null => src/po3bt/search/paths.py | 11 +++++++++++
+ 1 file changed, 11 insertions(+)
+ tests/test_app.py | 25 +++++++++++++++++++++++++
+ 1 file changed, 25 insertions(+)
+ tests/search/test_finder_view.py | 60 ++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++
+ 1 file changed, 60 insertions(+)
+ tests/search/test_finder_page.py | 108 +++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++-----
+ 1 file changed, 103 insertions(+), 5 deletions(-)
+ tests/search/test_finder_cli.py | 37 +++++++++++++++++++++++++++++++++++++
+ 1 file changed, 37 insertions(+)
+
+## Diff
+diff --git a/app/streamlit_app.py b/app/streamlit_app.py
+index 051ea6e..7186ecf 100644
+--- a/app/streamlit_app.py
++++ b/app/streamlit_app.py
+@@ -1,11 +1,33 @@
+ """Entry point: the Backtest page and the Strategy finder page."""
+ 
++from datetime import datetime, timezone
++
+ import streamlit as st
+ 
++from po3bt.ui_model import default_form
++
++# Streamlit drops the value of a widget that a page did not draw in a run, so the sidebar of the
++# Backtest page would reset after a visit to the Strategy finder. Assigning a key to itself
++# keeps it. Only the page not being drawn is kept. Buttons and the leaderboard dataframe must not be here: they cannot be assigned.
++FINDER_KEYS = (
++    "f_asset", "f_duration", "f_regime", "f_start", "f_end", "f_holdout", "f_families",
++    "f_modes", "f_profile", "f_budget", "f_fill", "f_premium", "f_latency", "f_seed",
++    "f_min_bets", "f_run",
++)  # fmt: skip
++BACKTEST_KEYS = (
++    *default_form(datetime.now(timezone.utc).date()), "preset", "allow_partial"
++)
++
+ st.set_page_config(page_title="PO3 Polymarket backtest", layout="wide")
+-st.navigation(
++page = st.navigation(
+     [
+         st.Page("backtest_page.py", title="Backtest", default=True),
+         st.Page("finder_page.py", title="Strategy finder"),
+     ]
+-).run()
++)
++# only the keys of the page that is not drawn in this run: assigning a key of a drawn widget
++# would push its value to the browser
++for key in FINDER_KEYS if page.title == "Backtest" else BACKTEST_KEYS:
++    if key in st.session_state:
++        st.session_state[key] = st.session_state[key]
++page.run()
+diff --git a/app/backtest_page.py b/app/backtest_page.py
+index a2dece2..d623354 100644
+--- a/app/backtest_page.py
++++ b/app/backtest_page.py
+@@ -1,12 +1,13 @@
+ """Backtest PO3 and SMT signals on Polymarket Up/Down markets: settings left, results right."""
+ 
++import math
+ import secrets
+ from datetime import datetime, timezone
+ from pathlib import Path
+ 
+ import pandas as pd
+ import requests
+ import streamlit as st
+ 
+ from po3bt import jobs, presets
+ from po3bt.data import sync as data_sync
+@@ -89,20 +90,21 @@ from po3bt.ui_model import (
+     utc_midnight,
+     widget_bounds,
+     window_minutes,
+ )
+ 
+ HOLDOUT_NOTE = (
+     "Profitable only if win rate is above break-even in the HOLDOUT column; "
+     "tune on in-sample only."
+ )
+ CONTEXT_S = 3600
++HOLDOUT_PCT_OPTIONS = tuple(range(10, 51, 5))  # the Holdout slider
+ MAX_BANDS_DRAWN = 80
+ SAMPLES = ("In-sample", "Holdout", "All")
+ TILE_SAMPLES = (("In-sample", "in_sample"), ("Holdout", "holdout"))  # (title, split key)
+ BREAKDOWN_NOTE = (
+     "With many groups some will show p < 0.05 by chance (about 1 in 20). "
+     "Judge a group on the holdout only."
+ )
+ CONFLUENCE_INTRABAR_NOTE = (
+     "In intrabar mode the mid reaction and the SMT must point the same way at the same minute."
+ )
+@@ -603,22 +605,22 @@ def sidebar_form(defaults: dict) -> dict:
+             range(len(WEEKDAY_NAMES)),
+             default=defaults["weekdays"],
+             key="weekdays",
+             format_func=WEEKDAY_NAMES.__getitem__,
+             help="Empty means all.",
+         )
+ 
+     st.subheader("Holdout")
+     form["holdout_pct"] = st.slider(
+         "Holdout (% of the range)",
+-        10,
+-        50,
++        HOLDOUT_PCT_OPTIONS[0],
++        HOLDOUT_PCT_OPTIONS[-1],
+         defaults["holdout_pct"],
+         step=5,
+         key="holdout_pct",
+         help="The last part of the range is shown separately. Tune on the rest only.",
+     )
+     return form
+ 
+ 
+ def apply_preset_to_sidebar(preset: presets.Preset) -> None:
+     """Write the preset's values into the sidebar's widget keys, before the widgets are built.
+@@ -675,20 +677,27 @@ def apply_pending_settings() -> None:
+     try:
+         s = settings_from_dict(values)
+         base_form = {
+             **current_base_form(),
+             "asset": s.asset,
+             "duration": s.duration,
+             "start_date": datetime.fromtimestamp(s.start_ts, timezone.utc).date(),
+             "end_date": datetime.fromtimestamp(s.end_ts, timezone.utc).date(),
+             "holdout_pct": round(s.holdout_frac * 100),
+         }
++        if base_form["holdout_pct"] not in HOLDOUT_PCT_OPTIONS or not math.isclose(
++            s.holdout_frac * 100, base_form["holdout_pct"]
++        ):
++            raise ValueError(
++                f"the holdout is {s.holdout_frac * 100:g}%, the sidebar holds "
++                f"{HOLDOUT_PCT_OPTIONS[0]} to {HOLDOUT_PCT_OPTIONS[-1]}% in steps of 5"
++            )
+         form = form_from_settings(s, base_form)
+     except ValueError as error:
+         st.session_state["pending_settings_error"] = (
+             f"This strategy cannot be shown in the sidebar: {error}"
+         )
+         return
+     write_form_to_sidebar(form)
+     st.session_state["pending_preset"] = CUSTOM
+ 
+ 
+diff --git a/app/finder_page.py b/app/finder_page.py
+index 78d286e..1599419 100644
+--- a/app/finder_page.py
++++ b/app/finder_page.py
+@@ -4,30 +4,31 @@ import json
+ import secrets
+ from dataclasses import replace
+ from datetime import datetime, timedelta, timezone
+ from pathlib import Path
+ 
+ import streamlit as st
+ 
+ from po3bt import jobs, presets
+ from po3bt.data import sync as data_sync
+ from po3bt.search import view
+-from po3bt.search.report import count_reveals, default_reveals_path, reveal_holdout
++from po3bt.search.report import NO_ELIGIBLE, count_reveals, default_reveals_path, reveal_holdout
+ from po3bt.search.spec import PROFILES, REGIMES, FinderError, FinderSpec, holdout_start
+ from po3bt.settings import FILLS, MODES, SIGNALS
+ from po3bt.sim.backtest import run_backtest
+ from po3bt.stats.metrics import summary
+ from po3bt.ui_model import (
+     ASSETS,
+     DURATIONS,
+     MODE_LABELS,
+     SIGNAL_LABELS,
++    describe_settings,
+     job_fraction,
+     job_line,
+     ordered_jobs,
+     summary_tiles,
+     utc_midnight,
+ )
+ 
+ FINDER_FILLS = tuple(fill for fill in FILLS if fill != "last_quote")
+ FILL_CHOICES = {"next_quote": "Next quote", "trades": "Real trades"}
+ DEFAULT_RANGE_DAYS = 28
+@@ -62,21 +63,21 @@ def input_controls() -> dict:
+     with left:
+         values["asset"] = st.selectbox("Asset", ASSETS, format_func=str.upper, key="f_asset")
+         values["duration"] = st.selectbox("Duration", DURATIONS, key="f_duration")
+         values["regime"] = st.selectbox("Regime", REGIMES, key="f_regime")
+     with middle:
+         values["start_date"] = st.date_input(
+             "Start date (UTC)", value=today - timedelta(days=DEFAULT_RANGE_DAYS), key="f_start"
+         )
+         values["end_date"] = st.date_input("End date (UTC, exclusive)", value=today, key="f_end")
+         values["holdout_pct"] = st.slider(
+-            "Holdout (%)", min_value=5, max_value=50, value=20, key="f_holdout"
++            "Holdout (%)", min_value=10, max_value=50, value=20, step=5, key="f_holdout"
+         )
+     with right:
+         values["families"] = st.multiselect(
+             "Families", SIGNALS, default=list(SIGNALS), format_func=SIGNAL_LABELS.get,
+             key="f_families",
+         )  # fmt: skip
+         values["modes"] = st.multiselect(
+             "Modes", MODES, default=["after_close"], format_func=MODE_LABELS.get, key="f_modes"
+         )
+         values["profile"] = st.selectbox(
+@@ -96,48 +97,54 @@ def input_controls() -> dict:
+     values["latency_s"] = fourth.number_input(
+         "Latency (s)", min_value=0, value=2, step=1, key="f_latency"
+     )
+     values["seed"] = fifth.number_input("Seed", min_value=0, value=0, step=1, key="f_seed")
+     values["min_bets_per_fold"] = sixth.number_input(
+         "Min bets per fold", min_value=1, value=20, step=5, key="f_min_bets"
+     )
+     return values
+ 
+ 
++def discard_run(run_dir: Path) -> None:
++    (run_dir / "spec.json").unlink(missing_ok=True)
++    run_dir.rmdir()
++
++
+ def start_finder(values: dict, runs_root: Path, cache_dir: Path) -> None:
+     try:
+         spec = build_spec(values)
+     except ValueError as error:
+         st.error(str(error))
+         return
+     job_stamp = f"{datetime.now(timezone.utc):%Y%m%d-%H%M%S}-{secrets.token_hex(3)}"
+     run_dir = runs_root / "search" / job_stamp
+     run_dir.mkdir(parents=True, exist_ok=True)
+     spec_path = run_dir / "spec.json"
+     spec_path.write_text(spec.to_json(), encoding="utf-8")
+     argv = [
+         "-m", "po3bt.search",
+         "--spec", str(spec_path),
+         "--run-dir", str(run_dir),
+         "--cache-dir", str(cache_dir),
+     ]  # fmt: skip
+-    if runs_root != view.default_runs_root():
+-        argv += ["--runs-root", str(runs_root)]
+     try:
+         jobs.start_job(
+             "finder", argv, jobs.default_jobs_dir(), lock=f"finder-{spec.asset}-{spec.duration}"
+         )
+     except jobs.JobBusy:
+-        spec_path.unlink(missing_ok=True)
+-        run_dir.rmdir()
++        discard_run(run_dir)
+         st.warning("A finder run of this market is already running.")
+         return
++    except (OSError, ValueError) as error:
++        discard_run(run_dir)
++        st.error(f"Could not start the search: {error}")
++        return
+     st.session_state["f_run"] = run_dir.name
+     st.info("Search started in the background. Follow it under Jobs in the sidebar.")
+ 
+ 
+ @st.fragment(run_every=2)
+ def jobs_panel() -> None:
+     jobs_dir = jobs.default_jobs_dir()
+     all_jobs = jobs.list_jobs(jobs_dir) if jobs_dir.exists() else []
+     if not all_jobs:
+         st.caption("No jobs yet.")
+@@ -167,74 +174,73 @@ def run_progress(run_dir: Path) -> None:
+     if job is None:
+         st.info("This run has no report and no job.")
+         return
+     st.caption(job_line(job))
+     if job.state == jobs.RUNNING:
+         st.progress(job_fraction(job))
+     elif job.state != jobs.DONE:
+         st.error(job.error or f"The search {job.state} before it wrote a report.")
+ 
+ 
+-def show_leaderboard(report: dict) -> dict | None:
++def show_leaderboard(report: dict, run_dir: Path) -> dict | None:
+     """The leaderboard with single-row selection; the selected row, else the recommendation."""
+     frame = view.leaderboard_frame(report)
+     if frame.empty:
+-        st.info("No candidate had enough bets.")
++        st.info(NO_ELIGIBLE[0].upper() + NO_ELIGIBLE[1:] + ".")
+         return view.recommendation_row(report)
+     event = st.dataframe(
+         frame,
+         hide_index=True,
+         on_select="rerun",
+         selection_mode="single-row",
+         column_order=list(view.LEADERBOARD_COLUMNS),
+         column_config={
+             "Win rate": st.column_config.NumberColumn(format="%.1f%%"),
+             "Break-even": st.column_config.NumberColumn(format="%.1f%%"),
+             "Edge (pp)": st.column_config.NumberColumn(format="%.2f"),
+             "PnL": st.column_config.NumberColumn(format="$%.2f"),
+             "ROI": st.column_config.NumberColumn(format="%.1f%%"),
+             "p (boot)": st.column_config.NumberColumn(format="%.3f"),
+             "p (Holm)": st.column_config.NumberColumn(format="%.3f"),
+             "Edge +1¢ (pp)": st.column_config.NumberColumn(format="%.2f"),
+         },
+-        key="f_leaderboard",
++        key=f"f_leaderboard_{run_dir.name}",
+     )
+-    rows = event.selection.rows if event is not None else []
+-    if rows:
+-        return report["leaderboard"][rows[0]]
+-    return view.recommendation_row(report)
++    return view.selected_row(report, list(event.selection.rows) if event is not None else [])
+ 
+ 
+ def show_tiles(title: str, tiles: list[tuple[str, str]]) -> None:
+     st.subheader(title)
+     for slot, (label, value) in zip(st.columns(len(tiles) or 1), tiles):
+         slot.metric(f"{title} {label}", value)
+ 
+ 
+ def show_walk_forward(report: dict) -> None:
+     show_tiles("Walk-forward", view.summary_tiles_of(report["walk_forward"]["summary"]))
+     stability = report["walk_forward"].get("stability")
+     if stability is not None:
+         st.caption(f"Pick stability: {stability * 100:.0f}% of folds picked the recommendation.")
+     if report["walk_forward"]["equity"]:
+         st.plotly_chart(view.walk_forward_figure(report), width="stretch")
+     st.subheader("Picks")
+     st.dataframe(view.picks_frame(report), hide_index=True)
+ 
+ 
+-def show_actions(row: dict | None) -> None:
++def show_actions(report: dict, row: dict | None) -> None:
+     st.subheader(NEW_ACTIONS)
+     if row is None:
+         st.caption("No strategy to act on.")
+         return
+-    st.caption(f"Acting on: {row['description']}")
+-    s = view.strategy_settings(row)
++    s = view.handover_settings(report, row)
++    st.caption(f"Acting on: {describe_settings(view.strategy_settings(row))}")
++    if report.get("holdout") is None:
++        st.caption("The holdout stays locked until it is revealed: the range ends before it.")
+     if st.button("Open in backtester", key="f_open"):
+         st.session_state["pending_settings"] = json.loads(s.canonical_json())
+         st.switch_page("backtest_page.py")
+     with st.expander("Save as preset…"):
+         name = st.text_input("Preset name", key="f_preset_name")
+         description = st.text_area("Description", key="f_preset_description")
+         if st.button("Save", key="f_save_preset"):
+             save_preset(name.strip(), description.strip(), s)
+ 
+ 
+@@ -296,68 +302,74 @@ def start_trades_sync(report: dict, cache_dir: Path) -> None:
+         jobs.start_job(
+             "trades", argv, jobs_dir, lock=f"trades-{spec['asset']}-{spec['duration']}"
+         )
+     except jobs.JobBusy:
+         slugs_file.unlink(missing_ok=True)
+         st.warning("A trades sync of this market is already running.")
+         return
+     st.info("Trades sync started in the background. Follow it under Jobs in the sidebar.")
+ 
+ 
+-def rerun_with_real_trades(report: dict, row: dict, cache_dir: Path) -> None:
+-    s = replace(view.strategy_settings(row), fill="trades")
+-    with st.spinner("Running the backtest with real trades..."):
+-        result = run_backtest(s, cache_dir)
++def rerun_with_real_trades(report: dict, row: dict, cache_dir: Path, run_dir: Path) -> None:
++    s = replace(view.handover_settings(report, row), fill="trades")
++    try:
++        with st.spinner("Running the backtest with real trades..."):
++            result = run_backtest(s, cache_dir)
++    except (ValueError, OSError) as error:
++        st.error(f"Could not run the backtest with real trades: {error}")
++        return
+     edge = holdout_start(FinderSpec.from_json(json.dumps(report["spec"])))
+     bets = result.bets
+     parts = {"Pre-holdout": summary(bets[bets["start_ts"] < edge])}
+     if report.get("holdout") is not None:  # the holdout stays hidden until it is revealed
+         parts["Holdout"] = summary(bets[bets["start_ts"] >= edge])
+-    st.session_state["f_trades_rerun"] = {
++    st.session_state[f"f_trades_rerun_{run_dir.name}"] = {
+         "description": row["description"],
++        "no_trades": result.counts.get("no_trades", 0),
+         "tiles": {title: summary_tiles(stats) for title, stats in parts.items()},
+     }
+ 
+ 
+-def show_verify(report: dict, row: dict | None, cache_dir: Path) -> None:
++def show_verify(report: dict, row: dict | None, cache_dir: Path, run_dir: Path) -> None:
+     st.subheader("Verify with real trades")
+     recommendation = view.recommendation_row(report)
+     if row is None or recommendation is None:
+         st.caption("Nothing to verify.")
+         return
+     st.caption(
+         "Downloads the real trades of the recommendation's bets "
+         "(the holdout's too, once revealed), then runs it again priced by them."
+     )
+     if st.button("Verify with real trades", key="f_verify"):
+         start_trades_sync(report, cache_dir)
+     if st.button("Re-run with real trades", key="f_rerun_trades"):
+-        rerun_with_real_trades(report, recommendation, cache_dir)
+-    shown = st.session_state.get("f_trades_rerun")
++        rerun_with_real_trades(report, recommendation, cache_dir, run_dir)
++    shown = st.session_state.get(f"f_trades_rerun_{run_dir.name}")
+     if shown is not None:
+         st.caption(f"Real trades: {shown['description']}")
++        st.caption(f"{shown['no_trades']} windows had no synced trades (skipped).")
+         for title, tiles in shown["tiles"].items():
+             show_tiles(f"{title} (real trades)", tiles)
+ 
+ 
+ def show_report(run_dir: Path, cache_dir: Path) -> None:
+     report = json.loads((run_dir / "report.json").read_text(encoding="utf-8"))
+     level, text = view.verdict_banner(report["verdict"])
+     getattr(st, level)(text)
+     st.caption(f"Profile: {report.get('profile', 'balanced')}")
+     show_walk_forward(report)
+     st.subheader("Leaderboard")
+-    row = show_leaderboard(report)
+-    show_actions(row)
++    row = show_leaderboard(report, run_dir)
++    show_actions(report, row)
+     if report.get("recommendation") is not None:
+         show_holdout(run_dir, report)
+-        show_verify(report, row, cache_dir)
++        show_verify(report, row, cache_dir, run_dir)
+     st.subheader("Baselines")
+     baselines = view.baselines_frame(report)
+     if baselines.empty:
+         st.caption("No baselines.")
+     else:
+         st.dataframe(baselines, hide_index=True)
+ 
+ 
+ st.title("Strategy finder")
+ cache_dir = data_sync.default_cache_dir()
+diff --git a/src/po3bt/search/view.py b/src/po3bt/search/view.py
+index 7cdccdd..b6e74f6 100644
+--- a/src/po3bt/search/view.py
++++ b/src/po3bt/search/view.py
+@@ -1,51 +1,65 @@
+ """What the strategy finder page shows: tables, tiles and the walk-forward figure from a report."""
+ 
+ import json
+-import os
+ from dataclasses import replace
+ from pathlib import Path
+ 
+ import pandas as pd
+ import plotly.graph_objects as go
+ 
+-from po3bt.jobs import REPO_DIR
+ from po3bt.search.evaluate import apply_filter
++from po3bt.search.paths import RUNS_ENV, default_runs_root  # noqa: F401
+ from po3bt.search.report import verdict_banner  # noqa: F401  (re-exported for the page)
+ from po3bt.search.space import FILTERS
+ from po3bt.search.spec import FinderSpec, holdout_start
+ from po3bt.settings import BacktestSettings, settings_from_dict
+ from po3bt.ui_model import BLUE, GRAY, fmt_money, fmt_p, fmt_pct
+ 
+ LEADERBOARD_COLUMNS = (
+     "Strategy", "Bets", "Win rate", "Break-even", "Edge (pp)", "PnL", "ROI",
+     "p (boot)", "p (Holm)", "Folds +", "Edge +1¢ (pp)",
+ )  # fmt: skip
+ PRE_COLUMN = "Pre-holdout (all, cap 0.99)"
+ OOS_COLUMN = "OOS (on the picks' filters)"
+ NO_PICK = "no pick"
+-RUNS_ENV = "PO3BT_RUNS"
++DAY_S = 86_400
+ _FILTERS_BY_ID = {f.id: f for f in FILTERS}
+ 
+ 
+-def default_runs_root() -> Path:
+-    return Path(os.environ.get(RUNS_ENV) or REPO_DIR / "runs")
+-
+-
+ def strategy_settings(row: dict) -> BacktestSettings:
+     """The settings that reproduce a leaderboard row: its configuration with its filter's
+     sessions and price cap, which the finder applies to the bets after the backtest."""
+     s = settings_from_dict(row["settings"])
+     chosen = _FILTERS_BY_ID[row["filter"]]
+     return replace(s, sessions=chosen.sessions, price_cap=chosen.price_cap)
+ 
+ 
++def handover_settings(report: dict, row: dict) -> BacktestSettings:
++    """strategy_settings for another page. Until the holdout is revealed the range ends at the
++    UTC day before the holdout starts, so a backtest of it cannot show the holdout."""
++    s = strategy_settings(row)
++    if report.get("holdout") is not None:
++        return s
++    edge = holdout_start(FinderSpec.from_json(json.dumps(report["spec"])))
++    return replace(s, end_ts=edge - edge % DAY_S)
++
++
++def selected_row(report: dict, selected: list[int]) -> dict | None:
++    """The leaderboard row of a single-row selection; the recommendation when nothing valid is
++    selected (a selection left from a longer table must not reach past this one)."""
++    rows = report["leaderboard"]
++    if len(selected) == 1 and 0 <= selected[0] < len(rows):
++        return rows[selected[0]]
++    return recommendation_row(report)
++
++
+ def recommendation_row(report: dict) -> dict | None:
+     key = report.get("recommendation")
+     for row in report["leaderboard"]:
+         if row["key"] == key:
+             return row
+     return report.get("recommendation_row")
+ 
+ 
+ def recommended_slugs(report: dict, holdout: bool) -> list[str]:
+     """The market slugs of the recommendation's bets before the holdout, or in it."""
+diff --git a/src/po3bt/search/__main__.py b/src/po3bt/search/__main__.py
+index 27ddd08..b157f96 100644
+--- a/src/po3bt/search/__main__.py
++++ b/src/po3bt/search/__main__.py
+@@ -1,51 +1,52 @@
+ """python -m po3bt.search --spec PATH --run-dir DIR [--cache-dir DIR] [--workers N] [--job-file PATH]"""
+ 
+ import argparse
+ import os
+ import sys
+ from pathlib import Path
+ 
+ from po3bt.data.sync import CACHE_ENV, default_cache_dir
+-from po3bt.jobs import REPO_DIR, JobReporter
++from po3bt.jobs import JobReporter
+ from po3bt.search.job import run_finder
++from po3bt.search.paths import RUNS_ENV, default_runs_root
+ from po3bt.search.spec import FinderError, FinderSpec
+ 
+ 
+ def _build_parser() -> argparse.ArgumentParser:
+     parser = argparse.ArgumentParser(prog="python -m po3bt.search", description=__doc__)
+     parser.add_argument("--spec", type=Path, required=True, help="a FinderSpec JSON file")
+     parser.add_argument("--run-dir", type=Path, required=True, help="where report.json goes")
+     parser.add_argument(
+         "--cache-dir", type=Path, help=f"default: ${CACHE_ENV} if set, else ./data"
+     )
+     parser.add_argument(
+         "--runs-root",
+         type=Path,
+-        default=REPO_DIR / "runs",
+-        help="holds search/cache, the backtested bets shared by finder runs",
++        help=f"holds search/cache, the backtested bets shared by finder runs; "
++        f"default: ${RUNS_ENV} if set, else <repo>/runs",
+     )
+     parser.add_argument("--workers", type=int, default=max(1, (os.cpu_count() or 2) - 1))
+     parser.add_argument("--job-file", type=Path, help="job state file to report progress to")
+     return parser
+ 
+ 
+ def main(argv: list[str] | None = None) -> int:
+     args = _build_parser().parse_args(argv)
+     reporter = JobReporter(args.job_file) if args.job_file else None
+     try:
+         spec = FinderSpec.from_json(args.spec.read_text(encoding="utf-8"))
+         run_finder(
+             spec,
+             args.cache_dir or default_cache_dir(),
+             args.run_dir,
+-            args.runs_root,
++            args.runs_root or default_runs_root(),
+             workers=args.workers,
+             reporter=reporter,
+         )
+     except FinderError as error:
+         print(error, file=sys.stderr)
+         if reporter is not None:
+             reporter.fail(str(error))
+         return 1
+     except Exception as error:
+         print(f"{type(error).__name__}: {error}", file=sys.stderr)
+diff --git a/src/po3bt/search/paths.py b/src/po3bt/search/paths.py
+new file mode 100644
+index 0000000..db0d1ea
+--- /dev/null
++++ b/src/po3bt/search/paths.py
+@@ -0,0 +1,11 @@
++import os
++from pathlib import Path
++
++from po3bt.jobs import REPO_DIR
++
++RUNS_ENV = "PO3BT_RUNS"
++
++
++def default_runs_root() -> Path:
++    """The folder of the finder's runs: $PO3BT_RUNS if set, else <repo>/runs."""
++    return Path(os.environ.get(RUNS_ENV) or REPO_DIR / "runs")
+diff --git a/tests/test_app.py b/tests/test_app.py
+index c529f4b..477af8a 100644
+--- a/tests/test_app.py
++++ b/tests/test_app.py
+@@ -2479,10 +2479,35 @@ def test_app_pending_settings_fill_the_sidebar(monkeypatch, tmp_path):
+ 
+ 
+ def test_app_pending_settings_the_sidebar_cannot_hold_show_an_error(monkeypatch, tmp_path):
+     at = open_app(monkeypatch, tmp_path, pending_settings=pending_settings(trend_filter="with"))
+ 
+     assert not at.exception
+     assert any(
+         text.startswith("This strategy cannot be shown in the sidebar: ")
+         for text in texts(at.sidebar.error)
+     )
++
++
++def test_app_pending_settings_with_a_holdout_below_the_slider_show_an_error(monkeypatch, tmp_path):
++    at = open_app(monkeypatch, tmp_path, pending_settings=pending_settings(holdout_frac=0.05))
++
++    assert not at.exception
++    assert any(
++        text.startswith("This strategy cannot be shown in the sidebar: ")
++        for text in texts(at.sidebar.error)
++    )
++
++
++def test_app_sidebar_is_kept_after_a_visit_to_the_finder_page(monkeypatch, tmp_path):
++    monkeypatch.setenv("PO3BT_RUNS", str(tmp_path / "runs"))
++    at = open_app(monkeypatch, tmp_path)
++    at.sidebar.selectbox(key="asset").select("eth")
++    at.sidebar.number_input(key="premium").set_value(0.05)
++    at.run()
++
++    at.switch_page("finder_page.py").run()
++    at.switch_page("backtest_page.py").run()
++
++    assert not at.exception
++    assert at.sidebar.selectbox(key="asset").value == "eth"
++    assert at.sidebar.number_input(key="premium").value == pytest.approx(0.05)
+diff --git a/tests/search/test_finder_view.py b/tests/search/test_finder_view.py
+index 7e26815..9c2db06 100644
+--- a/tests/search/test_finder_view.py
++++ b/tests/search/test_finder_view.py
+@@ -1,20 +1,22 @@
+ import json
+ import shutil
+ from pathlib import Path
+ 
+ import pytest
+ from fixtures.finder_cache import build_finder_cache
+ 
+ from po3bt.search import report as report_module
+ from po3bt.search import view
+ from po3bt.search.job import run_finder
++from po3bt.search.space import FILTERS
++from po3bt.search.spec import FinderSpec, holdout_start
+ 
+ 
+ @pytest.fixture(scope="module")
+ def finder_report(tmp_path_factory):
+     root = tmp_path_factory.mktemp("view")
+     spec = build_finder_cache(root / "cache", edge="momentum", seed=0)
+     return run_finder(spec, root / "cache", root / "run", root / "runs")
+ 
+ 
+ def test_leaderboard_frame_has_the_documented_columns(finder_report):
+@@ -97,10 +99,68 @@ def test_list_runs_skips_the_cache_and_sorts_newest_first(tmp_path):
+ 
+ def test_list_runs_without_a_search_folder_is_empty(tmp_path):
+     assert view.list_runs(tmp_path) == []
+ 
+ 
+ def test_reveal_notes():
+     assert "revealed 1 time on this range or an overlapping one" in view.reveal_note(1)
+     assert "revealed 3 times on this range or an overlapping one" in view.reveal_note(3)
+     assert view.unclean_note(1) is None
+     assert view.unclean_note(2) == "revealed 2 times — no longer clean"
++
++
++def test_strategy_settings_applies_the_rows_filter(finder_report):
++    row = finder_report["leaderboard"][0]
++    session, cap = row["filter"].split("|")
++
++    s = view.strategy_settings(row)
++
++    assert s.price_cap == float(cap)
++    expected = {f.id: f for f in FILTERS}[row["filter"]].sessions
++    assert s.sessions == expected
++
++
++def test_strategy_settings_maps_no_none_to_the_three_sessions(finder_report):
++    row = {**finder_report["leaderboard"][0], "filter": "no-none|0.55"}
++
++    s = view.strategy_settings(row)
++
++    assert s.sessions == frozenset({"Asia", "London", "NY"})
++    assert s.price_cap == 0.55
++
++
++def test_recommended_slugs_split_at_the_holdout(finder_report):
++    edge = holdout_start(FinderSpec.from_json(json.dumps(finder_report["spec"])))
++
++    before = view.recommended_slugs(finder_report, holdout=False)
++    after = view.recommended_slugs(finder_report, holdout=True)
++
++    assert before and after
++    assert not set(before) & set(after)
++    assert all(int(slug.rsplit("-", 1)[1]) < edge for slug in before)
++    assert all(int(slug.rsplit("-", 1)[1]) >= edge for slug in after)
++
++
++def test_handover_settings_ends_before_the_holdout_until_it_is_revealed(finder_report):
++    spec = FinderSpec.from_json(json.dumps(finder_report["spec"]))
++    row = view.recommendation_row(finder_report)
++
++    locked = view.handover_settings(finder_report, row)
++    revealed = view.handover_settings({**finder_report, "holdout": {"n": 1}}, row)
++
++    assert locked.end_ts <= holdout_start(spec) and locked.end_ts % 86_400 == 0
++    assert revealed.end_ts == spec.end_ts
++
++
++def test_selected_row_ignores_a_selection_beyond_the_table(finder_report):
++    rows = finder_report["leaderboard"]
++
++    assert view.selected_row(finder_report, [2]) == rows[2]
++    assert view.selected_row(finder_report, [len(rows)]) == view.recommendation_row(finder_report)
++    assert view.selected_row(finder_report, [-1]) == view.recommendation_row(finder_report)
++    assert view.selected_row(finder_report, []) == view.recommendation_row(finder_report)
++
++
++def test_default_runs_root_follows_the_env(monkeypatch, tmp_path):
++    monkeypatch.setenv("PO3BT_RUNS", str(tmp_path))
++
++    assert view.default_runs_root() == tmp_path
+diff --git a/tests/search/test_finder_page.py b/tests/search/test_finder_page.py
+index 23df699..959e976 100644
+--- a/tests/search/test_finder_page.py
++++ b/tests/search/test_finder_page.py
+@@ -7,20 +7,21 @@ from pathlib import Path
+ 
+ import pandas as pd
+ import pytest
+ from fixtures.finder_cache import build_finder_cache
+ from streamlit.testing.v1 import AppTest
+ 
+ from po3bt.jobs import JobBusy, JobState
+ from po3bt.presets import STRATEGIES_ENV, list_presets
+ from po3bt.search.job import run_finder
+ from po3bt.search.report import REVEALS_ENV
++from po3bt.search.spec import FinderSpec, holdout_start
+ from po3bt.sim.backtest import BET_DTYPES
+ 
+ PAGE = str(Path(__file__).resolve().parents[2] / "app" / "finder_page.py")
+ RUN_NAME = "20260101-000000-abc123"
+ 
+ 
+ @pytest.fixture(scope="module")
+ def finished(tmp_path_factory):
+     root = tmp_path_factory.mktemp("page")
+     spec = build_finder_cache(root / "cache", edge="momentum", seed=0)
+@@ -144,25 +145,21 @@ def test_run_without_a_report_shows_its_job_progress(env):
+     at = open_page()
+ 
+     assert not at.exception
+     assert any("backtests 3/10" in text for text in texts(at.caption))
+ 
+ 
+ def test_a_fixture_run_renders_the_banner_and_the_leaderboard(with_run):
+     at = open_page()
+ 
+     assert not at.exception
+-    banners = texts(at.success) + texts(at.warning) + texts(at.error)
+-    assert any(
+-        text.startswith(("Tradeable candidate", "Passed pre-holdout", "No proven edge"))
+-        for text in banners
+-    )
++    assert "Passed pre-holdout checks — reveal the holdout to confirm." in texts(at.warning)
+     frames = [element.value for element in at.dataframe]
+     leaderboard = next(frame for frame in frames if "Strategy" in frame.columns)
+     assert len(leaderboard) == len(report_of(with_run)["leaderboard"])
+     assert any("Pre-holdout (all, cap 0.99)" in frame.columns for frame in frames)
+ 
+ 
+ def test_reveal_is_disabled_until_the_checkbox_is_ticked(with_run):
+     at = open_page()
+     assert at.button(key="f_reveal").disabled
+ 
+@@ -207,20 +204,83 @@ def test_open_in_backtester_hands_the_settings_over(with_run, monkeypatch):
+ 
+     assert not at.exception
+     assert switched == ["backtest_page.py"]
+     row = report_of(with_run)["recommendation_row"]
+     pending = at.session_state["pending_settings"]
+     assert pending["asset"] == "btc"
+     assert pending["signal"] == row["settings"]["signal"]
+     assert pending["price_cap"] == float(row["filter"].split("|")[1])
+ 
+ 
++def test_open_in_backtester_ends_the_range_before_the_holdout_until_it_is_revealed(
++    with_run, monkeypatch
++):
++    monkeypatch.setattr("streamlit.switch_page", lambda page: None)
++    spec = FinderSpec.from_json(json.dumps(report_of(with_run)["spec"]))
++    at = open_page()
++    assert any("holdout stays locked" in text for text in texts(at.caption))
++
++    at.button(key="f_open").click().run()
++
++    locked = at.session_state["pending_settings"]["end_ts"]
++    assert locked <= holdout_start(spec) and locked % 86_400 == 0
++    at.checkbox(key="f_confirm_reveal").check().run()
++    at.button(key="f_reveal").click().run()
++
++    at.button(key="f_open").click().run()
++
++    assert at.session_state["pending_settings"]["end_ts"] == spec.end_ts
++
++
++def test_save_as_preset_hands_over_nothing_about_the_holdout_range(with_run):
++    at = open_page()
++    at.text_input(key="f_preset_name").set_value("Found it")
++
++    at.button(key="f_save_preset").click().run()
++
++    saved, _ = list_presets(with_run / "strategies")
++    assert "end_ts" not in saved[0].settings
++
++
++def test_the_finder_holdout_slider_matches_the_backtest_slider(env):
++    at = open_page()
++
++    slider = at.slider(key="f_holdout")
++
++    assert (slider.min, slider.max, slider.step) == (10, 50, 5)
++
++
++def test_a_start_job_error_shows_it_and_removes_the_empty_run(env, monkeypatch):
++    def broken(*args, **kwargs):
++        raise OSError("disk full")
++
++    monkeypatch.setattr("po3bt.jobs.start_job", broken)
++    at = open_page()
++
++    at.button(key="f_start_button").click().run()
++
++    assert not at.exception
++    assert any("disk full" in text for text in texts(at.error))
++    assert not list((env / "runs" / "search").glob("*"))
++
++
++def test_the_leaderboard_selection_is_keyed_by_run(with_run):
++    shutil.copytree(
++        with_run / "runs" / "search" / RUN_NAME, with_run / "runs" / "search" / "20260202-000000-def456"
++    )
++
++    at = open_page()
++
++    keys = {element.key for element in at.dataframe}
++    assert f"f_leaderboard_{at.selectbox(key='f_run').value}" in keys
++
++
+ def test_save_as_preset_writes_a_finder_preset(with_run):
+     at = open_page()
+     at.text_input(key="f_preset_name").set_value("Found it")
+ 
+     at.button(key="f_save_preset").click().run()
+ 
+     assert not at.exception
+     saved, _ = list_presets(with_run / "strategies")
+     assert [(p.name, p.source) for p in saved] == [("Found it", "finder")]
+ 
+@@ -249,35 +309,73 @@ def test_verify_starts_a_trades_job_for_the_recommendations_slugs(with_run, monk
+     at.button(key="f_verify").click().run()
+ 
+     assert not at.exception
+     ((kind, argv, jobs_dir, lock),) = started
+     assert kind == "trades" and lock == "trades-btc-5m" and jobs_dir == with_run / "jobs"
+     assert argv[:7] == [
+         "-m", "po3bt.data.sync_trades", "--asset", "btc", "--duration", "5m", "--slugs-file"
+     ]
+     slugs = Path(argv[7]).read_text().split()
+     assert slugs and slugs == sorted(set(slugs))
++    edge = holdout_start(FinderSpec.from_json(json.dumps(report_of(with_run)["spec"])))
++    assert all(int(slug.rsplit("-", 1)[1]) < edge for slug in slugs)
+     assert slugs[0].startswith("btc-updown-5m-")
+ 
+ 
++def test_rerun_with_real_trades_shows_a_backtest_error(with_run, monkeypatch):
++    def broken(settings, cache_dir):
++        raise ValueError("no trades cache")
++
++    monkeypatch.setattr("po3bt.sim.backtest.run_backtest", broken)
++    at = open_page()
++
++    at.button(key="f_rerun_trades").click().run()
++
++    assert not at.exception
++    assert any("no trades cache" in text for text in texts(at.error))
++
++
+ def test_rerun_with_real_trades_shows_pre_holdout_tiles_only_before_the_reveal(
+     with_run, monkeypatch
+ ):
+     calls = []
+ 
+     class Result:
+         bets = pd.DataFrame({name: pd.Series(dtype=dtype) for name, dtype in BET_DTYPES.items()})
++        counts = {"no_trades": 3}
+ 
+     def fake_run_backtest(settings, cache_dir):
+         calls.append(settings)
+         return Result()
+ 
+     monkeypatch.setattr("po3bt.sim.backtest.run_backtest", fake_run_backtest)
+     at = open_page()
+ 
+     at.button(key="f_rerun_trades").click().run()
+ 
+     assert not at.exception
+     assert [s.fill for s in calls] == ["trades"]
++    spec = FinderSpec.from_json(json.dumps(report_of(with_run)["spec"]))
++    assert calls[0].end_ts <= holdout_start(spec)
++    assert any("3 windows had no synced trades" in text for text in texts(at.caption))
+     labels = [metric.label for metric in at.metric]
+     assert any(label.startswith("Pre-holdout (real trades)") for label in labels)
+     assert not any(label.startswith("Holdout (real trades)") for label in labels)
++
++
++def test_real_trades_tiles_belong_to_their_run(with_run, monkeypatch):
++    other = "20260202-000000-def456"
++    shutil.copytree(with_run / "runs" / "search" / RUN_NAME, with_run / "runs" / "search" / other)
++
++    class Result:
++        bets = pd.DataFrame({name: pd.Series(dtype=dtype) for name, dtype in BET_DTYPES.items()})
++        counts = {"no_trades": 0}
++
++    monkeypatch.setattr("po3bt.sim.backtest.run_backtest", lambda s, cache_dir: Result())
++    at = open_page()
++    at.selectbox(key="f_run").select(RUN_NAME).run()
++    at.button(key="f_rerun_trades").click().run()
++    assert any("real trades)" in metric.label for metric in at.metric)
++
++    at.selectbox(key="f_run").select(other).run()
++
++    assert not any("real trades)" in metric.label for metric in at.metric)
+diff --git a/tests/search/test_finder_cli.py b/tests/search/test_finder_cli.py
+index d738838..8828a8a 100644
+--- a/tests/search/test_finder_cli.py
++++ b/tests/search/test_finder_cli.py
+@@ -9,20 +9,22 @@ from pathlib import Path
+ import pytest
+ from fixtures.finder_cache import START_TS, build_finder_cache
+ 
+ from po3bt.data.store import load_markets, save_markets
+ from po3bt.jobs import JOBS_ENV, read_job
+ from po3bt.search import __main__ as cli
+ from po3bt.search import runner
+ from po3bt.search.job import run_finder
+ from po3bt.search.report import REVEALS_ENV, reveal_holdout
+ from po3bt.search.spec import FinderError
++from po3bt.settings import BacktestSettings
++from po3bt.sim.backtest import run_backtest
+ 
+ DAY_S = 86_400
+ 
+ 
+ class Recorder:
+     def __init__(self):
+         self.calls = []
+ 
+     def progress(self, done, total, message=""):
+         self.calls.append(("progress", message))
+@@ -157,20 +159,32 @@ def test_cli_ends_the_job_done(tmp_path):
+          "--run-dir", str(tmp_path / "run"), "--cache-dir", str(tmp_path / "cache"),
+          "--runs-root", str(tmp_path / "runs"), "--workers", "1", "--job-file", str(job_file)],
+         capture_output=True, text=True, env=env, timeout=600,
+     )  # fmt: skip
+ 
+     assert done.returncode == 0, done.stderr
+     assert read_job(job_file).state == "done"
+     assert (tmp_path / "run" / "report.json").exists()
+ 
+ 
++def test_main_without_runs_root_puts_the_bets_cache_under_the_env_root(tmp_path, monkeypatch):
++    spec = build_finder_cache(tmp_path / "cache")
++    monkeypatch.setenv("PO3BT_RUNS", str(tmp_path / "env-runs"))
++    args = _cli_args(tmp_path, spec, tmp_path / "job.json")
++    del args[args.index("--runs-root") : args.index("--runs-root") + 2]
++
++    code = cli.main(args)
++
++    assert code == 0
++    assert list((tmp_path / "env-runs" / "search" / "cache").glob("btc_5m_*"))
++
++
+ def test_run_finder_reports_its_steps_in_order(tmp_path):
+     spec = build_finder_cache(tmp_path / "cache")
+     recorder = Recorder()
+ 
+     run_finder(spec, tmp_path / "cache", tmp_path / "run", tmp_path / "runs", reporter=recorder)
+ 
+     messages = [message for _, message in recorder.calls]
+     backtests = [m for m in messages if m.startswith("backtests ")]
+     total = backtests[-1].split("/")[1]
+     assert backtests[-1] == f"backtests {total}/{total}"
+@@ -239,10 +253,33 @@ def test_main_exits_2_and_fails_the_job_on_an_unexpected_error(tmp_path, monkeyp
+ 
+     monkeypatch.setattr(cli, "run_finder", boom)
+ 
+     code = cli.main(_cli_args(tmp_path, spec, job_file))
+ 
+     job = read_job(job_file)
+     assert code == 2
+     assert "boom" in capsys.readouterr().err
+     assert job.state == "failed"
+     assert "boom" in job.error
++
++
++@pytest.mark.parametrize(
++    "gates",
++    [
++        {"trend_filter": "with"},
++        {"trend_filter": "against"},
++        {"vol_filter": "mid"},
++        {"vol_filter": "low", "trend_filter": "with", "min_strength": 0.25},
++    ],
++)
++@pytest.mark.parametrize("signal", ["baseline", "mid"])
++def test_gated_configs_find_their_warm_up_in_the_fixture_cache(tmp_path, signal, gates):
++    spec = build_finder_cache(tmp_path / "cache")
++    extra = {"baseline": "momentum", "baseline_n": 1} if signal == "baseline" else {}
++    config = BacktestSettings(
++        asset=spec.asset, duration=spec.duration, start_ts=spec.start_ts, end_ts=spec.end_ts,
++        signal=signal, **extra, **gates,
++    )  # fmt: skip
++
++    result = run_backtest(config, tmp_path / "cache")
++
++    assert len(result.bets) > 0

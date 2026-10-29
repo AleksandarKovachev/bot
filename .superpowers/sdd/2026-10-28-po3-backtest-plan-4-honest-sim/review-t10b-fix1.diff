@@ -1,0 +1,740 @@
+# Review package: snapshot t10b-fix1-base..t10b-fix1-head
+
+## Stat
+ src/po3bt/ui_model.py | 65 ++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++-----
+ 1 file changed, 60 insertions(+), 5 deletions(-)
+ app/streamlit_app.py | 68 +++++++++++++++++++++++++-------------------------------------------
+ 1 file changed, 25 insertions(+), 43 deletions(-)
+ tests/test_app.py | 153 +++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++----------------------
+ 1 file changed, 129 insertions(+), 24 deletions(-)
+
+## Diff
+diff --git a/src/po3bt/ui_model.py b/src/po3bt/ui_model.py
+index 930e145..9dec3f5 100644
+--- a/src/po3bt/ui_model.py
++++ b/src/po3bt/ui_model.py
+@@ -52,20 +52,28 @@ TOUCH_OPTIONS = ("mid", "band")
+ CLOSE_RULE_OPTIONS = ("beyond_mid", "outside_band", "inside_band", "any")
+ DIRECTION_OPTIONS = ("reversal", "continuation")
+ PO3_OPTIONS = ("Auto", 3, 9, 27, 81, 243, 729, 2187, 6561, 19683, 59049, 177147, 531441)
+ SESSION_OPTIONS = (*DEFAULT_SESSIONS, "none")
+ WEEKDAY_NAMES = ("Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun")
+ 
+ STAKE_MIN = 1.0
+ PREMIUM_MAX = 0.2
+ PRICE_CAP_RANGE = (0.5, 0.99)
+ FORM_FROM_BASE = ("asset", "duration", "start_date", "end_date", "holdout_pct")
++MID_FORM_KEYS = (
++    "tfs", "rule", "rule_n", "kinds", "touch", "close_rule", "direction", "po3", "dr_width"
++)  # fmt: skip
++BASELINE_FORM_KEYS = ("baseline", "baseline_n")
++SMT_FORM_KEYS = (
++    "smt_tfs", "smt_rule", "smt_rule_n", "smt_cycles", "smt_state", "smt_min_corr", "smt_tol_pct"
++)  # fmt: skip
++ALWAYS_SHOWN_KEYS = ("signal", "stake", "premium", "price_cap", "sessions", "hours", "weekdays")
+ 
+ DEFAULT_RANGE_DAYS = 7
+ TRIED_WARN_ABOVE = 20
+ STALE_QUOTE_S = 60
+ APPROX_WARN_ABOVE = 0.2
+ 
+ BREAKDOWN_TABS = (
+     ("tfs", "Timeframes"),
+     ("kind", "Level kind"),
+     ("session", "Session"),
+@@ -230,78 +238,125 @@ def settings_from_form(form: dict) -> BacktestSettings:
+         ),
+         smt_tfs=smt_tfs,
+         smt_rule=form["smt_rule"],
+         smt_rule_n=_rule_n(form["smt_rule"], form["smt_rule_n"], smt_tfs, "SMT timeframe"),
+         confluence_k=int(form["confluence_k"]) if mode == "after_close" else 0,
+         baseline=kind,
+         baseline_n=int(form["baseline_n"]) if baseline and kind in BASELINES_WITH_N else 1,
+     )
+ 
+ 
++def shown_keys(form: dict) -> set[str]:
++    """The form keys whose widgets the sidebar renders for these values; the rest are hidden."""
++    signal, mode = form["signal"], form["mode"]
++    keys = set(ALWAYS_SHOWN_KEYS)
++    if signal == "baseline":
++        keys.add("baseline")
++        if form["baseline"] in BASELINES_WITH_N:
++            keys.add("baseline_n")
++    else:
++        keys.add("mode")
++        if mode == "intrabar":
++            keys.add("max_minute")
++    if signal in ("mid", "confluence"):
++        keys |= set(MID_FORM_KEYS) - {"rule_n"}
++        if form["rule"] == "atleast":
++            keys.add("rule_n")
++    if signal in ("smt", "confluence"):
++        keys |= set(SMT_FORM_KEYS) - {"smt_rule_n"}
++        if form["smt_rule"] == "atleast":
++            keys.add("smt_rule_n")
++    if signal == "confluence" and mode == "after_close":
++        keys.add("confluence_k")
++    return keys
++
++
++def widget_bounds(form: dict) -> dict[str, int]:
++    """The upper bound of each number input whose bound depends on other widgets."""
++    return {
++        "max_minute": window_minutes(form["duration"]) - 1,
++        "rule_n": max(len(form["tfs"]), 1),
++        "smt_rule_n": max(len(form["smt_tfs"]), 1),
++        "smt_min_corr": len(CORRELATES[form["asset"]]),
++    }
++
++
+ def form_from_settings(s: BacktestSettings, base_form: dict) -> dict:
+     """The sidebar values that make settings_from_form return s again.
+ 
+     asset, duration, start_date, end_date and holdout_pct are the range and the market, which
+     a preset does not hold: they come from base_form. Raises ValueError for settings the form
+     cannot hold: a value outside the widget's options or bounds, or one that settings_from_form
+-    would change (a fill, a gate, a hidden section's non-default value, a filter that lists
+-    every value).
++    would change (a fill, a gate, a non-default value of a section the signal hides, a filter
++    that lists every value). An intrabar max_minute of None is the duration's default.
+     """
+     _check_options(s, base_form["asset"])
++    defaults = default_form(date(2000, 1, 1))
++    max_minute = s.max_minute
++    if s.mode == "intrabar" and max_minute is None:
++        max_minute = default_max_minute(base_form["duration"])
++        s = replace(s, max_minute=max_minute)
+     form = {
+-        **default_form(date(2000, 1, 1)),
++        **defaults,
+         **{key: base_form[key] for key in FORM_FROM_BASE},
+         "tfs": list(s.tfs),
+         "rule": s.rule,
+         "rule_n": s.rule_n,
+         "kinds": [kind for kind in KIND_OPTIONS if kind in s.mid.kinds],
+         "touch": s.mid.touch,
+         "close_rule": s.mid.close_rule,
+         "direction": s.mid.direction,
+         "po3": next(option for option in PO3_OPTIONS if option == s.po3),
+         "dr_width": s.dr_width,
+         "stake": s.stake,
+         "premium": s.premium,
+         "price_cap": s.price_cap,
+         "sessions": [name for name in SESSION_OPTIONS if name in (s.sessions or ())],
+         "hours": sorted(s.hours or ()),
+         "weekdays": sorted(s.weekdays or ()),
+         "mode": s.mode,
+-        "max_minute": s.max_minute,
++        "max_minute": max_minute,
+         "signal": s.signal,
+         "smt_tfs": list(s.smt_tfs),
+         "smt_rule": s.smt_rule,
+         "smt_rule_n": s.smt_rule_n,
+         "smt_cycles": [cycle for cycle in CYCLES if cycle in s.smt.cycles],
+         "smt_state": s.smt.state,
+         "smt_min_corr": s.smt.min_corr,
+         "smt_tol_pct": s.smt.tol_pct,
+         "confluence_k": s.confluence_k,
+         "baseline": s.baseline,
+         "baseline_n": s.baseline_n,
+     }
++    shown = shown_keys(form)
++    for key in defaults:
++        if key not in shown and key not in FORM_FROM_BASE:
++            form[key] = defaults[key]  # a hidden widget reads as its default
+     probe = settings_from_form(
+         {**form, "start_date": date(2000, 1, 1), "end_date": date(2000, 1, 2)}
+     )
+     expected = replace(
+         s,
+         asset=probe.asset,
+         duration=probe.duration,
+         start_ts=probe.start_ts,
+         end_ts=probe.end_ts,
+         holdout_frac=probe.holdout_frac,
+     )
+     if probe != expected:
+         changed = [
+             name for name in vars(expected) if getattr(probe, name) != getattr(expected, name)
+         ]
+-        raise ValueError(f"the sidebar cannot hold these settings as they are: {changed}")
++        raise ValueError(
++            f"the sidebar cannot hold these settings as they are, differing in: {changed} "
++            "(a section the signal hides always reads as its defaults)"
++        )
+     return form
+ 
+ 
+ def _check_options(s: BacktestSettings, asset: str) -> None:
+     choices = {
+         "rule": (s.rule, RULE_LABELS),
+         "touch": (s.mid.touch, TOUCH_OPTIONS),
+         "close_rule": (s.mid.close_rule, CLOSE_RULE_OPTIONS),
+         "direction": (s.mid.direction, DIRECTION_OPTIONS),
+         "po3": (s.po3, PO3_OPTIONS),
+diff --git a/app/streamlit_app.py b/app/streamlit_app.py
+index fe13887..c9f5b53 100644
+--- a/app/streamlit_app.py
++++ b/app/streamlit_app.py
+@@ -17,36 +17,39 @@ from po3bt.indicator.cycles import CYCLES
+ from po3bt.indicator.po3 import DR_WIDTH
+ from po3bt.indicator.smt import CORRELATES
+ from po3bt.settings import BacktestSettings
+ from po3bt.sim.backtest import SYMBOLS, WARMUP_BARS, run_backtest
+ from po3bt.stats import runlog
+ from po3bt.stats.metrics import breakdown, split_summary
+ from po3bt.stats.proxy import proxy_disagreement
+ from po3bt.ui_model import (
+     ASSETS,
+     BASELINE_LABELS,
++    BASELINE_FORM_KEYS,
+     BASELINES_WITH_N,
+     BREAKDOWN_TABS,
+     CLOSE_RULE_OPTIONS,
+     DIRECTION_OPTIONS,
+     DURATIONS,
+     FORM_FROM_BASE,
+     INDEPENDENT_HEADING,
+     KIND_OPTIONS,
++    MID_FORM_KEYS,
+     MODE_LABELS,
+     PO3_OPTIONS,
+     RULE_LABELS,
+     SESSION_OPTIONS,
+     PREMIUM_MAX,
+     PRICE_CAP_RANGE,
+     SHARE_COLUMN,
+     SIGNAL_LABELS,
++    SMT_FORM_KEYS,
+     SMT_STATE_LABELS,
+     STAKE_MIN,
+     TOUCH_OPTIONS,
+     TRIED_WARN_ABOVE,
+     WEEKDAY_NAMES,
+     approximation_note,
+     available_tfs,
+     breakdown_view,
+     conflict_note,
+     coverage,
+@@ -64,30 +67,32 @@ from po3bt.ui_model import (
+     independent_split,
+     independent_tiles,
+     job_fraction,
+     job_line,
+     ordered_jobs,
+     ordered_trades,
+     overlap_note,
+     partial_data_banner,
+     proxy_view,
+     settings_from_form,
++    shown_keys,
+     skip_table,
+     smt_cycles_note,
+     smt_line_of,
+     summary_note,
+     summary_tiles,
+     trade_figure,
+     trade_labels,
+     trades_csv,
+     trades_view,
+     utc_midnight,
++    widget_bounds,
+     window_minutes,
+ )
+ 
+ HOLDOUT_NOTE = (
+     "Profitable only if win rate is above break-even in the HOLDOUT column; "
+     "tune on in-sample only."
+ )
+ CONTEXT_S = 3600
+ MAX_BANDS_DRAWN = 80
+ SAMPLES = ("In-sample", "Holdout", "All")
+@@ -97,30 +102,22 @@ BREAKDOWN_NOTE = (
+     "Judge a group on the holdout only."
+ )
+ CONFLUENCE_INTRABAR_NOTE = (
+     "In intrabar mode the mid reaction and the SMT must point the same way at the same minute."
+ )
+ # how each decision mode reads the bar of a timeframe
+ TF_READ = {
+     "after_close": "at its last closed bar",
+     "intrabar": "on its bar still forming at each minute",
+ }
+-MID_FORM_KEYS = (
+-    "tfs", "rule", "rule_n", "kinds", "touch", "close_rule", "direction", "po3", "dr_width"
+-)  # fmt: skip
+-BASELINE_FORM_KEYS = ("baseline", "baseline_n")
+ CUSTOM = "Custom"
+-ALWAYS_SHOWN_KEYS = ("signal", "stake", "premium", "price_cap", "sessions", "hours", "weekdays")
+ BASELINE_DECISION_NOTE = "A baseline is decided after close, when the window opens."
+-SMT_FORM_KEYS = (
+-    "smt_tfs", "smt_rule", "smt_rule_n", "smt_cycles", "smt_state", "smt_min_corr", "smt_tol_pct"
+-)  # fmt: skip
+ 
+ BREAKDOWN_FORMATS = {
+     "win rate (%)": "%.1f",
+     "break-even (%)": "%.1f",
+     "p-value": "%.3f",
+     "PnL": "$%.2f",
+     "ROI (%)": "%.1f",
+     "max DD": "$%.2f",
+ }
+ TRADE_FORMATS = {
+@@ -169,26 +166,38 @@ def proxy_table(
+ def data_stamp(cache_dir: Path, asset: str, duration: str) -> tuple[int, int]:
+     paths = (markets_path(cache_dir, asset, duration), prices_path(cache_dir, asset, duration))
+     return tuple(path.stat().st_mtime_ns if path.exists() else 0 for path in paths)
+ 
+ 
+ def index_of(options, value) -> int:
+     return list(options).index(value)
+ 
+ 
+ def reset_if_stale(key: str, fits: bool, fallback) -> None:
+-    """A widget with a key keeps its value when its options or bounds change; put it back to
+-    the default when the kept value no longer fits, as a widget without a key would be."""
++    """A widget with a key keeps its value when its options change; put it back to the default
++    when the kept value no longer fits, as a widget without a key would be."""
+     if key in st.session_state and not fits(st.session_state[key]):
+         st.session_state[key] = fallback
+ 
+ 
++def follow_bound(key: str, bound: int) -> None:
++    """Forget a number input's value when its bound changed, so it starts from the new default.
++
++    A widget without a key was a new widget whenever its bound or default moved. A value typed
++    under the current bound is kept.
++    """
++    mark = f"_{key}_bound"
++    if st.session_state.get(mark) != bound:
++        st.session_state.pop(key, None)
++        st.session_state[mark] = bound
++
++
+ def mode_controls(defaults: dict, signal: str, duration: str) -> dict:
+     st.subheader("Decision")
+     if signal == "baseline":  # no bar is read, so there is no minute to replay
+         st.caption(BASELINE_DECISION_NOTE)
+         return {"mode": "after_close", "max_minute": defaults["max_minute"]}
+     mode = st.radio(
+         "Decision mode",
+         list(MODE_LABELS),
+         index=index_of(MODE_LABELS, defaults["mode"]),
+         format_func=MODE_LABELS.__getitem__,
+@@ -196,21 +205,21 @@ def mode_controls(defaults: dict, signal: str, duration: str) -> dict:
+         key="mode",
+         help=(
+             "After close: decide when the window opens, from the bars closed by then. "
+             "Intrabar: replay the window minute by minute and bet at the first minute "
+             "the signal fires, on the bar still forming."
+         ),
+     )
+     max_minute = defaults["max_minute"]
+     if mode == "intrabar":
+         last = window_minutes(duration) - 1
+-        reset_if_stale("max_minute", lambda v: 1 <= v <= last, default_max_minute(duration))
++        follow_bound("max_minute", last)
+         max_minute = st.number_input(
+             "Last decision minute (N)",
+             min_value=1,
+             max_value=window_minutes(duration) - 1,
+             value=default_max_minute(duration),
+             key="max_minute",
+             help="The latest minute of the window at which a bet may still be placed.",
+         )
+     return {"mode": mode, "max_minute": max_minute}
+ 
+@@ -286,21 +295,21 @@ def mid_controls(defaults: dict, signal: str, duration: str, mode: str) -> dict:
+         "Rule",
+         list(RULE_LABELS),
+         index=index_of(RULE_LABELS, defaults["rule"]),
+         format_func=RULE_LABELS.__getitem__,
+         key="rule",
+         help="How many of the selected timeframes must fire (and agree) to place a bet.",
+     )
+     form["rule_n"] = defaults["rule_n"]
+     if form["rule"] == "atleast":
+         most = max(len(form["tfs"]), 1)
+-        reset_if_stale("rule_n", lambda n: 1 <= n <= most, min(2, most))
++        follow_bound("rule_n", most)
+         form["rule_n"] = st.number_input(
+             "N (timeframes that must fire)",
+             min_value=1,
+             max_value=most,
+             value=min(2, most),
+             key="rule_n",
+         )
+ 
+     st.subheader("Mid reaction")
+     form["kinds"] = st.multiselect(
+@@ -383,21 +392,21 @@ def smt_controls(defaults: dict, signal: str, duration: str, asset: str, mode: s
+             "SMT rule",
+             list(RULE_LABELS),
+             index=index_of(RULE_LABELS, defaults["smt_rule"]),
+             format_func=RULE_LABELS.__getitem__,
+             key="smt_rule",
+             help="How many of the selected SMT timeframes must fire (and agree) to place a bet.",
+         )
+         form["smt_rule_n"] = defaults["smt_rule_n"]
+         if form["smt_rule"] == "atleast":
+             most = max(len(form["smt_tfs"]), 1)
+-            reset_if_stale("smt_rule_n", lambda n: 1 <= n <= most, min(2, most))
++            follow_bound("smt_rule_n", most)
+             form["smt_rule_n"] = st.number_input(
+                 "SMT N (timeframes that must fire)",
+                 min_value=1,
+                 max_value=most,
+                 value=min(2, most),
+                 key="smt_rule_n",
+             )
+         form["smt_cycles"] = st.multiselect(
+             "SMT cycles",
+             CYCLES,
+@@ -420,23 +429,21 @@ def smt_controls(defaults: dict, signal: str, duration: str, asset: str, mode: s
+             index=index_of(SMT_STATE_LABELS, defaults["smt_state"]),
+             format_func=SMT_STATE_LABELS.__getitem__,
+             key="smt_state",
+             help=(
+                 "New: the SMT line was created on the bar read. "
+                 "Forming: one is forming in the current cycle window. "
+                 "Carried over: one from an earlier window, protected and still on the chart. "
+                 "Any SMT on chart: forming or carried over."
+             ),
+         )
+-        reset_if_stale(
+-            "smt_min_corr", lambda n: 1 <= n <= len(correlates), defaults["smt_min_corr"]
+-        )
++        follow_bound("smt_min_corr", len(correlates))
+         form["smt_min_corr"] = st.number_input(
+             "Minimum correlates",
+             min_value=1,
+             max_value=len(correlates),
+             value=defaults["smt_min_corr"],
+             key="smt_min_corr",
+             help=(
+                 "How many correlated assets must diverge from the chart. "
+                 f"{asset.upper()} is compared with "
+                 f"{', '.join(symbol.removesuffix('USDT') for symbol in correlates)}."
+@@ -560,45 +567,20 @@ def sidebar_form(defaults: dict) -> dict:
+         10,
+         50,
+         defaults["holdout_pct"],
+         step=5,
+         key="holdout_pct",
+         help="The last part of the range is shown separately. Tune on the rest only.",
+     )
+     return form
+ 
+ 
+-def shown_keys(form: dict) -> set[str]:
+-    """The widget keys the sidebar renders for these form values; the rest are hidden."""
+-    signal, mode = form["signal"], form["mode"]
+-    keys = set(ALWAYS_SHOWN_KEYS)
+-    if signal == "baseline":
+-        keys.add("baseline")
+-        if form["baseline"] in BASELINES_WITH_N:
+-            keys.add("baseline_n")
+-    else:
+-        keys.add("mode")
+-        if mode == "intrabar":
+-            keys.add("max_minute")
+-    if signal in ("mid", "confluence"):
+-        keys |= set(MID_FORM_KEYS) - {"rule_n"}
+-        if form["rule"] == "atleast":
+-            keys.add("rule_n")
+-    if signal in ("smt", "confluence"):
+-        keys |= set(SMT_FORM_KEYS) - {"smt_rule_n"}
+-        if form["smt_rule"] == "atleast":
+-            keys.add("smt_rule_n")
+-    if signal == "confluence" and mode == "after_close":
+-        keys.add("confluence_k")
+-    return keys
+-
+-
+ def apply_preset_to_sidebar(preset: presets.Preset) -> None:
+     """Write the preset's values into the sidebar's widget keys, before the widgets are built.
+ 
+     The keys of hidden widgets are dropped, so a section that appears later starts from its
+     defaults, as it does when the signal is switched by hand.
+     """
+     current = {key: st.session_state[key] for key in FORM_FROM_BASE if key in st.session_state}
+     base_form = {**default_form(today), **current}
+     base = BacktestSettings(
+         asset=base_form["asset"],
+@@ -606,22 +588,22 @@ def apply_preset_to_sidebar(preset: presets.Preset) -> None:
+         start_ts=utc_midnight(base_form["start_date"]),
+         end_ts=utc_midnight(base_form["end_date"]),
+         holdout_frac=base_form["holdout_pct"] / 100,
+     )
+     try:
+         form = form_from_settings(presets.apply_preset(preset, base), base_form)
+     except ValueError as error:
+         st.session_state["preset_error"] = f"Preset {preset.name!r} cannot be loaded: {error}"
+         return
+     shown = shown_keys(form)
+-    if form["max_minute"] is None:
+-        form["max_minute"] = default_max_minute(form["duration"])
++    for key, bound in widget_bounds(form).items():
++        st.session_state[f"_{key}_bound"] = bound  # the preset's value is set under this bound
+     for key, value in form.items():
+         if key in FORM_FROM_BASE:
+             continue
+         if key in shown:
+             st.session_state[key] = value
+         else:
+             st.session_state.pop(key, None)
+ 
+ 
+ def preset_picker(directory: Path) -> dict[str, presets.Preset]:
+diff --git a/tests/test_app.py b/tests/test_app.py
+index 3d44749..768c52d 100644
+--- a/tests/test_app.py
++++ b/tests/test_app.py
+@@ -39,21 +39,26 @@ from po3bt.presets import (
+     preset_from_settings,
+     save_preset,
+ )
+ from po3bt.settings import BacktestSettings
+ from po3bt.signals.mid_reaction import MidReactionCfg
+ from po3bt.signals.smt_signal import SmtCfg
+ from po3bt.sim.backtest import run_backtest
+ from po3bt.stats import runlog
+ from po3bt.stats.metrics import split_summary
+ from po3bt.stats.proxy import proxy_disagreement
+-from po3bt.ui_model import default_form, form_from_settings, settings_from_form
++from po3bt.ui_model import (
++    default_form,
++    default_max_minute,
++    form_from_settings,
++    settings_from_form,
++)
+ 
+ APP = str(Path(__file__).resolve().parent.parent / "app" / "streamlit_app.py")
+ BUILTIN_DIR = Path(APP).parent.parent / "strategies"
+ TODAY = date(2026, 10, 21)
+ FIXTURE_DAY = date(2025, 1, 3)
+ HOLDOUT_NOTE = (
+     "Profitable only if win rate is above break-even in the HOLDOUT column; "
+     "tune on in-sample only."
+ )
+ MINUTE_LABEL = "Last decision minute (N)"
+@@ -331,50 +336,74 @@ def test_form_from_settings_holds_filters_and_intrabar_settings():
+ 
+     assert (form["sessions"], form["hours"], form["weekdays"]) == (["NY"], [3, 9], [0, 4])
+     assert (form["mode"], form["max_minute"], form["po3"], form["kinds"]) == (
+         "intrabar", 7, 243, ["EQ"]
+     )  # fmt: skip
+     assert settings_from_form(form) == replace(
+         wanted, start_ts=settings_from_form(form).start_ts, end_ts=settings_from_form(form).end_ts
+     )
+ 
+ 
++def differing(*names: str) -> str:
++    return "cannot hold these settings.*differing in: .*" + ".*".join(names)
++
++
+ @pytest.mark.parametrize(
+-    "changes",
++    "changes, message",
+     [
+-        {"po3": 100},
+-        {"rule": "most"},
+-        {"sessions": frozenset({"Mars"})},
+-        {"hours": frozenset({24})},
+-        {"stake": 0.5},
+-        {"price_cap": 1.0},
+-        {"smt": SmtCfg(min_corr=4)},
+-        {"tfs": ("1h",)},
+-        {"fill": "trades"},
+-        {"latency_s": 5},
+-        {"trend_filter": "with"},
+-        {"vol_filter": "low"},
+-        {"min_strength": 0.5},
+-        {"first_touch_only": True},
+-        {"max_minute": 3},
+-        {"dr_width": "Wider (×3)", "po3": 81},
+-        {"sessions": frozenset({"Asia", "London", "NY", "none"})},
++        ({"po3": 100}, "po3 100 is not one of"),
++        ({"rule": "most"}, "rule 'most' is not one of"),
++        ({"sessions": frozenset({"Mars"})}, r"sessions \['Mars'\] are not among"),
++        ({"hours": frozenset({24})}, r"hours \[24\] are not among"),
++        ({"stake": 0.5}, "stake 0.5 is outside"),
++        ({"price_cap": 1.0}, "price_cap 1.0 is outside"),
++        ({"smt": SmtCfg(min_corr=4)}, "smt_min_corr 4 is outside"),
++        ({"tfs": ("1h",)}, "longer than the 5m market window"),
++        ({"fill": "trades"}, differing("fill")),
++        ({"latency_s": 5}, differing("latency_s")),
++        ({"trend_filter": "with"}, differing("trend_filter")),
++        ({"vol_filter": "low"}, differing("vol_filter")),
++        ({"min_strength": 0.5}, differing("min_strength")),
++        ({"first_touch_only": True}, differing("first_touch_only")),
++        ({"max_minute": 3}, differing("max_minute")),
++        ({"dr_width": "Wider (×3)", "po3": 81}, differing("dr_width")),
++        ({"sessions": frozenset({"Asia", "London", "NY", "none"})}, differing("sessions")),
++        # a section the signal hides reads as its defaults
++        ({"smt": SmtCfg(min_corr=2)}, differing("smt")),
++        ({"confluence_k": 2}, differing("confluence_k")),
++        ({"signal": "smt", "tfs": ("1m", "5m")}, differing("tfs")),
++        ({"signal": "smt", "mid": MidReactionCfg(touch="band")}, differing("mid")),
++        ({"signal": "smt", "po3": 81}, differing("po3")),
++        ({"signal": "baseline", "baseline": "up", "baseline_n": 3}, differing("baseline_n")),
++        ({"baseline": "up"}, differing("baseline")),
++        ({"rule_n": 2}, differing("rule_n")),
+     ],
+-    ids=lambda changes: next(iter(changes)) if len(changes) == 1 else "+".join(changes),
++    ids=lambda value: value if isinstance(value, str) and len(value) < 30 else None,
+ )
+-def test_form_from_settings_refuses_what_the_sidebar_cannot_hold(changes):
++def test_form_from_settings_refuses_what_the_sidebar_cannot_hold(changes, message):
+     wanted = replace(BacktestSettings(asset="btc", duration="5m", start_ts=0, end_ts=1), **changes)
+ 
+-    with pytest.raises(ValueError):
++    with pytest.raises(ValueError, match=message):
+         form_from_settings(wanted, default_form(TODAY))
+ 
+ 
++def test_form_from_settings_reads_an_intrabar_max_minute_of_none_as_the_durations_default():
++    wanted = BacktestSettings(
++        asset="btc", duration="15m", start_ts=0, end_ts=1, mode="intrabar", max_minute=None
++    )
++
++    form = form_from_settings(wanted, {**default_form(TODAY), "duration": "15m"})
++
++    assert form["max_minute"] == default_max_minute("15m")
++    assert settings_from_form(form).max_minute == default_max_minute("15m")
++
++
+ def test_default_form_starts_on_the_momentum_baseline_of_one_window():
+     assert default_form(TODAY)["baseline"] == "momentum"
+     assert default_form(TODAY)["baseline_n"] == 1
+ 
+ 
+ def test_settings_from_form_decides_a_baseline_after_close_whatever_the_mode_says():
+     form = {**default_form(TODAY), "signal": "baseline", "mode": "intrabar", "max_minute": 3}
+ 
+     settings = settings_from_form(form)
+ 
+@@ -2008,33 +2037,35 @@ def test_app_save_as_preset_shows_the_error_for_a_built_in_name(monkeypatch, tmp
+     assert any("built-in" in error.value for error in at.sidebar.error)
+     assert len(preset_files(tmp_path)) == len(BUILTIN_PRESETS)
+ 
+ 
+ def test_app_save_as_preset_needs_a_name(monkeypatch, tmp_path):
+     at = open_app(monkeypatch, tmp_path)
+ 
+     save_as(at, "   ")
+ 
+     assert not at.exception
+-    assert at.sidebar.error
++    assert texts(at.sidebar.error) == ["Name the preset first."]
+     assert len(preset_files(tmp_path)) == len(BUILTIN_PRESETS)
+ 
+ 
+ def test_app_save_as_preset_with_an_unrunnable_form_shows_the_error(monkeypatch, tmp_path):
+     at = open_app(monkeypatch, tmp_path)
+     widget(at.sidebar.multiselect, "Timeframes").set_value([])
+     at.run()
+ 
+     save_as(at, "Broken")
+ 
+     assert not at.exception
+-    assert at.sidebar.error
++    assert any(
++        text.startswith("The sidebar cannot run yet") for text in texts(at.sidebar.error)
++    )
+     assert not (tmp_path / "strategies" / "broken.json").exists()
+ 
+ 
+ def test_app_delete_removes_a_user_preset_and_returns_to_custom(monkeypatch, tmp_path):
+     at = open_app(monkeypatch, tmp_path)
+     save_as(at, "Scratch")
+     assert (tmp_path / "strategies" / "scratch.json").exists()
+ 
+     at.sidebar.button(key="delete_preset").click().run()
+ 
+@@ -2111,10 +2142,84 @@ def test_app_a_kept_n_that_exceeds_the_new_timeframe_count_goes_back_to_the_defa
+     widget(at.sidebar.selectbox, "Rule").select("atleast")
+     at.run()
+     widget(at.sidebar.number_input, "N (timeframes that must fire)").set_value(3)
+     at.run()
+ 
+     widget(at.sidebar.multiselect, "Timeframes").set_value(["1m", "3m"])
+     at.run()
+ 
+     assert not at.exception
+     assert widget(at.sidebar.number_input, "N (timeframes that must fire)").value == 2
++
++
++def test_app_an_untouched_decision_minute_follows_the_duration(monkeypatch, tmp_path):
++    at = open_app(monkeypatch, tmp_path)
++    widget(at.sidebar.radio, "Decision mode").set_value("intrabar")
++    at.run()
++    assert widget(at.sidebar.number_input, MINUTE_LABEL).value == default_max_minute("5m")
++
++    widget(at.sidebar.selectbox, "Duration").select("1h")
++    at.run()
++
++    assert not at.exception
++    assert widget(at.sidebar.number_input, MINUTE_LABEL).value == default_max_minute("1h")
++
++
++def test_app_an_untouched_n_follows_the_number_of_timeframes(monkeypatch, tmp_path):
++    at = open_app(monkeypatch, tmp_path)
++    widget(at.sidebar.selectbox, "Rule").select("atleast")
++    at.run()
++    assert widget(at.sidebar.number_input, "N (timeframes that must fire)").value == 1
++
++    widget(at.sidebar.multiselect, "Timeframes").set_value(["1m", "3m", "5m"])
++    at.run()
++
++    assert not at.exception
++    assert widget(at.sidebar.number_input, "N (timeframes that must fire)").value == 2
++
++
++def test_app_an_untouched_smt_n_follows_the_number_of_smt_timeframes(monkeypatch, tmp_path):
++    at = open_app(monkeypatch, tmp_path)
++    widget(at.sidebar.radio, "Signal").set_value("smt")
++    at.run()
++    widget(at.sidebar.selectbox, "SMT rule").select("atleast")
++    at.run()
++    assert widget(at.sidebar.number_input, "SMT N (timeframes that must fire)").value == 1
++
++    widget(at.sidebar.multiselect, "SMT timeframes").set_value(["1m", "3m", "5m"])
++    at.run()
++
++    assert not at.exception
++    assert widget(at.sidebar.number_input, "SMT N (timeframes that must fire)").value == 2
++
++
++def test_app_values_typed_under_unchanged_bounds_survive_reruns(monkeypatch, tmp_path):
++    at = open_app(monkeypatch, tmp_path)
++    widget(at.sidebar.radio, "Decision mode").set_value("intrabar")
++    widget(at.sidebar.multiselect, "Timeframes").set_value(["1m", "3m", "5m"])
++    widget(at.sidebar.selectbox, "Rule").select("atleast")
++    at.run()
++    widget(at.sidebar.number_input, MINUTE_LABEL).set_value(3)
++    widget(at.sidebar.number_input, "N (timeframes that must fire)").set_value(3)
++    at.run()
++
++    widget(at.sidebar.number_input, "Stake ($)").set_value(12.0)
++    at.run()
++
++    assert not at.exception
++    assert widget(at.sidebar.number_input, MINUTE_LABEL).value == 3
++    assert widget(at.sidebar.number_input, "N (timeframes that must fire)").value == 3
++
++
++def test_app_a_preset_keeps_its_n_and_minute_under_the_new_bounds(monkeypatch, tmp_path):
++    shutil.copytree(BUILTIN_DIR, tmp_path / "strategies")
++    wanted = BacktestSettings(
++        asset="btc", duration="5m", start_ts=0, end_ts=1, tfs=("1m", "3m", "5m"),
++        rule="atleast", rule_n=3, mode="intrabar", max_minute=3,
++    )  # fmt: skip
++    save_preset(tmp_path / "strategies", preset_from_settings("Deep N", "", "user", wanted))
++    at = open_app(monkeypatch, tmp_path)
++
++    pick(at, "Deep N")
++
++    assert widget(at.sidebar.number_input, "N (timeframes that must fire)").value == 3
++    assert widget(at.sidebar.number_input, MINUTE_LABEL).value == 3
