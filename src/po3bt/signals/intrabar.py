@@ -11,7 +11,7 @@ from po3bt.data.bars import TF_SECONDS
 from po3bt.indicator.po3 import po3_series
 from po3bt.indicator.smt import SmtEngine, SmtStep, align_correlates
 from po3bt.signals.combine import CONFLICT_DIR
-from po3bt.signals.mid_reaction import MidReactionCfg, mid_reaction_on_prior_grid
+from po3bt.signals.mid_reaction import MidReactionCfg, mid_reaction_on_prior_grid, reaction_strength
 from po3bt.signals.smt_signal import SmtCfg, smt_dir
 from po3bt.sim.forming import MinuteArrays, forming_bar
 
@@ -41,7 +41,8 @@ class MidReactionIntrabar:
     The forming bar is judged on the grid of the last closed bar before it, exactly as
     mid_reaction_series judges a closed bar, so a partial bar that has just completed gives
     that bar's series row. A bar reacting both ways reads CONFLICT_DIR, the dir prepare gives
-    such a series row. The detail is {"kind": band kind or None, "mid": band mid or nan}.
+    such a series row. The detail is {"kind": band kind or None, "mid": band mid or nan,
+    "strength": the close's distance past the mid in half-band widths or nan}.
     """
 
     def __init__(
@@ -77,7 +78,7 @@ class MidReactionIntrabar:
 
         previous = int(self._bar_ts.searchsorted(partial.ts, side="left")) - 1
         if previous < 0:
-            return TfReading(0, {"kind": None, "mid": math.nan})
+            return TfReading(0, {"kind": None, "mid": math.nan, "strength": math.nan})
         direction, band, reason = mid_reaction_on_prior_grid(
             self._closes[previous],
             self._po3[previous],
@@ -88,10 +89,13 @@ class MidReactionIntrabar:
             self._cfg,
         )
         if reason == "conflict":
-            return TfReading(CONFLICT_DIR, {"kind": None, "mid": math.nan})
+            return TfReading(CONFLICT_DIR, {"kind": None, "mid": math.nan, "strength": math.nan})
         if band is None:
-            return TfReading(direction, {"kind": None, "mid": math.nan})
-        return TfReading(direction, {"kind": band.kind, "mid": band.mid})
+            return TfReading(direction, {"kind": None, "mid": math.nan, "strength": math.nan})
+        strength = reaction_strength(partial.close, band)
+        return TfReading(
+            direction, {"kind": band.kind, "mid": band.mid, "strength": strength}
+        )
 
 
 class SmtIntrabar:

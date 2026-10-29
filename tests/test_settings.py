@@ -1,9 +1,16 @@
 import dataclasses
+import json
 import re
 
 import pytest
 
-from po3bt.settings import BacktestSettings
+from po3bt.settings import (
+    BASELINES,
+    TREND_FILTERS,
+    VOL_FILTERS,
+    BacktestSettings,
+    settings_from_dict,
+)
 from po3bt.signals.mid_reaction import MidReactionCfg
 from po3bt.signals.smt_signal import SmtCfg
 
@@ -26,6 +33,9 @@ def test_defaults_match_the_documented_values():
     assert (s.mode, s.max_minute) == ("after_close", None)
     assert (s.signal, s.smt, s.smt_tfs) == ("mid", SmtCfg(), ("5m",))
     assert (s.smt_rule, s.smt_rule_n, s.confluence_k) == ("any", 1, 0)
+    assert (s.trend_filter, s.vol_filter, s.min_strength, s.first_touch_only) == (
+        "off", "off", 0.0, False
+    )
 
 
 def test_settings_are_frozen():
@@ -74,6 +84,20 @@ def test_equal_settings_have_equal_hashes():
         {"smt_rule": "all"},
         {"smt_rule_n": 2},
         {"confluence_k": 1},
+        {"fill": "trades"},
+        {"fill": "last_quote"},
+        {"latency_s": 3},
+        {"max_wait_s": 60},
+        {"fill_window_s": 5},
+        {"signal": "baseline"},
+        {"baseline": "up"},
+        {"baseline_n": 2},
+        {"trend_filter": "with"},
+        {"trend_filter": "against"},
+        {"vol_filter": "low"},
+        {"vol_filter": "high"},
+        {"min_strength": 0.5},
+        {"first_touch_only": True},
         {"asset": "eth"},
         {"duration": "15m"},
         {"start_ts": START + 300},
@@ -114,7 +138,10 @@ def test_settings_keep_max_minute_as_given_without_clamping():
 @pytest.mark.parametrize(
     ("overrides", "message"),
     [
-        ({"signal": "SMT"}, "unknown signal 'SMT', expected one of ['mid', 'smt', 'confluence']"),
+        (
+            {"signal": "SMT"},
+            "unknown signal 'SMT', expected one of ['mid', 'smt', 'confluence', 'baseline']",
+        ),
         ({"signal": "both"}, "unknown signal 'both'"),
         (
             {"smt_rule": "most"},
@@ -160,3 +187,148 @@ def test_hash_ignores_the_iteration_order_of_frozensets():
     cycles_a = SmtCfg(cycles=frozenset(["W", "30M", "D"]))
     cycles_b = SmtCfg(cycles=frozenset(["D", "W", "30M"]))
     assert make(smt=cycles_a).settings_hash() == make(smt=cycles_b).settings_hash()
+
+
+def test_fill_settings_defaults():
+    s = make()
+
+    assert (s.fill, s.latency_s, s.max_wait_s, s.fill_window_s) == ("next_quote", 2, 90, 10)
+
+
+@pytest.mark.parametrize(
+    "overrides",
+    [
+        {"fill": "mid"},
+        {"latency_s": -1},
+        {"max_wait_s": 0},
+        {"fill_window_s": 0},
+    ],
+)
+def test_settings_reject_bad_fill_values(overrides):
+    with pytest.raises(ValueError):
+        make(**overrides)
+
+
+def test_fill_is_part_of_the_hash():
+    assert make(fill="trades").settings_hash() != make().settings_hash()
+
+
+def test_baseline_defaults():
+    s = make()
+
+    assert (s.baseline, s.baseline_n) == ("momentum", 1)
+
+
+@pytest.mark.parametrize("kind", BASELINES)
+def test_settings_accept_every_baseline(kind):
+    s = make(signal="baseline", baseline=kind, baseline_n=3)
+
+    assert (s.signal, s.baseline, s.baseline_n) == ("baseline", kind, 3)
+
+
+@pytest.mark.parametrize(
+    ("overrides", "message"),
+    [
+        ({"baseline": "Up"}, "unknown baseline 'Up'"),
+        ({"baseline_n": 0}, "baseline_n must be at least 1, got 0"),
+        ({"signal": "baseline", "mode": "intrabar"}, "after close only"),
+    ],
+)
+def test_settings_reject_bad_baseline_values(overrides, message):
+    with pytest.raises(ValueError, match=re.escape(message)):
+        make(**overrides)
+
+
+def test_intrabar_is_fine_for_the_other_signals_with_a_baseline_chosen():
+    assert make(signal="mid", mode="intrabar", baseline="up").mode == "intrabar"
+
+
+def _round_trip(s):
+    return settings_from_dict(json.loads(s.canonical_json()))
+
+
+@pytest.mark.parametrize(
+    "s",
+    [
+        make(),
+        make(signal="baseline", baseline="drift", baseline_n=3),
+        make(fill="trades", latency_s=5, fill_window_s=20, max_wait_s=30),
+        make(trend_filter="against", vol_filter="mid", min_strength=0.25, first_touch_only=True),
+        make(
+            signal="smt",
+            smt=SmtCfg(cycles=frozenset({"30M"}), state="new", min_corr=2, tol_pct=0.1),
+            smt_tfs=("5m", "15m"),
+            smt_rule="all",
+        ),
+        make(
+            mode="intrabar",
+            max_minute=3,
+            tfs=("1m", "5m"),
+            mid=MidReactionCfg(kinds=frozenset({"EQ"}), touch="band"),
+            sessions=frozenset({"london"}),
+            hours=frozenset({1, 2}),
+            weekdays=frozenset({0, 4}),
+            po3=4,
+        ),
+    ],
+)
+def test_settings_from_dict_round_trips(s):
+    assert _round_trip(s) == s
+
+
+def test_settings_from_dict_rejects_unknown_keys():
+    d = json.loads(make().canonical_json())
+    d["bogus"] = 1
+
+    with pytest.raises(ValueError, match="bogus"):
+        settings_from_dict(d)
+
+
+def test_settings_from_dict_rejects_unknown_nested_keys():
+    d = json.loads(make().canonical_json())
+    d["smt"]["bogus"] = 1
+
+    with pytest.raises(ValueError, match="bogus"):
+        settings_from_dict(d)
+
+
+def test_settings_from_dict_takes_defaults_for_missing_keys():
+    s = settings_from_dict({"asset": "btc", "duration": "5m", "start_ts": START, "end_ts": END})
+
+    assert s == make()
+
+
+def test_settings_from_dict_rejects_unknown_mid_keys():
+    d = json.loads(make().canonical_json())
+    d["mid"]["bogus"] = 1
+
+    with pytest.raises(ValueError, match="bogus"):
+        settings_from_dict(d)
+
+
+def test_settings_from_dict_still_validates_values():
+    with pytest.raises(ValueError, match="fill"):
+        settings_from_dict({"asset": "btc", "duration": "5m", "start_ts": START, "end_ts": END, "fill": "bogus"})
+
+
+@pytest.mark.parametrize(
+    ("overrides", "message"),
+    [
+        ({"trend_filter": "up"}, "unknown trend_filter 'up'"),
+        ({"trend_filter": "With"}, "unknown trend_filter 'With'"),
+        ({"vol_filter": "extreme"}, "unknown vol_filter 'extreme'"),
+        ({"vol_filter": "unknown"}, "unknown vol_filter 'unknown'"),
+        ({"min_strength": -0.1}, "min_strength must be at least 0, got -0.1"),
+    ],
+)
+def test_settings_reject_bad_gate_values(overrides, message):
+    with pytest.raises(ValueError, match=message):
+        make(**overrides)
+
+
+@pytest.mark.parametrize("trend_filter", TREND_FILTERS)
+@pytest.mark.parametrize("vol_filter", VOL_FILTERS)
+def test_settings_accept_every_gate_value(trend_filter, vol_filter):
+    s = make(trend_filter=trend_filter, vol_filter=vol_filter, min_strength=0.0)
+
+    assert (s.trend_filter, s.vol_filter) == (trend_filter, vol_filter)

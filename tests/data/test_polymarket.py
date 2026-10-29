@@ -8,6 +8,7 @@ import pytest
 import requests
 
 from po3bt.data.polymarket import (
+    DATA_API_URL,
     FetchError,
     MalformedEvent,
     Market,
@@ -133,9 +134,21 @@ def test_slug_for_1h_afternoon_uses_12_hour_clock():
     assert slug_for("btc", "1h", 1792616400) == "bitcoin-up-or-down-october-21-2026-5pm-et"
 
 
+def test_slug_for_xrp_5m():
+    assert slug_for("xrp", "5m", 1793145300) == "xrp-updown-5m-1793145300"
+
+
+def test_slug_for_doge_1h_uses_the_dogecoin_long_name():
+    assert slug_for("doge", "1h", 1793142000) == "dogecoin-up-or-down-october-27-2026-7pm-et"
+
+
+def test_slug_for_xrp_1h_uses_the_xrp_long_name():
+    assert slug_for("xrp", "1h", 1793142000) == "xrp-up-or-down-october-27-2026-7pm-et"
+
+
 def test_slug_for_unknown_asset_raises():
     with pytest.raises(ValueError):
-        slug_for("doge", "5m", 1792575000)
+        slug_for("ada", "5m", 1792575000)
 
 
 @pytest.mark.parametrize("duration", ["1m", "4h", ""])
@@ -757,3 +770,74 @@ def test_threads_sharing_a_client_share_its_rate_limit():
 
     assert len(session.calls) == 20
     assert time.monotonic() - started >= 19 / 100 - 0.005  # only the first request is free
+
+
+# fetch_trades
+
+
+def trade(t, outcome="Up", side="BUY", price=0.5, size=10.0):
+    return {"timestamp": t, "outcome": outcome, "side": side, "price": price, "size": size}
+
+
+def test_fetch_trades_pages_until_older_than_since():
+    session = FakeSession(
+        FakeResponse(200, [trade(110, "Up"), trade(105, "Down")]),
+        FakeResponse(200, [trade(101, "Up"), trade(95, "Up")]),
+    )
+    client = make_client(session, FakeTime())
+
+    trades = client.fetch_trades("0xcond", 100, page_size=2)
+
+    assert trades == [
+        (101, 1, "BUY", 0.5, 10.0),
+        (105, 0, "BUY", 0.5, 10.0),
+        (110, 1, "BUY", 0.5, 10.0),
+    ]
+    assert len(session.calls) == 2
+    assert [call["params"]["offset"] for call in session.calls] == [0, 2]
+    assert all(call["params"]["takerOnly"] == "true" for call in session.calls)
+    assert session.calls[0]["params"]["market"] == "0xcond"
+    assert session.calls[0]["params"]["limit"] == 2
+    assert session.calls[0]["url"] == DATA_API_URL
+
+
+def test_fetch_trades_stops_on_a_short_or_empty_page():
+    short = FakeSession(FakeResponse(200, [trade(110), trade(105), trade(104)]))
+    empty = FakeSession(
+        FakeResponse(200, [trade(110), trade(105)]),
+        FakeResponse(200, []),
+    )
+
+    from_short = make_client(short, FakeTime()).fetch_trades("0xc", 0, page_size=5)
+    from_empty = make_client(empty, FakeTime()).fetch_trades("0xc", 0, page_size=2)
+
+    assert [row[0] for row in from_short] == [104, 105, 110]
+    assert len(short.calls) == 1
+    assert [row[0] for row in from_empty] == [105, 110]
+    assert len(empty.calls) == 2
+
+
+@pytest.mark.parametrize("bad", [trade(100, "Maybe"), {"timestamp": 100, "outcome": "Up"}])
+def test_fetch_trades_rejects_an_unknown_outcome(bad):
+    client = make_client(FakeSession(FakeResponse(200, [bad])), FakeTime())
+
+    with pytest.raises(PermanentFetchError):
+        client.fetch_trades("0xc", 0)
+
+
+def test_fetch_trades_rejects_a_non_list_body():
+    client = make_client(FakeSession(FakeResponse(200, {"error": "x"})), FakeTime())
+
+    with pytest.raises(PermanentFetchError):
+        client.fetch_trades("0xc", 0)
+
+
+def test_fetch_trades_deep_offset_refusal_is_permanent():
+    session = FakeSession(
+        FakeResponse(200, [trade(110), trade(105)]),
+        FakeResponse(400, {"error": "offset too deep"}),
+    )
+    client = make_client(session, FakeTime())
+
+    with pytest.raises(PermanentFetchError):
+        client.fetch_trades("0xc", 0, page_size=2)

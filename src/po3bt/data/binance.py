@@ -9,6 +9,8 @@ import numpy as np
 import pandas as pd
 import requests
 
+from po3bt.fsutil import atomic_write_via
+
 MONTHLY_URL = "https://data.binance.vision/data/spot/monthly/klines/{symbol}/1m/{symbol}-1m-{period}.zip"
 DAILY_URL = "https://data.binance.vision/data/spot/daily/klines/{symbol}/1m/{symbol}-1m-{period}.zip"
 REST_URL = "https://data-api.binance.vision/api/v3/klines"
@@ -19,6 +21,14 @@ CANDLE_MS = 60_000
 DAY_MS = 86_400_000
 
 PRICE_COLUMNS = ["open", "high", "low", "close", "volume"]
+# each asset's own Binance USDT pair; its correlates are in po3bt.indicator.smt.CORRELATES
+SYMBOLS = {
+    "btc": "BTCUSDT",
+    "eth": "ETHUSDT",
+    "sol": "SOLUSDT",
+    "xrp": "XRPUSDT",
+    "doge": "DOGEUSDT",
+}
 
 
 def _empty_frame() -> pd.DataFrame:
@@ -120,9 +130,13 @@ def _fetch_rest_day(symbol: str, day: date, now: datetime) -> pd.DataFrame:
 
 def _write_parquet(frame: pd.DataFrame, path: Path) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp_path = path.with_name(path.name + ".tmp")
-    frame.to_parquet(tmp_path, index=False)
-    tmp_path.replace(path)
+    try:
+        atomic_write_via(path, lambda temp: frame.to_parquet(temp, index=False))
+    except PermissionError:
+        # Windows: other processes kept the file open through every retry. A candle file is
+        # written whole and never changes, so one that exists holds the same data.
+        if not path.exists():
+            raise
 
 
 def _load_day(symbol: str, day: date, cache_dir: Path, now: datetime) -> pd.DataFrame:

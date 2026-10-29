@@ -64,6 +64,11 @@ def _reacts_from_below(o: float, h: float, c: float, band: Band, cfg: MidReactio
     return True
 
 
+def reaction_strength(c: float, band: Band) -> float:
+    """How far the close is past the band mid, in half-band widths (1.0 at the band edge)."""
+    return abs(c - band.mid) / (band.hi - band.mid)
+
+
 def mid_reaction(
     o: float, h: float, l: float, c: float, bands: list[Band], cfg: MidReactionCfg
 ) -> tuple[int, Band | None, str]:
@@ -135,6 +140,7 @@ def mid_reaction_series(
     directions = np.zeros(n, dtype="int64")
     kinds: list[str | None] = [None] * n
     mids = np.full(n, np.nan)
+    strengths = np.full(n, np.nan)
     reasons = ["none"] * n
     for i in range(1, n):
         direction, band, reason = mid_reaction_on_prior_grid(
@@ -145,6 +151,7 @@ def mid_reaction_series(
         if band is not None:
             kinds[i] = band.kind
             mids[i] = band.mid
+            strengths[i] = reaction_strength(closes[i], band)
 
     return pd.DataFrame(
         {
@@ -152,6 +159,7 @@ def mid_reaction_series(
             "dir": directions,
             "kind": pd.Series(kinds, dtype=object),
             "mid": mids,
+            "strength": strengths,
             "reason": reasons,
         }
     )

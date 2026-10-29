@@ -204,3 +204,14 @@ def test_default_path_is_runs_in_the_repository_outside_the_data_cache(monkeypat
     repo = Path(__file__).resolve().parents[2]
     assert path == repo / "runs" / "runs.jsonl"
     assert (repo / "pyproject.toml").exists()
+
+
+def test_append_stores_the_report_path_when_given(tmp_path):
+    path = tmp_path / "runs.jsonl"
+
+    runlog.append(path, make(), SPLIT, report_path="C:/my reports/a.md")
+    runlog.append(path, make(), SPLIT)
+
+    first, second = read_lines(path)
+    assert first["report"] == "C:/my reports/a.md"
+    assert "report" not in second

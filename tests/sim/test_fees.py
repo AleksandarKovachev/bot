@@ -1,6 +1,16 @@
 import pytest
 
-from po3bt.sim.fees import bet_result, break_even, entry_price, entry_quote, fee_per_share
+from po3bt.sim.fees import (
+    Fill,
+    bet_result,
+    break_even,
+    entry_price,
+    entry_quote,
+    fee_per_share,
+    last_quote_fill,
+    next_quote_fill,
+    trades_fill,
+)
 
 
 def test_fee_per_share_current_crypto_schedule():
@@ -192,3 +202,88 @@ def test_bet_result_loss_loses_stake_and_fees():
 def test_bet_result_no_fees_win_and_loss():
     assert bet_result(10, 0.25, 0.0, True) == pytest.approx(30.0)
     assert bet_result(10, 0.25, 0.0, False) == pytest.approx(-10.0)
+
+
+def test_next_quote_uses_the_earliest_point_from_decision_plus_latency():
+    points = [(100, 0.40), (130, 0.55), (125, 0.50), (121, 0.30)]  # unsorted; 121 < 120 + 2
+    assert next_quote_fill(points, 120, 1, 0.01) == Fill(price=pytest.approx(0.51), quote_ts=125)
+    assert next_quote_fill(points, 120, -1, 0.01) == Fill(price=pytest.approx(0.51), quote_ts=125)
+
+
+def test_next_quote_bounds_are_inclusive():
+    assert next_quote_fill([(122, 0.50)], 120, 1, 0.0).quote_ts == 122
+    assert next_quote_fill([(212, 0.50)], 120, 1, 0.0).quote_ts == 212  # 120 + 2 + 90
+    assert next_quote_fill([(213, 0.50)], 120, 1, 0.0) is None
+
+
+def test_next_quote_same_second_tie_takes_the_later_point():
+    assert next_quote_fill([(125, 0.50), (125, 0.60)], 120, 1, 0.01).price == pytest.approx(0.61)
+
+
+def test_next_quote_caps_and_rejects_non_positive_prices():
+    assert next_quote_fill([(125, 0.995)], 120, 1, 0.01).price == 0.99
+    assert next_quote_fill([(125, 1.0)], 120, -1, 0.0) is None
+
+
+def test_last_quote_is_entry_quote_with_its_time():
+    assert last_quote_fill([(90, 0.495), (150, 0.9)], 120, 1, 0.01) == Fill(pytest.approx(0.505), 90)
+
+
+TRADES = [
+    (1001, 1, "BUY", 0.40, 100),   # before decision + latency
+    (1003, 1, "BUY", 0.60, 10),    # $6.00
+    (1004, 0, "BUY", 0.45, 100),   # the other outcome
+    (1004, 1, "SELL", 0.58, 100),  # a sell
+    (1005, 1, "BUY", 0.62, 20),    # the rest, $4.00 of $12.40
+    (1013, 1, "BUY", 0.10, 1000),  # after the 10 s window
+]
+
+
+def test_trades_fill_walks_buys_of_the_bet_outcome_until_the_stake():
+    fill = trades_fill(TRADES, 1000, 1, 10.0)
+    assert fill.quote_ts == 1005
+    assert fill.price == pytest.approx(10 / (10 + 4 / 0.62))  # 0.6078...
+
+
+def test_trades_fill_down_reads_outcome_0_and_bounds_are_inclusive():
+    trades = [(1002, 0, "BUY", 0.30, 100), (1012, 0, "BUY", 0.90, 100)]
+    assert trades_fill(trades, 1000, -1, 10.0) == Fill(pytest.approx(0.30), 1002)
+    assert trades_fill([(1012, 0, "BUY", 0.40, 100)], 1000, -1, 10.0).quote_ts == 1012
+
+
+def test_trades_fill_without_enough_volume_is_none():
+    assert trades_fill([(1003, 1, "BUY", 0.5, 2)], 1000, 1, 10.0) is None
+
+
+def test_trades_fill_takes_same_second_trades_in_input_order():
+    first_cheap = [(1003, 1, "BUY", 0.40, 10), (1003, 1, "BUY", 0.80, 100)]  # $4 then $6 of $80
+    first_dear = list(reversed(first_cheap))  # $10 of the 0.80 buy alone
+
+    assert trades_fill(first_cheap, 1000, 1, 10.0).price == pytest.approx(10 / (10 + 6 / 0.80))
+    assert trades_fill(first_dear, 1000, 1, 10.0).price == pytest.approx(0.80)
+    # time still comes first: a later second never goes before an earlier one in the input
+    later_first = [(1004, 1, "BUY", 0.80, 100), (1003, 1, "BUY", 0.40, 10)]
+    assert trades_fill(later_first, 1000, 1, 10.0) == Fill(
+        pytest.approx(10 / (10 + 6 / 0.80)), 1004
+    )
+
+
+@pytest.mark.parametrize("direction", [0, 2, -2, "up"])
+def test_trades_fill_invalid_direction_raises(direction):
+    with pytest.raises(ValueError, match="direction"):
+        trades_fill(TRADES, 1000, direction, 10.0)
+    with pytest.raises(ValueError, match="direction"):
+        trades_fill([], 1000, direction, 10.0)
+
+
+@pytest.mark.parametrize(
+    "points",
+    [
+        [],
+        [(121, 0.50)],  # only after the decision
+        [(-1, 0.50)],  # older than max_age (121 s)
+        [(100, 1.0)],  # a Down price of 0
+    ],
+)
+def test_last_quote_fill_without_a_tradable_quote_is_none(points):
+    assert last_quote_fill(points, 120, -1, 0.0) is None

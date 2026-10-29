@@ -1,4 +1,4 @@
-"""A tiny deterministic cache for backtest tests: Binance 1m candles, four markets and their prices.
+"""A tiny deterministic cache for backtest tests: 1m candles, four markets, prices and trades.
 
 Every 5m bar is flat at 4150 except four crafted ones, each read by one market at its open.
 With po3=81 the grid is D=81 from dr_low=4131 (RHRL 4131, FCL 4158, EQ 4171.5, FCL 4185,
@@ -26,6 +26,13 @@ window [15:00, 15:30Z) the bar before the LOSS window takes the chart's previous
 ends and on chart (protected) after it. No other 30M SMT forms. The correlates are the same
 in the intrabar layout, where the bear SMT moves with the crafted bars to the LOSS window's
 own forming bar.
+
+The returned settings price with fill="last_quote" (the last quote at or before the
+decision), the pricing the tests' expected numbers were first written for; the quotes after
+each decision give fill="next_quote" numbers of its own (see _PRICE_POINTS). With
+trades=True the WIN, LOSS and NO_PRICE markets also get taker trades (_TRADES), timed from
+each decision, and are marked synced, so fill="trades" prices WIN and LOSS and finds too
+little volume on NO_PRICE.
 """
 
 import dataclasses
@@ -34,7 +41,15 @@ from pathlib import Path
 import pandas as pd
 
 from po3bt.data.polymarket import Market, slug_for
-from po3bt.data.store import markets_frame, prices_frame, save_markets, save_prices
+from po3bt.data.store import (
+    markets_frame,
+    prices_frame,
+    save_markets,
+    save_prices,
+    save_trade_slugs,
+    save_trades,
+    trades_frame,
+)
 from po3bt.indicator.smt import CORRELATES
 from po3bt.settings import BacktestSettings
 from po3bt.signals.mid_reaction import MidReactionCfg
@@ -123,21 +138,40 @@ def synthetic_market(start_ts: int, outcome: int) -> Market:
 
 
 def build_synthetic_cache(
-    cache_dir: Path, start_ts: int = START_TS, intrabar: bool = False, correlates: bool = False
+    cache_dir: Path,
+    start_ts: int = START_TS,
+    intrabar: bool = False,
+    correlates: bool = False,
+    trades: bool = False,
+    smt_minute_trades: bool = False,
 ) -> BacktestSettings:
     """Write the cache under cache_dir and return the settings that cover it.
 
-    With the defaults the backtest finds exactly two bets (a winning Up and a losing Down,
-    both at entry 0.505), one signal without a price in the last 120 s and one unresolved
-    market. start_ts must be a multiple of 5 minutes.
+    The settings price with fill="last_quote". With the defaults the backtest then finds
+    exactly two bets (a winning Up and a losing Down, both at entry 0.505 on quotes 30 s and
+    20 s before the decision, entry_delay_s -30 and -20), one signal without a price in the
+    last 120 s and one unresolved market. With fill="next_quote" it bets all three signals:
+    WIN Up, NO_PRICE Up and LOSS Down at 0.91, 0.51 and 0.91, on the points 30 s, 10 s and
+    20 s after the decision. start_ts must be a multiple of 5 minutes.
 
     intrabar=True writes the intrabar layout instead and returns intrabar settings. The
     backtest then bets the same two windows at minute 2: the Up at 0.56 on a 30 s old quote
-    and the Down at 0.61 on a 100 s old one.
+    and the Down at 0.61 on a 100 s old one. With fill="next_quote" the Up fills at 0.91 on
+    the point 30 s after the decision and the Down at 0.91 on the one 10 s after it, and
+    NO_PRICE is bet too, Up at 0.51 on its point 10 s after the decision.
 
     correlates=True also writes the correlates' candles, and the returned settings read only
     the 30M SMT cycle (SMT_CYCLES). Their signal is still "mid"; with signal "smt" the
     backtest bets Down on the LOSS window only, at entry 0.505, on the line SMT_LINE.
+
+    trades=True also writes the trades of _TRADES and marks WIN, LOSS and NO_PRICE synced.
+    With fill="trades" (and the default 2 s latency, 10 s window and $10 stake) WIN fills at
+    10 / (10 + 4 / 0.62) on the trade 5 s after its decision and LOSS at 0.30 on the one 4 s
+    after it, while NO_PRICE's $2 of Up buys fall short of the stake: no_fill.
+
+    smt_minute_trades=True (with trades and intrabar) adds a Down buy at 0.30 to the LOSS
+    window 4 s after the end of minute 1, where the intrabar SMT decides, so that
+    fill="trades" fills the smt bet too. The other trades are unchanged.
     """
     if start_ts % BAR_S:
         raise ValueError(f"start_ts must be a multiple of {BAR_S}, got {start_ts}")
@@ -163,6 +197,15 @@ def build_synthetic_cache(
     save_markets(cache_dir, ASSET, DURATION, markets_frame(markets))
     price_points = _INTRABAR_PRICE_POINTS if intrabar else _PRICE_POINTS
     save_prices(cache_dir, ASSET, DURATION, prices_frame(_price_rows(start_ts, price_points)))
+    if trades:
+        decision_s = SIGNAL_MINUTE * MINUTE_S if intrabar else 0
+        rows = _trade_rows(start_ts, decision_s)
+        if smt_minute_trades and intrabar:
+            slug = slug_for(ASSET, DURATION, start_ts + LOSS_OFFSET)
+            rows.append((slug, start_ts + LOSS_OFFSET + MINUTE_S + 4, 0, "BUY", 0.30, 100.0))
+        save_trades(cache_dir, ASSET, DURATION, trades_frame(rows))
+        synced = {slug_for(ASSET, DURATION, start_ts + offset) for offset, _ in _TRADES}
+        save_trade_slugs(cache_dir, ASSET, DURATION, synced)
 
     settings = BacktestSettings(
         asset=ASSET,
@@ -172,6 +215,7 @@ def build_synthetic_cache(
         tfs=("5m",),
         mid=MidReactionCfg(),
         po3=81,
+        fill="last_quote",
     )
     if correlates:
         settings = dataclasses.replace(settings, smt=SmtCfg(cycles=SMT_CYCLES))
@@ -200,27 +244,57 @@ def _correlate_frame(start_ts: int, level: float, bump: float) -> pd.DataFrame:
     return pd.DataFrame(rows, columns=["ts", "open", "high", "low", "close", "volume"])
 
 
-# Up prices around each open, as (seconds from the open, p_up); points after the open must
-# never be used.
+# Up prices around each open, as (seconds from the open, p_up). fill="last_quote" never uses
+# the points after the open, and fill="next_quote" uses only those.
 _PRICE_POINTS = (
-    # the point 30 s before the open is used: Up at 0.495 + 0.01 premium = 0.505
+    # last_quote uses the point 30 s before the open: Up at 0.495 + 0.01 premium = 0.505;
+    # next_quote the one 30 s after it: Up at 0.90 + 0.01 = 0.91
     (WIN_OFFSET, [(-90, 0.45), (-30, 0.495), (30, 0.90)]),
-    # Down at 1 - 0.505 + 0.01 premium = 0.505
+    # last_quote: the point 20 s before the open, Down at 1 - 0.505 + 0.01 = 0.505;
+    # next_quote: the one 20 s after it, Down at 1 - 0.10 + 0.01 = 0.91
     (LOSS_OFFSET, [(-20, 0.505), (20, 0.10)]),
-    # the only point before the open is older than the 120 s staleness limit
+    # the only point before the open is older than the 120 s staleness limit; next_quote
+    # buys Up at 0.50 + 0.01 = 0.51 on the point 10 s after the open
     (NO_PRICE_OFFSET, [(-200, 0.50), (10, 0.50)]),
     (UNRESOLVED_OFFSET, [(-20, 0.50)]),
 )
-# The same windows decided at the end of minute 2 (120 s after the open); points after it
-# must never be used.
+# The same windows decided at the end of minute 2 (120 s after the open), with the same use
+# of the points before and after it.
 _INTRABAR_PRICE_POINTS = (
-    # the point 30 s before the decision is used: Up at 0.55 + 0.01 premium = 0.56
+    # last_quote uses the point 30 s before the decision: Up at 0.55 + 0.01 premium = 0.56;
+    # next_quote the one 30 s after it: Up at 0.90 + 0.01 = 0.91
     (WIN_OFFSET, [(-30, 0.495), (90, 0.55), (150, 0.90)]),
-    # the point 100 s before the decision is used: Down at 1 - 0.40 + 0.01 premium = 0.61
+    # last_quote: the point 100 s before the decision, Down at 1 - 0.40 + 0.01 = 0.61;
+    # next_quote: the one 10 s after it, Down at 1 - 0.10 + 0.01 = 0.91
     (LOSS_OFFSET, [(-20, 0.505), (20, 0.40), (130, 0.10)]),
-    # the last point before the decision is 130 s old, over the 120 s staleness limit
+    # the last point before the decision is 130 s old, over the 120 s staleness limit;
+    # next_quote buys Up at 0.50 + 0.01 = 0.51 on the one 10 s after it
     (NO_PRICE_OFFSET, [(-10, 0.50), (130, 0.50)]),
     (UNRESOLVED_OFFSET, [(60, 0.50)]),
+)
+# Taker trades as (seconds from the decision, outcome 1 Up / 0 Down, side, price, size), the
+# decision being the open after close and the end of minute 2 intrabar. With the default 2 s
+# latency and 10 s window, fill="trades" walks the buys of the bet's outcome from +2 s to
+# +12 s until the $10 stake is spent.
+_TRADES = (
+    # WIN bets Up: 10 shares at 0.60 ($6), then $4 of the 0.62 ones, 4 / 0.62 shares; the buy
+    # at +1 s comes before the latency, the one at -5 s before the decision, and the Down buy
+    # and the Up sell are not the bet's
+    (
+        WIN_OFFSET,
+        [
+            (1, 1, "BUY", 0.40, 100.0),
+            (3, 1, "BUY", 0.60, 10.0),
+            (4, 0, "BUY", 0.45, 100.0),
+            (4, 1, "SELL", 0.58, 100.0),
+            (5, 1, "BUY", 0.62, 20.0),
+            (-5, 1, "BUY", 0.10, 1000.0),
+        ],
+    ),
+    # LOSS bets Down: $30 of Down buys at 0.30 cover the stake at once
+    (LOSS_OFFSET, [(4, 0, "BUY", 0.30, 100.0)]),
+    # NO_PRICE bets Up: $2 of Up buys, too little for the stake
+    (NO_PRICE_OFFSET, [(3, 1, "BUY", 0.50, 4.0), (3, 0, "BUY", 0.50, 4.0)]),
 )
 
 
@@ -232,4 +306,16 @@ def _price_rows(
         t0 = start_ts + offset
         slug = slug_for(ASSET, DURATION, t0)
         rows.extend((slug, t0 + delta, p_up) for delta, p_up in points)
+    return rows
+
+
+def _trade_rows(
+    start_ts: int, decision_s: int
+) -> list[tuple[str, int, int, str, float, float]]:
+    # each window's trades, timed from its decision decision_s after the open
+    rows = []
+    for offset, trades in _TRADES:
+        t0 = start_ts + offset
+        slug = slug_for(ASSET, DURATION, t0)
+        rows.extend((slug, t0 + decision_s + delta, *trade) for delta, *trade in trades)
     return rows

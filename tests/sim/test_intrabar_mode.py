@@ -36,6 +36,9 @@ from po3bt.data.store import (
     prices_frame,
     save_markets,
     save_prices,
+    save_trade_slugs,
+    save_trades,
+    trades_frame,
 )
 from po3bt.indicator.smt import SmtLine
 from po3bt.settings import BacktestSettings
@@ -74,19 +77,20 @@ WALK_SMT = SmtCfg(cycles=frozenset({"30M"}))
 
 COUNT_KEYS = {
     "expected", "missing", "windows", "signals", "bets", "no_signal", "conflict", "no_data",
-    "no_price", "above_cap", "unresolved", "fee_unknown", "filtered", "overlap",
+    "no_price", "no_fill", "no_trades", "above_cap", "unresolved", "fee_unknown", "filtered",
+    "gated", "overlap",
 }  # fmt: skip
 # every stored window lands in exactly one of these; overlap counts bets, so it is not one
 OUTCOMES = (
-    "unresolved", "fee_unknown", "no_signal", "conflict", "no_data", "filtered", "no_price",
-    "above_cap", "bets",
+    "unresolved", "fee_unknown", "no_signal", "conflict", "no_data", "filtered", "gated", "no_price",
+    "no_fill", "no_trades", "above_cap", "bets",
 )  # fmt: skip
 WINDOWS_IN_AN_HOUR = 12
 WALK_START_TS = MONTH_START_TS + 4 * 86400  # keeps a 15m warm-up (300 bars, 75 h) in the month
 WALK_END_TS = WALK_START_TS + 86400
 DECISION_FIELDS = [
     "slug", "start_ts", "decision_ts", "minute", "dir", "tfs", "kind", "mid", "entry",
-    "entry_age_s",
+    "entry_delay_s", "quote_ts",
 ]  # fmt: skip
 
 
@@ -234,7 +238,13 @@ def chosen_bets(bets, largest_tf):
 def assert_partition(counts):
     assert sum(counts[outcome] for outcome in OUTCOMES) == counts["windows"]
     assert counts["signals"] == (
-        counts["bets"] + counts["filtered"] + counts["no_price"] + counts["above_cap"]
+        counts["bets"]
+        + counts["filtered"]
+        + counts["gated"]
+        + counts["no_price"]
+        + counts["no_fill"]
+        + counts["no_trades"]
+        + counts["above_cap"]
     )
 
 
@@ -286,6 +296,8 @@ def random_walk_cache(cache_dir, seed=3, correlates=False):
 
 
 def walk_settings(cache_dir, correlates=False, **overrides):
+    # priced by the last quote before the decision, so a decision and its entry read nothing
+    # from the decision on, as the lookahead tests here check
     random_walk_cache(cache_dir, correlates=correlates)
     return BacktestSettings(
         asset=ASSET,
@@ -293,7 +305,7 @@ def walk_settings(cache_dir, correlates=False, **overrides):
         start_ts=WALK_START_TS,
         end_ts=WALK_END_TS,
         mode="intrabar",
-        **overrides,
+        **{"fill": "last_quote", **overrides},
     )
 
 
@@ -412,7 +424,7 @@ def test_intrabar_bets_this_window_at_minute_k(tmp_path, settings):
     assert (win["decision_ts"], win["minute"]) == (WIN_DECISION_TS, SIGNAL_MINUTE)
     assert (win["dir"], win["tfs"], win["kind"], win["mid"]) == (1, "5m", "RHRL", 4131.0)
     assert win["entry"] == pytest.approx(WIN_ENTRY)  # the 0.90 quote after minute 2 is ignored
-    assert win["entry_age_s"] == 30
+    assert (win["entry_delay_s"], win["quote_ts"]) == (-30, WIN_DECISION_TS - 30)
     assert win["fee_ps"] == pytest.approx(fee_of(WIN_ENTRY))
     assert (win["outcome"], win["won"]) == (1, True)
     assert win["pnl"] == pytest.approx(bet_result(10, WIN_ENTRY, fee_of(WIN_ENTRY), True))
@@ -421,9 +433,123 @@ def test_intrabar_bets_this_window_at_minute_k(tmp_path, settings):
     )  # fmt: skip
     assert (loss["dir"], loss["tfs"], loss["kind"], loss["mid"]) == (-1, "5m", "RHRL", 4212.0)
     assert loss["entry"] == pytest.approx(LOSS_ENTRY)  # a quote over 60 s old is still used
-    assert loss["entry_age_s"] == 100
+    assert loss["entry_delay_s"] == -100
     assert (loss["outcome"], loss["won"]) == (1, False)
     assert loss["pnl"] == pytest.approx(bet_result(10, LOSS_ENTRY, fee_of(LOSS_ENTRY), False))
+
+
+def test_intrabar_next_quote_waits_for_the_point_after_the_minute(tmp_path, settings):
+    s = dataclasses.replace(settings, fill="next_quote")
+
+    result = run_backtest(s, tmp_path)
+
+    bets = result.bets.set_index("start_ts")
+    win, loss = bets.loc[WIN_T0], bets.loc[LOSS_T0]
+    # not the 0.55 and 0.40 quotes before minute 2 ends, but the first ones 2 s or more after
+    assert (win["decision_ts"], win["minute"]) == (WIN_DECISION_TS, SIGNAL_MINUTE)
+    assert win["entry"] == pytest.approx(0.91)  # Up at 0.90 + 0.01, on the +150 s point
+    assert (win["entry_delay_s"], win["quote_ts"]) == (30, WIN_T0 + 150)
+    assert loss["entry"] == pytest.approx(0.91)  # Down at 1 - 0.10 + 0.01, on the +130 s point
+    assert (loss["entry_delay_s"], loss["quote_ts"]) == (10, LOSS_T0 + 130)
+    assert win["fee_ps"] == pytest.approx(fee_of(0.91))
+    assert set(bets["fill"]) == {"next_quote"}
+    assert_partition(result.counts)
+
+
+def test_intrabar_trades_fill_walks_the_buys_after_the_minute(tmp_path):
+    s = dataclasses.replace(
+        build_synthetic_cache(tmp_path, intrabar=True, trades=True), fill="trades"
+    )
+
+    result = run_backtest(s, tmp_path)
+
+    win, loss = result.bets.to_dict("records")
+    assert win["start_ts"] == WIN_T0
+    assert win["entry"] == pytest.approx(10 / (10 + 4 / 0.62))
+    assert (win["entry_delay_s"], win["quote_ts"]) == (5, WIN_DECISION_TS + 5)
+    assert loss["start_ts"] == LOSS_T0
+    assert loss["entry"] == pytest.approx(0.30)
+    assert (loss["entry_delay_s"], loss["minute"]) == (4, SIGNAL_MINUTE)
+    assert result.counts == counts_of(windows=4, signals=3, bets=2, no_fill=1, unresolved=1)
+
+
+LATE_MINUTE = 4  # the last decision minute of a 5m window, 60 s before it ends
+
+
+class LateSource:
+    # reads Up at minute 4 of every window and nothing before it
+    tf = "5m"
+
+    def at(self, decision_ts):
+        direction = 1 if decision_ts % BAR_S == 60 * LATE_MINUTE else 0
+        return TfReading(direction, {"kind": "RHRL", "mid": 4131.0, "strength": 1.0})
+
+
+def decide_late(monkeypatch, settings, **overrides):
+    # every resolved window of the fixture is bet Up at t0 + 240
+    monkeypatch.setattr(backtest, "mid_reaction_sources", lambda s, candles: [LateSource()])
+    return dataclasses.replace(settings, max_minute=LATE_MINUTE, **overrides)
+
+
+# WIN's only quote: decided at t0 + 240, next_quote waits until t0 + 332, past the end at
+# t0 + 300, where the price has all but settled
+@pytest.mark.parametrize(
+    ("quote_offset", "filled"),
+    [(BAR_S - 1, True), (BAR_S, False), (BAR_S + 30, False)],
+    ids=["a_second_before_the_end", "at_the_end", "after_the_end"],
+)
+def test_intrabar_next_quote_never_fills_at_or_after_the_window_end(
+    tmp_path, settings, monkeypatch, quote_offset, filled
+):
+    s = decide_late(monkeypatch, settings, fill="next_quote")
+    quote = (slug_for(ASSET, DURATION, WIN_T0), WIN_T0 + quote_offset, 0.50)
+    save_prices(tmp_path, ASSET, DURATION, prices_frame([quote]))  # NO_PRICE and LOSS have none
+
+    result = run_backtest(s, tmp_path)
+
+    if filled:
+        bet = result.bets.iloc[0]
+        assert list(result.bets["start_ts"]) == [WIN_T0]
+        assert (bet["decision_ts"], bet["minute"]) == (WIN_T0 + 240, LATE_MINUTE)
+        assert (bet["entry"], bet["quote_ts"]) == (pytest.approx(0.51), WIN_T0 + quote_offset)
+    else:
+        assert result.bets.empty
+    assert result.counts == counts_of(
+        windows=4, signals=3, bets=int(filled), no_price=3 - int(filled), unresolved=1
+    )
+
+
+# WIN's Up buys, as (seconds from the open, price, size), with a 60 s window from t0 + 242
+@pytest.mark.parametrize(
+    ("trades", "fill"),
+    [
+        ([(250, 0.60, 10.0), (299, 0.62, 20.0)], (10 / (10 + 4 / 0.62), 299)),
+        ([(250, 0.60, 10.0), (300, 0.62, 20.0)], None),  # the stake needs the trade at the end
+        ([(250, 0.60, 100.0), (300, 0.62, 20.0)], (0.60, 250)),  # the one at the end is not
+    ],
+    ids=["completes_before_the_end", "needs_a_trade_at_the_end", "done_before_the_end"],
+)
+def test_intrabar_trades_fill_needing_a_trade_at_or_after_the_window_end_is_no_fill(
+    tmp_path, settings, monkeypatch, trades, fill
+):
+    s = decide_late(monkeypatch, settings, fill="trades", fill_window_s=60)
+    slug = slug_for(ASSET, DURATION, WIN_T0)
+    rows = [(slug, WIN_T0 + offset, 1, "BUY", price, size) for offset, price, size in trades]
+    save_trades(tmp_path, ASSET, DURATION, trades_frame(rows))
+    save_trade_slugs(tmp_path, ASSET, DURATION, {slug})  # NO_PRICE and LOSS are not synced
+
+    result = run_backtest(s, tmp_path)
+
+    if fill is None:
+        assert result.bets.empty
+    else:
+        bet = result.bets.iloc[0]
+        assert list(result.bets["start_ts"]) == [WIN_T0]
+        assert (bet["entry"], bet["quote_ts"]) == (pytest.approx(fill[0]), WIN_T0 + fill[1])
+    filled = fill is not None
+    assert result.counts == counts_of(
+        windows=4, signals=3, bets=int(filled), no_fill=1 - int(filled), no_trades=2, unresolved=1
+    )
 
 
 def test_intrabar_bets_have_the_mode_1_columns_and_dtypes(tmp_path, settings):
@@ -461,7 +587,7 @@ def test_intrabar_two_timeframes_firing_together_join_in_length_order(tmp_path, 
 class FiringSource:
     def __init__(self, tf, kind, mid):
         self.tf = tf
-        self._reading = TfReading(1, {"kind": kind, "mid": mid})
+        self._reading = TfReading(1, {"kind": kind, "mid": mid, "strength": 1.0})
 
     def at(self, decision_ts):
         return self._reading
@@ -576,7 +702,7 @@ def write_gap_window(cache_dir, t0):
 @pytest.mark.parametrize(
     ("rule", "expected"),
     [
-        ("any", IntrabarDecision(GAP_MINUTE, 1, ["5m"], {"5m": TfReading(1, {"kind": "RHRL", "mid": 4131.0})}, "signal")),
+        ("any", IntrabarDecision(GAP_MINUTE, 1, ["5m"], {"5m": TfReading(1, {"kind": "RHRL", "mid": 4131.0, "strength": pytest.approx(19 / 9)})}, "signal")),
         ("all", IntrabarDecision(0, 0, [], {}, "conflict")),
     ],
 )  # fmt: skip
@@ -591,7 +717,7 @@ def test_intrabar_minute_missing_from_1m_lets_5m_decide_alone(tmp_path, settings
     result = run_backtest(s, tmp_path)
 
     assert at_gap == [
-        None, TfReading(1, {"kind": "RHRL", "mid": 4131.0})
+        None, TfReading(1, {"kind": "RHRL", "mid": 4131.0, "strength": pytest.approx(19 / 9)})
     ]  # fmt: skip
     assert decision == expected
     assert_partition(result.counts)
@@ -599,7 +725,7 @@ def test_intrabar_minute_missing_from_1m_lets_5m_decide_alone(tmp_path, settings
         win = result.bets.iloc[0]
         assert (win["start_ts"], win["decision_ts"]) == (WIN_T0, WIN_T0 + 60 * GAP_MINUTE)
         assert (win["minute"], win["dir"], win["tfs"]) == (GAP_MINUTE, 1, "5m")
-        assert (win["entry"], win["entry_age_s"]) == (pytest.approx(0.91), 30)  # the 0.90 quote
+        assert (win["entry"], win["entry_delay_s"]) == (pytest.approx(0.91), -30)  # the 0.90
         assert result.counts == counts_of(windows=4, signals=3, bets=2, no_price=1, unresolved=1)
     else:
         assert WIN_T0 not in set(result.bets["start_ts"])
@@ -854,7 +980,7 @@ def test_smt_intrabar_bets_at_the_first_minute_the_smt_forms(tmp_path, smt_setti
     assert (bet["smt_x1"], bet["smt_y1"], bet["smt_x2"], bet["smt_y2"]) == SMT_LINE_MINUTE_1
     assert not bet["overlap"]
     assert bet["entry"] == pytest.approx(LOSS_ENTRY)  # 1 - the 0.40 quote 40 s before + 0.01
-    assert bet["entry_age_s"] == 40
+    assert bet["entry_delay_s"] == -40
 
 
 def test_smt_intrabar_bets_have_the_mode_1_columns_and_dtypes(tmp_path, smt_settings):
@@ -926,7 +1052,7 @@ def test_confluence_intrabar_bets_where_a_and_b_agree_at_the_same_minute(tmp_pat
     assert (bet["kind"], bet["mid"]) == ("RHRL", 4212.0)
     assert bet["cycles"] == "30M"
     assert (bet["smt_x1"], bet["smt_y1"], bet["smt_x2"], bet["smt_y2"]) == SMT_LINE_MINUTE_2
-    assert (bet["entry"], bet["entry_age_s"]) == (pytest.approx(LOSS_ENTRY), 100)
+    assert (bet["entry"], bet["entry_delay_s"]) == (pytest.approx(LOSS_ENTRY), -100)
 
 
 def test_confluence_intrabar_counts_a_against_b_as_conflict(tmp_path, smt_settings):

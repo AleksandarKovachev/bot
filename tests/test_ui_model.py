@@ -2,6 +2,7 @@ import io
 import math
 from dataclasses import replace
 
+import numpy as np
 import pandas as pd
 import pytest
 from fixtures.synthetic_cache import (
@@ -14,34 +15,44 @@ from fixtures.synthetic_cache import (
 )
 
 from po3bt.data.binance import load_1m
-from po3bt.settings import MODES, SIGNALS, BacktestSettings
+from po3bt.jobs import JobState
+from po3bt.settings import BASELINES, FILLS, MODES, SIGNALS, BacktestSettings
 from po3bt.signals.combine import RULES
 from po3bt.signals.mid_reaction import BAND_KINDS, CLOSE_RULES, DIRECTIONS, TOUCHES
 from po3bt.signals.smt_signal import SMT_STATES, SmtCfg
 from po3bt.sim.backtest import COUNT_KEYS, SYMBOLS, run_backtest
+from po3bt.stats.diagnostics import condition_table
 from po3bt.stats.metrics import BREAKDOWN_BY, breakdown, split_summary, summary
 from po3bt.ui_model import (
-    APPROX_WARN_ABOVE,
     ASSETS,
+    accuracy_tiles,
+    conditions_view,
+    horizon_view,
+    in_sample_bets,
+    BASELINE_LABELS,
     BREAKDOWN_TABS,
     CLOSE_RULE_OPTIONS,
     DIRECTION_OPTIONS,
+    FILL_LABELS,
     INDEPENDENT_HEADING,
     KIND_OPTIONS,
     MODE_LABELS,
+    OUTCOME_LABELS,
     RULE_LABELS,
     SIGNAL_LABELS,
     SMT_STATE_LABELS,
     TOUCH_OPTIONS,
-    approximation_note,
     available_tfs,
     breakdown_view,
     conflict_note,
     coverage,
+    coverage_block_message,
+    coverage_view,
     describe_settings,
     drilldown_timeframes,
     empty_breakdown_note,
     equity_figure,
+    fill_note,
     fmt_money,
     fmt_p,
     fmt_pct,
@@ -49,12 +60,14 @@ from po3bt.ui_model import (
     holdout_from,
     independent_split,
     independent_tiles,
+    job_fraction,
+    job_line,
+    ordered_jobs,
     ordered_trades,
     overlap_note,
     proxy_view,
     skip_table,
     smt_cycles_note,
-    stale_quote_share,
     summary_note,
     summary_tiles,
     trade_figure,
@@ -127,7 +140,7 @@ def test_summary_tiles_lists_the_seven_tiles_of_a_summary(synthetic):
     tiles = summary_tiles(summary(result.bets))
 
     assert [label for label, _ in tiles] == [
-        "n", "win rate", "break-even", "p-value", "PnL", "ROI", "max DD"
+        "n", "win rate", "break-even", "p-value", "p (day bootstrap)", "PnL", "ROI", "max DD"
     ]  # fmt: skip
     assert dict(tiles)["n"] == "2"
     assert dict(tiles)["win rate"] == "50.0%"
@@ -138,7 +151,9 @@ def test_summary_tiles_of_no_bets_are_nan_safe(synthetic):
 
     tiles = summary_tiles(summary(result.bets.iloc[0:0]))
 
-    assert [value for _, value in tiles] == ["0", "n/a", "n/a", "n/a", "$0.00", "n/a", "$0.00"]
+    assert [value for _, value in tiles] == [
+        "0", "n/a", "n/a", "n/a", "n/a", "$0.00", "n/a", "$0.00"
+    ]  # fmt: skip
 
 
 def test_summary_note_describes_the_sample_or_says_there_is_none(synthetic):
@@ -153,6 +168,28 @@ def test_summary_note_describes_the_sample_or_says_there_is_none(synthetic):
     assert without == "No bets in this period."
 
 
+# --- coverage -----------------------------------------------------------------------------
+
+
+def test_coverage_view_renames_the_columns_and_scales_the_share_to_percent():
+    months = pd.DataFrame(
+        {
+            "month": ["2025-01", "2025-02"],
+            "expected": [288, 100],
+            "stored": [144, 100],
+            "share": [0.5, 1.0],
+        }
+    )
+
+    view = coverage_view(months)
+
+    assert list(view.columns) == ["Month", "Expected", "Stored", "Share (%)"]
+    assert view["Month"].tolist() == ["2025-01", "2025-02"]
+    assert view["Expected"].tolist() == [288, 100]
+    assert view["Stored"].tolist() == [144, 100]
+    assert view["Share (%)"].tolist() == [50.0, 100.0]
+
+
 # --- settings and ranges ------------------------------------------------------------------
 
 
@@ -164,6 +201,7 @@ def test_form_options_are_exactly_what_the_engine_accepts():
     assert set(RULE_LABELS) == RULES
     assert set(MODE_LABELS) == set(MODES)
     assert set(SIGNAL_LABELS) == set(SIGNALS)
+    assert set(BASELINE_LABELS) == set(BASELINES)
     assert set(SMT_STATE_LABELS) == set(SMT_STATES)
     assert set(ASSETS) == set(SYMBOLS)
     assert {by for by, _ in BREAKDOWN_TABS} == BREAKDOWN_BY
@@ -189,6 +227,18 @@ def test_holdout_from_splits_the_bets_the_way_the_engine_did(
 
     assert boundary - wide.start_ts == pytest.approx(seconds_in)
     assert list(bets["holdout"]) == list(bets["start_ts"] >= boundary) == [False, True]
+
+
+def test_describe_settings_names_the_wait_and_window_only_off_their_defaults(synthetic):
+    settings, _, _ = synthetic
+
+    plain = describe_settings(replace(settings, fill="next_quote"))
+    waited = describe_settings(replace(settings, fill="next_quote", max_wait_s=30))
+    windowed = describe_settings(replace(settings, fill="trades", fill_window_s=5))
+
+    assert "max wait" not in plain and "fill window" not in plain
+    assert "fill: next quote, latency 2 s, max wait 30 s" in waited
+    assert "fill: real trades, latency 2 s, fill window 5 s" in windowed
 
 
 def test_describe_settings_names_the_market_range_and_signal(synthetic):
@@ -271,6 +321,30 @@ def test_describe_settings_mentions_signal(synthetic):
     assert "same window" not in intrabar
     assert "SMT cycles 30M+W" in intrabar_smt
     assert "same minute" not in intrabar_smt
+
+
+@pytest.mark.parametrize(
+    "kind, n, expected",
+    [
+        ("momentum", 2, "Baseline: Momentum (n=2)"),
+        ("mean_reversion", 3, "Baseline: Mean reversion (n=3)"),
+        ("up", 1, "Baseline: Always Up"),
+        ("down", 1, "Baseline: Always Down"),
+        ("drift", 1, "Baseline: Pre-start drift"),
+    ],
+)
+def test_describe_settings_names_the_baseline_and_its_n_where_it_counts(
+    synthetic, kind, n, expected
+):
+    settings, _, _ = synthetic
+
+    text = describe_settings(replace(settings, signal="baseline", baseline=kind, baseline_n=n))
+
+    assert "signal: Baseline" in text
+    assert expected in text.split(" | ")
+    assert "PO3" not in text
+    assert "SMT" not in text
+    assert "timeframes" not in text
 
 
 def test_describe_settings_mentions_filters_only_when_set(synthetic):
@@ -380,39 +454,52 @@ def test_empty_breakdown_note_explains_the_level_tab_of_smt_bets(synthetic_smt):
     assert empty_breakdown_note(result.bets.iloc[0:0], "kind") == "No bets in this sample."
 
 
-def bets_with_ages(*ages):
-    return pd.DataFrame({"entry_age_s": list(ages)}, dtype="int64")
+def bets_with_delays(*delays):
+    return pd.DataFrame({"entry_delay_s": list(delays)}, dtype="int64")
 
 
-def test_stale_quote_share_counts_quotes_older_than_sixty_seconds():
-    bets = bets_with_ages(30, 60, 61, 100)
-
-    assert stale_quote_share(bets) == 0.5
-
-
-def test_stale_quote_share_without_bets_is_nan():
-    assert math.isnan(stale_quote_share(bets_with_ages()))
+LAST_QUOTE_NOTE = (
+    "These prices predate the decision. Since the TWAP rule (5m from 2026-08-14, "
+    "15m from 2026-08-07) and in intrabar mode they are not tradable."
+)
 
 
-def test_stale_quote_share_of_the_after_close_fixture_is_zero(synthetic):
-    _, result, _ = synthetic
-
-    assert stale_quote_share(result.bets) == 0.0
-
-
-def test_stale_quote_share_of_the_intrabar_fixture_is_half(synthetic_intrabar):
-    _, result, _ = synthetic_intrabar
-
-    assert stale_quote_share(result.bets) == 0.5
+def test_fill_labels_name_every_fill_in_order():
+    assert list(FILL_LABELS) == list(FILLS)
+    assert FILL_LABELS["last_quote"].startswith("Last quote before the decision (optimistic")
 
 
-def test_approximation_note_appears_only_above_the_warning_share():
-    assert APPROX_WARN_ABOVE == 0.2
+def test_fill_note_for_last_quote_is_the_not_tradable_warning():
+    assert fill_note(bets_with_delays(-30, -20), "last_quote") == LAST_QUOTE_NOTE
+    assert fill_note(bets_with_delays(), "last_quote") == LAST_QUOTE_NOTE
 
-    assert approximation_note(bets_with_ages(61, 1, 1, 1, 1)) is None
-    assert approximation_note(bets_with_ages()) is None
-    assert approximation_note(bets_with_ages(61, 90, 1, 1, 1)) == (
-        "Entry prices are approximate: 40.0% of bets use a quote older than 60 s"
+
+@pytest.mark.parametrize("fill", ["next_quote", "trades"])
+def test_fill_note_appears_only_above_twenty_percent_of_late_fills(fill):
+    assert fill_note(bets_with_delays(61, 1, 1, 1, 1), fill) is None
+    assert fill_note(bets_with_delays(60, 61, 1, 1, 1), fill) is None
+    assert fill_note(bets_with_delays(61, 90, 1, 1, 1), fill) == (
+        "40.0% of bets were filled more than 60 s after the decision; "
+        "their prices include later moves (conservative)."
+    )
+    assert fill_note(bets_with_delays(), fill) is None
+
+
+def test_fill_note_ignores_quotes_before_the_decision_unless_last_quote():
+    assert fill_note(bets_with_delays(-61, -90, -1), "next_quote") is None
+
+
+def test_describe_settings_names_the_fill_and_latency(synthetic):
+    settings, _, _ = synthetic
+
+    assert "fill: next quote, latency 2 s" in describe_settings(
+        replace(settings, fill="next_quote")
+    )
+    assert "fill: real trades, latency 5 s" in describe_settings(
+        replace(settings, fill="trades", latency_s=5)
+    )
+    assert "fill: last quote, latency 2 s" in describe_settings(
+        replace(settings, fill="last_quote")
     )
 
 
@@ -430,7 +517,7 @@ def test_skip_table_gives_every_window_exactly_one_row(synthetic):
     assert by_outcome.loc["Bet placed", "Windows"] == 2
     assert by_outcome.loc["Bet placed", "Share of windows (%)"] == 50.0
     assert by_outcome.loc["Unresolved market", "Windows"] == 1
-    assert by_outcome.loc["No price within 120 s", "Windows"] == 1
+    assert by_outcome.loc["No quote in time (max wait)", "Windows"] == 1
     assert by_outcome.loc["Entry above price cap", "Windows"] == 0
     assert by_outcome.loc["Fee schedule unknown", "Windows"] == 0
 
@@ -585,7 +672,7 @@ def test_trades_view_is_one_readable_row_per_bet(synthetic):
     view = trades_view(ordered_trades(result.bets))
 
     assert list(view.columns) == [
-        "Start (UTC)", "Minute", "Side", "Timeframes", "Level", "Mid", "Entry", "Quote age (s)",
+        "Start (UTC)", "Minute", "Side", "Timeframes", "Level", "Mid", "Entry", "Fill delay (s)",
         "Fee/share", "Result", "PnL", "Session", "Hour (NY)", "Weekday (NY)", "Regime",
         "Fee regime", "Sample", "Market",
     ]  # fmt: skip
@@ -597,7 +684,7 @@ def test_trades_view_is_one_readable_row_per_bet(synthetic):
     assert view.iloc[1]["Side"] == "Down"
     assert view.iloc[1]["Result"] == "Loss"
     assert view["Minute"].tolist() == [0, 0]
-    assert view["Quote age (s)"].tolist() == [30, 20]
+    assert view["Fill delay (s)"].tolist() == [-30, -20]  # last_quote: before the decision
 
 
 def test_trades_view_of_smt_bets_adds_the_smt_cycles_and_the_overlap(synthetic_smt):
@@ -610,7 +697,7 @@ def test_trades_view_of_smt_bets_adds_the_smt_cycles_and_the_overlap(synthetic_s
     # an SMT-only run has no PO3 level, so its empty Level and Mid columns are left out
     assert list(view.columns) == [
         "Start (UTC)", "Minute", "Side", "Timeframes", "SMT cycles", "Overlap", "Entry",
-        "Quote age (s)", "Fee/share", "Result", "PnL", "Session", "Hour (NY)", "Weekday (NY)",
+        "Fill delay (s)", "Fee/share", "Result", "PnL", "Session", "Hour (NY)", "Weekday (NY)",
         "Regime", "Fee regime", "Sample", "Market",
     ]  # fmt: skip
     assert view["SMT cycles"].tolist() == ["30M"]
@@ -628,7 +715,7 @@ def test_trades_view_of_confluence_bets_keeps_the_level_and_the_mid(synthetic_sm
     assert (view["Level"].tolist(), view["Mid"].tolist()) == (["RHRL"], [4212.0])
 
 
-def test_trades_view_of_intrabar_bets_gives_the_decision_minute_and_the_quote_age(
+def test_trades_view_of_intrabar_bets_gives_the_decision_minute_and_the_fill_delay(
     synthetic_intrabar,
 ):
     _, result, _ = synthetic_intrabar
@@ -637,7 +724,7 @@ def test_trades_view_of_intrabar_bets_gives_the_decision_minute_and_the_quote_ag
 
     assert view["Start (UTC)"].tolist() == ["2025-01-03 14:45", "2025-01-03 15:20"]
     assert view["Minute"].tolist() == [2, 2]
-    assert view["Quote age (s)"].tolist() == [30, 100]
+    assert view["Fill delay (s)"].tolist() == [-30, -100]
 
 
 def test_trades_csv_keeps_the_raw_bets_with_a_utc_time_column(synthetic):
@@ -666,6 +753,7 @@ def test_trades_csv_keeps_the_raw_bets_with_a_utc_time_column(synthetic):
         ("confluence", "A:1m+5m|B:3m", ["1m", "5m"], "5m"),  # the grid is A's
         ("confluence", "A:1m|B:3m+15m", ["1m", "5m"], "1m"),
         ("confluence", "A:5m|B:5m", ["1m", "5m"], "5m"),
+        ("baseline", "baseline:up", ["1m", "5m"], "5m"),  # no timeframe fired: the largest
     ],
 )
 def test_drilldown_timeframes_start_on_the_largest_fired_timeframe_of_the_grids_side(
@@ -894,3 +982,206 @@ def test_trade_figure_without_a_grid_still_shows_the_candles(synthetic):
     (entry,) = [trace for trace in figure.data if trace.type == "scatter"]
     assert entry.text[0] == "Down @ 0.505"
     assert not [shape for shape in figure.layout.shapes if shape.yref == "y"]
+
+
+def test_coverage_block_message_is_none_at_or_above_the_minimum():
+    assert coverage_block_message(0.95) is None
+    assert coverage_block_message(1.0) is None
+
+
+def test_coverage_block_message_names_the_share_below_the_minimum():
+    assert coverage_block_message(0.5) == (
+        "Only 50.0% of the range's windows are synced (minimum 95%). "
+        "Press Sync data, or tick 'Run anyway on partial data'."
+    )
+
+
+def test_coverage_block_message_never_rounds_up_to_the_minimum():
+    assert coverage_block_message(0.9499).startswith("Only 94.9% of the range's windows")
+
+
+def test_coverage_block_message_without_a_closed_window_does_not_ask_for_a_sync():
+    assert coverage_block_message(math.nan) == "No window of this range has closed yet."
+
+
+# --- jobs ------------------------------------------------------------------------------------
+
+
+def a_job(job_id: str, state: str = "running", **changes) -> JobState:
+    values = dict(
+        id=job_id, kind="sync", argv=[], state=state, done=0, total=0, message="", pid=1,
+        started="", finished=None, error=None, lock=None,
+    )  # fmt: skip
+    return JobState(**{**values, **changes})
+
+
+def test_ordered_jobs_puts_running_first_and_keeps_each_groups_order():
+    jobs = [a_job("c", "done"), a_job("b", "running"), a_job("a", "failed"), a_job("z", "running")]
+
+    assert [job.id for job in ordered_jobs(jobs)] == ["b", "z", "c", "a"]
+
+
+@pytest.mark.parametrize(
+    ("done", "total", "fraction"), [(0, 0, 0.0), (3, 12, 0.25), (12, 12, 1.0), (15, 12, 1.0)]
+)
+def test_job_fraction_is_the_clamped_share_done(done, total, fraction):
+    assert job_fraction(a_job("a", done=done, total=total)) == fraction
+
+
+def test_job_line_names_the_job_state_message_and_error():
+    job = a_job("20261028-100000-abc123", "failed", message="btc 5m: 3/12 slugs", error="429")
+
+    assert job_line(job) == "sync 20261028-100000-abc123 - failed - btc 5m: 3/12 slugs - 429"
+
+
+def test_job_line_skips_an_empty_message_and_names_a_kindless_job():
+    assert job_line(a_job("x", kind="")) == "job x - running"
+
+
+def test_skip_table_has_a_row_for_every_count_that_is_an_outcome():
+    non_outcomes = {"expected", "missing", "windows", "signals", "overlap"}
+    outcome_keys = [key for key, _ in OUTCOME_LABELS]
+
+    assert sorted(outcome_keys) == sorted(set(COUNT_KEYS) - non_outcomes)
+    assert [key for key in outcome_keys if key.startswith("no_")][2:5] == [
+        "no_price", "no_fill", "no_trades"
+    ]
+
+
+def test_skip_table_labels_the_fill_and_gate_outcomes():
+    counts = {**dict.fromkeys(COUNT_KEYS, 0), "windows": 6, "no_fill": 2, "no_trades": 3, "gated": 1}
+
+    table = skip_table(counts).set_index("Outcome")["Windows"]
+
+    assert table["Not enough real trades in the fill window"] == 2
+    assert table["Real trades not synced"] == 3
+    assert table["Gated by a signal filter"] == 1
+    assert table.sum() == 6
+
+
+# --- diagnostics views ----------------------------------------------------------------------
+
+
+def test_accuracy_tiles_label_the_hit_rate_and_the_excess():
+    values = {
+        "n": 120, "hit_rate": 0.55, "p_vs_half": 0.2, "excess": 0.031,
+        "excess_ci_low": -0.01, "excess_ci_high": 0.07,
+    }  # fmt: skip
+
+    tiles = dict(accuracy_tiles(values))
+
+    assert tiles == {
+        "n": "120", "hit rate": "55.0%", "p vs 0.5": "0.200",
+        "excess over price": "+3.1 pp", "excess 95% CI": "-1.0 pp to +7.0 pp",
+    }  # fmt: skip
+
+
+def test_accuracy_tiles_of_no_bets_read_n_a():
+    nan = float("nan")
+    values = {
+        "n": 0, "hit_rate": nan, "p_vs_half": nan, "excess": nan,
+        "excess_ci_low": nan, "excess_ci_high": nan,
+    }  # fmt: skip
+
+    tiles = dict(accuracy_tiles(values))
+
+    assert tiles["hit rate"] == tiles["p vs 0.5"] == tiles["excess over price"] == "n/a"
+
+
+def test_conditions_view_puts_flagged_rows_first_and_renders_groups_as_text():
+    table = pd.DataFrame(
+        {
+            "condition": ["hour", "vol_bucket", "vol_bucket", "weekday"],
+            "group": [np.int64(9), "high", "low", np.int64(2)],
+            "n": [150, 200, 90, 40],
+            "hit_rate": [0.5, 0.6, 0.4, 0.5],
+            "excess": [0.0, 0.1, -0.1, 0.0],
+            "p_vs_rest": [0.5, 0.001, 0.01, float("nan")],
+            "q": [0.5, 0.004, 0.02, float("nan")],
+            "flagged": [False, True, False, False],
+        }
+    )
+
+    view = conditions_view(table)
+
+    assert list(view["Group"]) == ["high", "low", "9", "2"]
+    assert list(view["Stands out"]) == ["yes", "", "", ""]
+    assert view.loc[0, "Hit rate (%)"] == pytest.approx(60.0)
+    assert view.loc[0, "Excess (pp)"] == pytest.approx(10.0)
+
+
+def test_conditions_view_of_an_empty_table_is_empty_with_its_columns():
+    empty = pd.DataFrame(
+        columns=["condition", "group", "n", "hit_rate", "excess", "p_vs_rest", "q", "flagged"]
+    ).astype({"flagged": bool})
+
+    view = conditions_view(empty)
+
+    assert view.empty and "Stands out" in view.columns
+
+
+def test_horizon_view_scales_the_hit_rate_to_percent():
+    table = pd.DataFrame({"k": [1, 2, 3], "n": [10, 9, 8], "hit_rate": [0.6, 0.5, float("nan")]})
+
+    view = horizon_view(table)
+
+    assert list(view["n"]) == [10, 9, 8]
+    assert view["Hit rate (%)"].iloc[0] == pytest.approx(60.0)
+    assert math.isnan(view["Hit rate (%)"].iloc[2])
+
+
+def test_describe_settings_without_gates_says_nothing_about_gates(synthetic):
+    settings, _, _ = synthetic
+
+    assert "gates" not in describe_settings(settings)
+
+
+def test_describe_settings_lists_a_single_gate(synthetic):
+    settings, _, _ = synthetic
+
+    text = describe_settings(replace(settings, vol_filter="high"))
+
+    assert text.endswith("gates: volatility high")
+
+
+def test_describe_settings_lists_every_gate_that_is_on(synthetic):
+    settings, _, _ = synthetic
+
+    text = describe_settings(
+        replace(
+            settings, trend_filter="with", vol_filter="high", min_strength=0.25,
+            first_touch_only=True,
+        )
+    )
+
+    assert text.endswith(
+        "gates: trend with, volatility high, min strength 0.25, first touch only"
+    )
+
+
+def test_a_group_that_is_extreme_only_in_the_holdout_is_not_flagged():
+    rng = np.random.default_rng(1)
+    in_sample = pd.DataFrame(
+        {
+            "vol_bucket": rng.choice(["low", "high"], 600),
+            "won": rng.random(600) < 0.5,
+            "entry": 0.5,
+            "holdout": False,
+        }
+    )
+    holdout = pd.DataFrame(
+        {"vol_bucket": ["high"] * 300, "won": [True] * 300, "entry": 0.5, "holdout": True}
+    )
+    bets = pd.concat([in_sample, holdout], ignore_index=True)
+
+    with_holdout = condition_table(bets)
+    before_holdout = condition_table(in_sample_bets(bets))
+
+    assert with_holdout["flagged"].any()
+    assert not before_holdout["flagged"].any()
+
+
+def test_in_sample_bets_without_a_holdout_column_are_all_the_bets():
+    bets = pd.DataFrame({"won": [True, False]})
+
+    assert in_sample_bets(bets) is bets

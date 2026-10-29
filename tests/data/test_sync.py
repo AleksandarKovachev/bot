@@ -1,5 +1,6 @@
 import copy
 import json
+import os
 import random
 import threading
 import time
@@ -14,10 +15,20 @@ from po3bt.data.polymarket import (
     WINDOW_S,
     FetchError,
     PermanentFetchError,
+    parse_event,
     slug_for,
     window_starts,
 )
-from po3bt.data.sync import SyncReport, main, sync_binance, sync_polymarket
+from po3bt.data.sync import (
+    SyncReport,
+    TradesReport,
+    main,
+    sync_binance,
+    sync_polymarket,
+    sync_trades,
+)
+
+from po3bt.stats.features import warmup_s
 
 FIXTURE = Path(__file__).parent.parent / "fixtures" / "event_btc_5m_closed.json"
 
@@ -507,12 +518,64 @@ def test_failed_replace_keeps_the_previous_file_and_removes_the_temp(tmp_path, m
     def refuse(source, destination):
         raise OSError("file is locked")
 
-    monkeypatch.setattr(store.os, "replace", refuse)
+    monkeypatch.setattr(os, "replace", refuse)
     with pytest.raises(OSError):
         store.save_markets(tmp_path, "btc", "5m", store.load_markets(tmp_path, "btc", "5m").head(1))
 
     assert path.read_bytes() == before
     assert directory_listing(path) == ["markets.parquet", "prices.parquet"]
+
+
+def read_prices_until_stopped(cache_dir, ready, stop, reads):
+    # a reader process, as a Run or a finder worker is: it opens prices.parquet over and over
+    while not stop.is_set():
+        try:
+            store.load_prices(Path(cache_dir), "btc", "5m")
+            with reads.get_lock():
+                reads.value += 1
+        except Exception:  # a read during a replace may be refused; the writer is under test
+            pass
+        ready.set()
+        time.sleep(0.02)
+
+
+def test_save_survives_readers_holding_the_file_open(tmp_path):
+    import multiprocessing
+
+    frames = [
+        store.prices_frame((f"slug-{i % 500}", i, (i + version) % 100 / 100) for i in range(100_000))
+        for version in range(2)
+    ]
+    store.save_prices(tmp_path, "btc", "5m", frames[0])
+    context = multiprocessing.get_context("spawn")
+    ready, stop = context.Event(), context.Event()
+    reads = context.Value("i", 0)
+    readers = [
+        context.Process(target=read_prices_until_stopped, args=(str(tmp_path), ready, stop, reads))
+        for _ in range(2)
+    ]
+    try:
+        for reader in readers:
+            reader.start()
+        assert ready.wait(120)
+        before = reads.value
+
+        for flush in range(20):
+            store.save_prices(tmp_path, "btc", "5m", frames[(flush + 1) % 2])
+
+        during = reads.value - before
+    finally:
+        stop.set()
+        for reader in readers:
+            if reader.pid is not None:
+                reader.join(60)
+            if reader.is_alive():
+                reader.terminate()
+                reader.join()
+
+    assert during > 0  # the readers were reading while the 20 flushes replaced the file
+    pd.testing.assert_frame_equal(store.load_prices(tmp_path, "btc", "5m"), frames[0])
+    assert list(store.prices_path(tmp_path, "btc", "5m").parent.glob("*.tmp")) == []
 
 
 def fail_once(monkeypatch, save_name):
@@ -638,7 +701,7 @@ def test_cli_syncs_polymarket_and_binance_and_prints_the_report(tmp_path, monkey
     day_start = int(datetime(2026, 10, 20, tzinfo=timezone.utc).timestamp())
     assert code == 0
     assert seen["polymarket"] == ("btc", "5m", day_start, day_start + 86400, tmp_path)
-    assert seen["binance"] == ("btc", day_start, day_start + 86400, tmp_path)
+    assert seen["binance"] == ("btc", day_start - warmup_s("5m"), day_start + 86400, tmp_path)
     assert "fetched 250/288" in out and "fetched 288/288" in out
     assert out.index("fetched 288/288") < out.index("fetched=288")
     assert "fetched=288" in out and "malformed=2" in out
@@ -706,3 +769,351 @@ def test_cli_rejects_an_empty_range(tmp_path):
             ["--asset", "btc", "--duration", "5m", "--start", "2026-10-21", "--end", "2026-10-21",
              "--cache-dir", str(tmp_path)]
         )  # fmt: skip
+
+
+def test_cli_syncs_every_asset_duration_pair_in_order(tmp_path, monkeypatch):
+    seen = []
+
+    def fake_sync_polymarket(asset, duration, start_ts, end_ts, cache_dir, client, progress):
+        seen.append(("pm", asset, duration))
+        return SyncReport(fetched=1, skipped_existing=0, missing=0, unresolved=0)
+
+    def fake_sync_binance(asset, start_ts, end_ts, cache_dir):
+        seen.append(("bn", asset))
+        return {}
+
+    monkeypatch.setattr(sync, "sync_polymarket", fake_sync_polymarket)
+    monkeypatch.setattr(sync, "sync_binance", fake_sync_binance)
+    monkeypatch.setattr(sync, "PolymarketClient", lambda: object())
+
+    code = main(
+        ["--asset", "btc", "eth", "--duration", "5m", "15m", "--start", "2026-10-20",
+         "--end", "2026-10-21", "--cache-dir", str(tmp_path)]
+    )  # fmt: skip
+
+    assert code == 0
+    assert [entry for entry in seen if entry[0] == "pm"] == [
+        ("pm", "btc", "5m"), ("pm", "btc", "15m"), ("pm", "eth", "5m"), ("pm", "eth", "15m"),
+    ]  # fmt: skip
+    assert [entry for entry in seen if entry[0] == "bn"] == [("bn", "btc"), ("bn", "eth")]
+
+
+def test_sync_cli_reports_to_the_job_file(tmp_path, monkeypatch):
+    job = tmp_path / "job.json"
+    job.write_text(json.dumps({
+        "id": "j", "kind": "sync", "argv": [], "state": "running", "done": 0, "total": 0,
+        "message": "", "pid": 1, "started": "2026-01-01T00:00:00Z", "finished": None,
+        "error": None, "lock": None,
+    }))  # fmt: skip
+    seen = []
+
+    def fake_sync_polymarket(asset, duration, start_ts, end_ts, cache_dir, client, progress):
+        progress(250, 288)
+        seen.append(json.loads(job.read_text()))
+        progress(288, 288)
+        return SyncReport(fetched=288, skipped_existing=0, missing=0, unresolved=0)
+
+    monkeypatch.setattr(sync, "sync_polymarket", fake_sync_polymarket)
+    monkeypatch.setattr(sync, "sync_binance", lambda *args: {})
+    monkeypatch.setattr(sync, "PolymarketClient", lambda: object())
+    args = ["--asset", "btc", "--duration", "5m", "--start", "2026-10-20", "--end", "2026-10-21",
+            "--cache-dir", str(tmp_path), "--job-file", str(job)]  # fmt: skip
+
+    code = main(args)
+
+    assert code == 0
+    assert (seen[0]["done"], seen[0]["total"]) == (250, 288)
+    assert seen[0]["message"] == "btc 5m: 250/288 slugs"
+    final = json.loads(job.read_text())
+    assert final["state"] == "done"
+    assert final["done"] == 288
+
+    def failing(*args, **kwargs):
+        raise FetchError("retries exhausted")
+
+    monkeypatch.setattr(sync, "sync_polymarket", failing)
+
+    assert main(args) == 1
+    failed = json.loads(job.read_text())
+    assert failed["state"] == "failed"
+    assert "retries exhausted" in failed["error"]
+
+
+JOB_VALUES = {
+    "id": "j", "kind": "sync", "argv": [], "state": "running", "done": 0, "total": 0,
+    "message": "", "pid": 1, "started": "2026-01-01T00:00:00Z", "finished": None,
+    "error": None, "lock": None,
+}  # fmt: skip
+SYNC_ARGS = ["--asset", "btc", "--duration", "5m", "--start", "2026-10-20", "--end", "2026-10-21"]
+
+
+@pytest.mark.parametrize("phase", ["polymarket", "binance"])
+def test_sync_cli_fails_the_job_with_any_other_error_and_exits_2(tmp_path, monkeypatch, capsys, phase):
+    job = tmp_path / "job.json"
+    job.write_text(json.dumps(JOB_VALUES))
+
+    def locked(*args, **kwargs):
+        raise PermissionError("[WinError 5] Access is denied: 'prices.parquet'")
+
+    fine = SyncReport(fetched=1, skipped_existing=0, missing=0, unresolved=0)
+    monkeypatch.setattr(
+        sync, "sync_polymarket", locked if phase == "polymarket" else lambda *a, **k: fine
+    )
+    monkeypatch.setattr(sync, "sync_binance", locked if phase == "binance" else lambda *a: {})
+    monkeypatch.setattr(sync, "PolymarketClient", lambda: object())
+
+    code = main([*SYNC_ARGS, "--cache-dir", str(tmp_path), "--job-file", str(job)])
+
+    final = json.loads(job.read_text())
+    assert code == 2
+    assert final["state"] == "failed"
+    assert final["error"] == "PermissionError: [WinError 5] Access is denied: 'prices.parquet'"
+    assert "PermissionError: [WinError 5]" in capsys.readouterr().err
+
+
+def test_sync_cli_reports_the_binance_phase_before_it_starts(tmp_path, monkeypatch):
+    job = tmp_path / "job.json"
+    job.write_text(json.dumps(JOB_VALUES))
+    seen = []
+
+    def fake_sync_binance(*args):
+        seen.append(json.loads(job.read_text())["message"])
+        return {}
+
+    monkeypatch.setattr(
+        sync,
+        "sync_polymarket",
+        lambda *a, **k: SyncReport(fetched=1, skipped_existing=0, missing=0, unresolved=0),
+    )
+    monkeypatch.setattr(sync, "sync_binance", fake_sync_binance)
+    monkeypatch.setattr(sync, "PolymarketClient", lambda: object())
+
+    assert main([*SYNC_ARGS, "--cache-dir", str(tmp_path), "--job-file", str(job)]) == 0
+    assert seen == ["btc: Binance 1m candles"]
+
+
+def test_sync_cli_downloads_the_longest_warm_up_of_its_durations(tmp_path, monkeypatch):
+    seen = []
+    monkeypatch.setattr(
+        sync,
+        "sync_polymarket",
+        lambda *a, **k: SyncReport(fetched=1, skipped_existing=0, missing=0, unresolved=0),
+    )
+    monkeypatch.setattr(sync, "sync_binance", lambda asset, start, end, cache: seen.append(start) or {})
+    monkeypatch.setattr(sync, "PolymarketClient", lambda: object())
+    args = ["--asset", "btc", "--duration", "5m", "1h", "--start", "2026-10-20",
+            "--end", "2026-10-21", "--cache-dir", str(tmp_path)]  # fmt: skip
+
+    assert main(args) == 0
+
+    day_start = int(datetime(2026, 10, 20, tzinfo=timezone.utc).timestamp())
+    assert seen == [day_start - warmup_s("1h")]
+    assert warmup_s("1h") > warmup_s("5m")
+
+
+def test_a_job_file_that_cannot_be_written_does_not_stop_the_sync(tmp_path, monkeypatch, capsys):
+    from po3bt import jobs
+
+    job = tmp_path / "job.json"
+    job.write_text(json.dumps(JOB_VALUES))
+
+    def fake_sync_polymarket(asset, duration, start_ts, end_ts, cache_dir, client, progress):
+        progress(1, 2)
+        return SyncReport(fetched=2, skipped_existing=0, missing=0, unresolved=0)
+
+    def locked(path, values):
+        raise PermissionError("[WinError 5] Access is denied: 'job.json'")
+
+    monkeypatch.setattr(sync, "sync_polymarket", fake_sync_polymarket)
+    monkeypatch.setattr(sync, "sync_binance", lambda *args: {"BTCUSDT": 1})
+    monkeypatch.setattr(sync, "PolymarketClient", lambda: object())
+    monkeypatch.setattr(jobs, "_write", locked)
+
+    code = main([*SYNC_ARGS, "--cache-dir", str(tmp_path), "--job-file", str(job)])
+
+    captured = capsys.readouterr()
+    assert code == 0
+    assert "BTCUSDT: 1" in captured.out
+    assert "could not update the job file" in captured.err
+
+
+@pytest.mark.parametrize("where", ["sync", "slugs file"])
+def test_sync_trades_cli_fails_the_job_with_any_other_error_and_exits_2(tmp_path, monkeypatch, where):
+    from po3bt.data import sync_trades as cli
+
+    job = tmp_path / "job.json"
+    job.write_text(json.dumps(JOB_VALUES))
+    slugs_file = tmp_path / "slugs.txt"
+    if where == "sync":
+        slugs_file.write_text("a\n")
+
+    def locked(*args, **kwargs):
+        raise PermissionError("[WinError 5] Access is denied: 'trades.parquet'")
+
+    monkeypatch.setattr(cli, "sync_trades", locked)
+    monkeypatch.setattr(cli, "PolymarketClient", lambda: object())
+    args = ["--asset", "btc", "--duration", "5m", "--slugs-file", str(slugs_file),
+            "--cache-dir", str(tmp_path), "--job-file", str(job)]  # fmt: skip
+
+    code = cli.main(args)
+
+    final = json.loads(job.read_text())
+    assert code == 2
+    assert final["state"] == "failed"
+    name = "PermissionError" if where == "sync" else "FileNotFoundError"
+    assert final["error"].startswith(f"{name}: ")
+
+
+def test_sync_trades_cli_reports_to_the_job_file(tmp_path, monkeypatch):
+    from po3bt.data import sync_trades as cli
+
+    job = tmp_path / "job.json"
+    job.write_text(json.dumps({
+        "id": "j", "kind": "sync", "argv": [], "state": "running", "done": 0, "total": 0,
+        "message": "", "pid": 1, "started": "2026-01-01T00:00:00Z", "finished": None,
+        "error": None, "lock": None,
+    }))  # fmt: skip
+    slugs_file = tmp_path / "slugs.txt"
+    slugs_file.write_text("a\nb\n")
+
+    def fake_sync_trades(asset, duration, slugs, cache_dir, client, progress):
+        progress(2, 2)
+        return TradesReport(fetched=2, skipped_existing=0, missing=0, failed=0)
+
+    monkeypatch.setattr(cli, "sync_trades", fake_sync_trades)
+    monkeypatch.setattr(cli, "PolymarketClient", lambda: object())
+    args = ["--asset", "btc", "--duration", "5m", "--slugs-file", str(slugs_file),
+            "--cache-dir", str(tmp_path), "--job-file", str(job)]  # fmt: skip
+
+    assert cli.main(args) == 0
+    final = json.loads(job.read_text())
+    assert (final["state"], final["done"], final["message"]) == ("done", 2, "btc 5m: 2/2 slugs")
+
+    def failing(*args, **kwargs):
+        raise FetchError("retries exhausted")
+
+    monkeypatch.setattr(cli, "sync_trades", failing)
+
+    assert cli.main(args) == 1
+    assert json.loads(job.read_text())["state"] == "failed"
+
+
+# sync_trades
+
+
+class FakeTradesClient:
+    def __init__(self, trades, refuse=(), abort=()):
+        self.trades = trades
+        self.refuse = set(refuse)
+        self.abort = set(abort)
+        self.calls = []
+
+    def fetch_trades(self, condition_id, since_ts, page_size=500):
+        self.calls.append((condition_id, since_ts))
+        if condition_id in self.refuse:
+            raise PermanentFetchError("HTTP 400")
+        if condition_id in self.abort:
+            raise FetchError("retries exhausted")
+        return self.trades[condition_id]
+
+
+def store_markets(tmp_path, slugs):
+    markets = [
+        parse_event(make_event(slug, START + FIVE_MIN * i, FIVE_MIN))
+        for i, slug in enumerate(slugs)
+    ]
+    store.save_markets(tmp_path, "btc", "5m", store.markets_frame(markets))
+    return markets
+
+
+def test_sync_trades_counts_and_stores(tmp_path):
+    slugs = [slug_for("btc", "5m", START + FIVE_MIN * i) for i in range(3)]
+    done, fetched, refused = store_markets(tmp_path, slugs)
+    store.save_trade_slugs(tmp_path, "btc", "5m", {done.slug})
+    client = FakeTradesClient(
+        {
+            fetched.condition_id: [
+                (fetched.start_ts - 100, 1, "BUY", 0.5, 2.0),
+                (fetched.end_ts, 0, "SELL", 0.4, 3.0),
+                (fetched.end_ts + 1, 1, "BUY", 0.6, 4.0),
+            ]
+        },
+        refuse={refused.condition_id},
+    )
+
+    report = sync_trades(
+        "btc", "5m", [done.slug, "unknown", fetched.slug, refused.slug], tmp_path, client
+    )
+
+    assert report == TradesReport(fetched=1, skipped_existing=1, missing=1, failed=1)
+    assert (fetched.condition_id, fetched.start_ts - 120) in client.calls
+    stored = store.load_trades(tmp_path, "btc", "5m")
+    assert stored["slug"].tolist() == [fetched.slug, fetched.slug]
+    assert stored["t"].tolist() == [fetched.start_ts - 100, fetched.end_ts]
+    assert store.load_trade_slugs(tmp_path, "btc", "5m") == {done.slug, fetched.slug}
+
+
+def test_sync_trades_replaces_a_slugs_trades_and_flushes_before_aborting(tmp_path):
+    slugs = [slug_for("btc", "5m", START + FIVE_MIN * i) for i in range(2)]
+    first, second = store_markets(tmp_path, slugs)
+    ok = {first.condition_id: [(first.start_ts, 1, "BUY", 0.5, 1.0)]}
+    sync_trades("btc", "5m", [first.slug], tmp_path, FakeTradesClient(ok))
+    ok[first.condition_id] = [(first.start_ts + 5, 0, "SELL", 0.4, 2.0)]
+    store.save_trade_slugs(tmp_path, "btc", "5m", set())
+    client = FakeTradesClient(ok, abort={second.condition_id})
+
+    with pytest.raises(FetchError):
+        sync_trades("btc", "5m", [first.slug, second.slug], tmp_path, client, workers=1)
+
+    stored = store.load_trades(tmp_path, "btc", "5m")
+    assert stored["t"].tolist() == [first.start_ts + 5]
+    assert store.load_trade_slugs(tmp_path, "btc", "5m") == {first.slug}
+
+
+def test_launch_job_writes_the_slugs_and_starts_the_trades_cli(tmp_path, monkeypatch):
+    from po3bt import jobs
+    from po3bt.data import sync_trades as cli
+
+    started = []
+    monkeypatch.setattr(jobs, "start_job", lambda *args, **kwargs: started.append((args, kwargs)))
+
+    cli.launch_job("eth", "15m", ["b", "a"], tmp_path / "cache", tmp_path / "jobs")
+
+    ((kind, argv, jobs_dir), kwargs) = started[0]
+    slugs_file = Path(argv[argv.index("--slugs-file") + 1])
+    assert (kind, jobs_dir, kwargs) == ("trades", tmp_path / "jobs", {"lock": "trades-eth-15m"})
+    assert argv == [
+        "-m", "po3bt.data.sync_trades", "--asset", "eth", "--duration", "15m",
+        "--slugs-file", str(slugs_file), "--cache-dir", str(tmp_path / "cache"),
+    ]  # fmt: skip
+    assert slugs_file.parent == tmp_path / "jobs"
+    assert slugs_file.read_text().splitlines() == ["b", "a"]
+
+    def busy(*args, **kwargs):
+        raise jobs.JobBusy("trades-eth-15m")
+
+    monkeypatch.setattr(jobs, "start_job", busy)
+    with pytest.raises(jobs.JobBusy):
+        cli.launch_job("eth", "15m", ["c"], tmp_path / "cache", tmp_path / "jobs")
+    assert list((tmp_path / "jobs").glob("*-slugs.txt")) == [slugs_file]
+
+
+def test_launch_job_refuses_while_a_finder_of_the_market_runs(tmp_path, monkeypatch):
+    from po3bt import jobs
+    from po3bt.data import sync_trades as cli
+
+    started = []
+    monkeypatch.setattr(jobs, "start_job", lambda *args, **kwargs: started.append(args))
+    finder = jobs.JobState(
+        id="f", kind="finder", argv=[], state=jobs.RUNNING, done=0, total=0, message="", pid=1,
+        started="", finished=None, error=None, lock="finder-eth-15m",
+    )  # fmt: skip
+    monkeypatch.setattr(jobs, "list_jobs", lambda jobs_dir: [finder])
+
+    with pytest.raises(cli.FinderRunning):
+        cli.launch_job("eth", "15m", ["a"], tmp_path / "cache", tmp_path / "jobs")
+
+    assert started == []
+    assert list((tmp_path / "jobs").glob("*-slugs.txt")) == []
+    cli.launch_job("eth", "5m", ["a"], tmp_path / "cache", tmp_path / "jobs")  # another market
+    assert len(started) == 1

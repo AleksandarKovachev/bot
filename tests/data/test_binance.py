@@ -1,5 +1,10 @@
-import pandas as pd
+import multiprocessing
+import os
 
+import pandas as pd
+import pytest
+
+from po3bt import fsutil
 from po3bt.data import binance
 from po3bt.data.binance import load_1m, parse_kline_lines
 
@@ -44,3 +49,57 @@ def test_load_1m_filters_range_and_second_call_reads_cache(tmp_path, monkeypatch
     assert len(urls) == 1 and "BTCUSDT-1m-2025-01.zip" in urls[0]
     assert (tmp_path / "binance" / "BTCUSDT" / "2025-01.parquet").exists()
     pd.testing.assert_frame_equal(first, second)
+
+
+def write_same_frame(path):
+    frame = pd.DataFrame({"ts": range(200_000), "close": 1.5})
+    binance._write_parquet(frame, path)
+
+
+def test_write_parquet_from_four_processes_at_once_all_succeed(tmp_path):
+    path = tmp_path / "binance" / "BTCUSDT" / "2025-01.parquet"
+    context = multiprocessing.get_context("spawn")
+    processes = [context.Process(target=write_same_frame, args=(path,)) for _ in range(4)]
+    try:
+        for process in processes:
+            process.start()
+    finally:
+        for process in processes:
+            if process.pid is not None:
+                process.join(120)
+    for process in processes:
+        if process.is_alive():
+            process.terminate()
+            process.join()
+
+    assert [process.exitcode for process in processes] == [0, 0, 0, 0]
+    assert len(pd.read_parquet(path)) == 200_000
+    assert list(path.parent.glob("*.tmp")) == []
+
+
+def test_write_parquet_treats_a_denied_replace_as_done_when_the_file_exists(tmp_path, monkeypatch):
+    path = tmp_path / "2025-01.parquet"
+    pd.DataFrame({"ts": [1]}).to_parquet(path, index=False)
+
+    def denied(src, dst):
+        raise PermissionError
+
+    monkeypatch.setattr(os, "replace", denied)
+    monkeypatch.setattr(fsutil.time, "sleep", lambda s: None)
+
+    binance._write_parquet(pd.DataFrame({"ts": [1]}), path)
+
+    assert list(tmp_path.glob("*.tmp")) == []
+
+
+def test_write_parquet_raises_a_denied_replace_when_nothing_exists(tmp_path, monkeypatch):
+    def denied(src, dst):
+        raise PermissionError
+
+    monkeypatch.setattr(os, "replace", denied)
+    monkeypatch.setattr(fsutil.time, "sleep", lambda s: None)
+
+    with pytest.raises(PermissionError):
+        binance._write_parquet(pd.DataFrame({"ts": [1]}), tmp_path / "x.parquet")
+
+    assert list(tmp_path.glob("*.tmp")) == []

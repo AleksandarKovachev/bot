@@ -34,6 +34,8 @@ CORRELATES: dict[str, tuple[str, ...]] = {
     "btc": ("ETHUSDT", "SOLUSDT", "ADAUSDT"),
     "eth": ("BTCUSDT", "SOLUSDT"),
     "sol": ("BTCUSDT", "ETHUSDT"),
+    "xrp": ("BTCUSDT", "ETHUSDT", "SOLUSDT"),
+    "doge": ("BTCUSDT", "ETHUSDT", "SOLUSDT"),
 }
 MAX_CORRELATES = 3  # Pine's slots s1..s3
 

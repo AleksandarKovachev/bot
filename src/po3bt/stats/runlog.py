@@ -9,10 +9,10 @@ from pathlib import Path
 
 import numpy as np
 
+from po3bt.fsutil import REPO_DIR
 from po3bt.settings import BacktestSettings
 
 RUNLOG_ENV = "PO3BT_RUNLOG"
-REPO_DIR = Path(__file__).resolve().parents[3]  # src/po3bt/stats/runlog.py is in the repository
 NOT_CONFIGURATION = ("start_ts", "end_ts", "holdout_frac")
 
 
@@ -20,11 +20,14 @@ def default_path() -> Path:
     return Path(os.environ.get(RUNLOG_ENV) or REPO_DIR / "runs" / "runs.jsonl")
 
 
-def append(path: Path, settings: BacktestSettings, split: dict) -> None:
+def append(
+    path: Path, settings: BacktestSettings, split: dict, report_path: str | None = None
+) -> None:
     """Add one line with the settings hash, the configuration key, a UTC timestamp, the settings
     and the split summary.
 
     The configuration key hashes the settings without the range and the holdout fraction.
+    A report_path, when given, is stored as "report".
     NaN and infinite numbers are written as null because JSON has no spelling for them.
     """
     stored = json.loads(settings.canonical_json())
@@ -35,6 +38,8 @@ def append(path: Path, settings: BacktestSettings, split: dict) -> None:
         "settings": stored,
         "split": _json_safe(split),
     }
+    if report_path is not None:
+        entry["report"] = report_path
     path.parent.mkdir(parents=True, exist_ok=True)
     with path.open("a", encoding="utf-8", newline="\n") as handle:
         handle.write(json.dumps(entry, allow_nan=False) + "\n")

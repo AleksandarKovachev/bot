@@ -4,7 +4,12 @@ import pandas as pd
 import pytest
 
 from po3bt.indicator.po3 import Band, bands_in, po3_series
-from po3bt.signals.mid_reaction import MidReactionCfg, mid_reaction, mid_reaction_series
+from po3bt.signals.mid_reaction import (
+    MidReactionCfg,
+    mid_reaction,
+    mid_reaction_series,
+    reaction_strength,
+)
 
 # The D=81 grid with dr_low=4131 used by the brief's examples:
 # RHRL 4131 [4122, 4140], FCL 4158 [4155, 4161], EQ 4171.5, FCL 4185, RHRL 4212 [4203, 4221].
@@ -237,7 +242,7 @@ def test_series_has_one_row_per_bar_with_close_ts_and_typed_columns():
 
     out = mid_reaction_series(bars, 900, MidReactionCfg())
 
-    assert list(out.columns) == ["close_ts", "dir", "kind", "mid", "reason"]
+    assert list(out.columns) == ["close_ts", "dir", "kind", "mid", "strength", "reason"]
     assert len(out) == len(bars)
     assert out["close_ts"].tolist() == bars["close_ts"].tolist()
     assert out["close_ts"].dtype == "int64"
@@ -293,5 +298,22 @@ def test_series_of_no_bars_is_empty_with_the_columns():
 
     out = mid_reaction_series(bars, 900, MidReactionCfg())
 
-    assert list(out.columns) == ["close_ts", "dir", "kind", "mid", "reason"]
+    assert list(out.columns) == ["close_ts", "dir", "kind", "mid", "strength", "reason"]
     assert len(out) == 0
+
+
+def test_strength_is_the_close_distance_past_the_mid_in_half_band_widths():
+    band = Band("RHRL", 4131.0, 4117.5, 4144.5)
+
+    result = reaction_strength(4140.0, band)
+
+    assert result == pytest.approx(9 / 13.5)
+
+
+def test_series_strength_is_nan_without_a_signal_and_the_ratio_with_one():
+    bars = make_series_bars([(4135, 4136, 4134, 4135), FIRST_BAR])
+
+    out = mid_reaction_series(bars, 900, MidReactionCfg(), po3=81)
+
+    assert math.isnan(out.loc[0, "strength"])
+    assert out.loc[1, "strength"] == pytest.approx((4135 - 4131) / (4140 - 4131))

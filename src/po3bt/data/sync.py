@@ -11,7 +11,7 @@ from pathlib import Path
 import pandas as pd
 
 from po3bt.data import store
-from po3bt.data.binance import load_1m
+from po3bt.data.binance import SYMBOLS, load_1m
 from po3bt.data.polymarket import (
     FetchError,
     MalformedEvent,
@@ -22,6 +22,9 @@ from po3bt.data.polymarket import (
     slug_for,
     window_starts,
 )
+from po3bt.indicator.smt import CORRELATES
+from po3bt.jobs import JobReporter
+from po3bt.stats.features import warmup_s
 
 BATCH_SIZE = 500
 WORKERS = 8
@@ -37,11 +40,8 @@ FEE_LAUNCH_TS = {
     "1h": 1772755200,  # 2026-03-06
 }
 
-BINANCE_SYMBOLS = {
-    "btc": ["BTCUSDT", "ETHUSDT", "SOLUSDT", "ADAUSDT"],
-    "eth": ["ETHUSDT", "BTCUSDT", "SOLUSDT"],
-    "sol": ["SOLUSDT", "BTCUSDT", "ETHUSDT"],
-}
+# the asset's own pair first, then its correlates
+BINANCE_SYMBOLS = {asset: [symbol, *CORRELATES[asset]] for asset, symbol in SYMBOLS.items()}
 DURATIONS = ("5m", "15m", "1h")
 CACHE_ENV = "PO3BT_CACHE"
 
@@ -179,6 +179,109 @@ def sync_polymarket(
     )
 
 
+@dataclass(frozen=True)
+class TradesReport:
+    fetched: int  # slugs whose trades were stored by this run
+    skipped_existing: int  # slugs already synced
+    missing: int  # slugs with no stored market
+    failed: int  # slugs the API refused for good (PermanentFetchError); retried next run
+
+
+TRADES_LEAD_S = 120  # trades are fetched from this long before the window opens
+TRADES_WORKERS = 4
+
+
+class _PendingTrades:
+    """The stored trades and synced slugs, plus the slugs fetched since the last flush."""
+
+    def __init__(self, cache_dir: Path, asset: str, duration: str) -> None:
+        self._where = (cache_dir, asset, duration)
+        self._trades = store.load_trades(*self._where)
+        self.synced = store.load_trade_slugs(*self._where)
+        self._new_slugs: set[str] = set()
+        self._new_rows: list[tuple[str, int, int, str, float, float]] = []
+
+    def add(self, slug: str, trades: list[tuple[int, int, str, float, float]]) -> None:
+        self._new_slugs.add(slug)
+        self._new_rows.extend((slug, *trade) for trade in trades)
+
+    def flush(self) -> None:
+        """Replace the stored trades of the pending slugs, then mark the slugs synced.
+
+        Trades are saved first, so a crash in between leaves slugs the next run fetches again.
+        """
+        if not self._new_slugs:
+            return
+        self._trades = _replace_slugs(
+            self._trades, self._new_slugs, store.trades_frame(self._new_rows)
+        )
+        store.save_trades(*self._where, self._trades)
+        self.synced |= self._new_slugs
+        store.save_trade_slugs(*self._where, self.synced)
+        self._new_slugs, self._new_rows = set(), []
+
+
+def _fetch_trades(
+    client: PolymarketClient, market: Market
+) -> tuple[str, list[tuple[int, int, str, float, float]]]:
+    try:
+        trades = client.fetch_trades(market.condition_id, market.start_ts - TRADES_LEAD_S)
+    except PermanentFetchError:
+        return "failed", []
+    return "fetched", [trade for trade in trades if trade[0] <= market.end_ts]
+
+
+def sync_trades(
+    asset: str,
+    duration: str,
+    slugs: Sequence[str],
+    cache_dir: Path,
+    client: PolymarketClient,
+    workers: int = TRADES_WORKERS,
+    progress: Callable[[int, int], None] | None = None,
+) -> TradesReport:
+    """Fetch the taker trades of each slug's stored market, up to the market's end.
+
+    Synced slugs are skipped and slugs without a stored market counted missing. A fetched slug
+    replaces its stored trades. Results are stored every BATCH_SIZE slugs, and
+    progress(done, total) is called after each batch. A slug the API refuses for good is counted
+    failed and not marked synced. Any other FetchError aborts the sync after a flush.
+    """
+    pending = _PendingTrades(cache_dir, asset, duration)
+    stored = store.load_markets(cache_dir, asset, duration)
+    markets = {
+        row["slug"]: Market(**row) for row in stored[store.MARKET_COLUMNS].to_dict("records")
+    }
+    unique = list(dict.fromkeys(slugs))
+    skipped = [slug for slug in unique if slug in pending.synced]
+    todo = [slug for slug in unique if slug in markets and slug not in pending.synced]
+    counts = Counter()
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        futures = [pool.submit(_fetch_trades, client, markets[slug]) for slug in todo]
+        try:
+            for done, (slug, future) in enumerate(zip(todo, futures), start=1):
+                outcome, trades = future.result()
+                counts[outcome] += 1
+                if outcome == "fetched":
+                    pending.add(slug, trades)
+                if done % BATCH_SIZE == 0 and done < len(todo):
+                    pending.flush()
+                    if progress is not None:
+                        progress(done, len(todo))
+        finally:
+            for future in futures:
+                future.cancel()
+            pending.flush()
+    if progress is not None:
+        progress(len(todo), len(todo))
+    return TradesReport(
+        fetched=counts["fetched"],
+        skipped_existing=len(skipped),
+        missing=len(unique) - len(skipped) - len(todo),
+        failed=counts["failed"],
+    )
+
+
 def sync_warning(report: SyncReport) -> str | None:
     problems = []
     if report.failed:
@@ -229,8 +332,8 @@ def _build_parser() -> argparse.ArgumentParser:
         prog="python -m po3bt.data.sync",
         description="Download Polymarket Up/Down markets and Binance 1m candles into the cache.",
     )
-    parser.add_argument("--asset", required=True, choices=sorted(BINANCE_SYMBOLS))
-    parser.add_argument("--duration", required=True, choices=DURATIONS)
+    parser.add_argument("--asset", required=True, nargs="+", choices=sorted(BINANCE_SYMBOLS))
+    parser.add_argument("--duration", required=True, nargs="+", choices=DURATIONS)
     parser.add_argument("--start", required=True, type=_utc_midnight, help="YYYY-MM-DD, 00:00Z")
     parser.add_argument(
         "--end", required=True, type=_utc_midnight, help="YYYY-MM-DD, 00:00Z, exclusive"
@@ -238,11 +341,21 @@ def _build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--cache-dir", type=Path, help=f"default: ${CACHE_ENV} if set, else ./data"
     )
+    parser.add_argument("--job-file", type=Path, help="report progress to this job file")
     return parser
 
 
-def _print_progress(done: int, total: int) -> None:
-    print(f"fetched {done}/{total} slugs", flush=True)
+def progress_printer(
+    asset: str, duration: str, reporter: JobReporter | None
+) -> Callable[[int, int], None]:
+    """Print each batch, and also report it to the job when there is one."""
+
+    def report(done: int, total: int) -> None:
+        print(f"fetched {done}/{total} slugs", flush=True)
+        if reporter is not None:
+            reporter.progress(done, total, f"{asset} {duration}: {done}/{total} slugs")
+
+    return report
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -251,30 +364,50 @@ def main(argv: Sequence[str] | None = None) -> int:
     if args.end <= args.start:
         parser.error("--end must be after --start")
     cache_dir = args.cache_dir or default_cache_dir()
-
+    reporter = JobReporter(args.job_file) if args.job_file else None
     try:
-        report = sync_polymarket(
-            args.asset,
-            args.duration,
-            args.start,
-            args.end,
-            cache_dir,
-            PolymarketClient(),
-            progress=_print_progress,
-        )
+        _sync(args, cache_dir, reporter)
     except FetchError as exc:
         print(f"Polymarket sync aborted, rerun to resume: {exc}", file=sys.stderr)
+        if reporter is not None:
+            reporter.fail(str(exc))
         return 1
-    print(report)
-    warning = sync_warning(report)
-    if warning:
-        print(f"WARNING: {warning}", file=sys.stderr)
-
-    counts = sync_binance(args.asset, args.start, args.end, cache_dir)
-    print("Binance 1m rows:")
-    for symbol, rows in counts.items():
-        print(f"  {symbol}: {rows}")
+    except Exception as exc:  # e.g. a cache file another process holds: the job must say so
+        print(f"Sync failed, rerun to resume: {type(exc).__name__}: {exc}", file=sys.stderr)
+        if reporter is not None:
+            reporter.fail(f"{type(exc).__name__}: {exc}")
+        return 2
+    if reporter is not None:
+        reporter.finish("done")
     return 0
+
+
+def _sync(args: argparse.Namespace, cache_dir: Path, reporter: JobReporter | None) -> None:
+    for asset in args.asset:
+        for duration in args.duration:
+            report = sync_polymarket(
+                asset,
+                duration,
+                args.start,
+                args.end,
+                cache_dir,
+                PolymarketClient(),
+                progress=progress_printer(asset, duration, reporter),
+            )
+            print(report)
+            warning = sync_warning(report)
+            if warning:
+                print(f"WARNING: {warning}", file=sys.stderr)
+
+    # the gates and the diagnostics read candles from before the range, so they come along
+    start = args.start - max(warmup_s(duration) for duration in args.duration)
+    for asset in args.asset:
+        if reporter is not None:
+            reporter.note(f"{asset}: Binance 1m candles")
+        counts = sync_binance(asset, start, args.end, cache_dir)
+        print("Binance 1m rows:")
+        for symbol, rows in counts.items():
+            print(f"  {symbol}: {rows}")
 
 
 if __name__ == "__main__":

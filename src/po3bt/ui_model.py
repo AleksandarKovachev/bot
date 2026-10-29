@@ -1,16 +1,19 @@
 """What the Streamlit page works out without Streamlit: the form as settings, tables and charts."""
 
 import math
-from dataclasses import dataclass
+from dataclasses import dataclass, fields, replace
 from datetime import date, datetime, timedelta, timezone
 
 import pandas as pd
 import plotly.graph_objects as go
 
 from po3bt.data.bars import TF_SECONDS, resample
+from po3bt.data.coverage import COVERAGE_MIN, COVERAGE_MIN_TEXT, NO_CLOSED_WINDOW, floor_pct
 from po3bt.data.polymarket import WINDOW_S
 from po3bt.indicator.cycles import CYCLES, runs_on
-from po3bt.indicator.po3 import Band, auto_mult, bands_in, dr_low_for, po3_series
+from po3bt.indicator.po3 import DR_WIDTH, Band, auto_mult, bands_in, dr_low_for, po3_series
+from po3bt.indicator.smt import CORRELATES
+from po3bt.jobs import RUNNING, JobState
 from po3bt.settings import BacktestSettings
 from po3bt.signals.mid_reaction import MidReactionCfg
 from po3bt.signals.smt_signal import SmtCfg
@@ -24,7 +27,20 @@ ASSETS = tuple(SYMBOLS)
 DURATIONS = tuple(WINDOW_S)
 RULE_LABELS = {"any": "any", "all": "all", "atleast": "at least N"}
 MODE_LABELS = {"after_close": "After close", "intrabar": "Intrabar"}
-SIGNAL_LABELS = {"mid": "Mid reaction", "smt": "SMT", "confluence": "Confluence"}
+SIGNAL_LABELS = {
+    "mid": "Mid reaction",
+    "smt": "SMT",
+    "confluence": "Confluence",
+    "baseline": "Baseline",
+}
+BASELINE_LABELS = {
+    "up": "Always Up",
+    "down": "Always Down",
+    "momentum": "Momentum",
+    "mean_reversion": "Mean reversion",
+    "drift": "Pre-start drift",
+}
+BASELINES_WITH_N = ("momentum", "mean_reversion")  # the kinds that look back n windows
 SMT_STATE_LABELS = {
     "new": "New (line created this step)",
     "forming": "Forming (current window)",
@@ -39,11 +55,46 @@ PO3_OPTIONS = ("Auto", 3, 9, 27, 81, 243, 729, 2187, 6561, 19683, 59049, 177147,
 SESSION_OPTIONS = (*DEFAULT_SESSIONS, "none")
 WEEKDAY_NAMES = ("Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun")
 
+STAKE_MIN = 1.0
+PREMIUM_MAX = 0.2
+PRICE_CAP_RANGE = (0.5, 0.99)
+FORM_FROM_BASE = ("asset", "duration", "start_date", "end_date", "holdout_pct")
+MID_FORM_KEYS = (
+    "tfs", "rule", "rule_n", "kinds", "touch", "close_rule", "direction", "po3", "dr_width"
+)  # fmt: skip
+BASELINE_FORM_KEYS = ("baseline", "baseline_n")
+SMT_FORM_KEYS = (
+    "smt_tfs", "smt_rule", "smt_rule_n", "smt_cycles", "smt_state", "smt_min_corr", "smt_tol_pct"
+)  # fmt: skip
+TREND_LABELS = {"off": "Off", "with": "With the 1h trend", "against": "Against the 1h trend"}
+VOL_LABELS = {"off": "Off", "low": "Low", "mid": "Mid", "high": "High"}
+GATE_KEYS = ("trend_filter", "vol_filter")  # gates every signal has
+A_GATE_KEYS = ("min_strength", "first_touch_only")  # gates of the signals that read A
+A_SIGNALS = ("mid", "confluence")
+WIDGETS_OF = {
+    "mid": ("kinds", "touch", "close_rule", "direction"),
+    "smt": ("smt_cycles", "smt_state", "smt_min_corr", "smt_tol_pct"),
+}  # settings fields that several widgets set; any other field is its own widget
+ALWAYS_SHOWN_KEYS = (
+    "signal", "stake", "premium", "price_cap", "sessions", "hours", "weekdays", *GATE_KEYS
+)  # fmt: skip
+
 DEFAULT_RANGE_DAYS = 7
 TRIED_WARN_ABOVE = 20
-COVERAGE_WARN_BELOW = 0.98
-STALE_QUOTE_S = 60
-APPROX_WARN_ABOVE = 0.2
+# a fill this many seconds after the decision is late; the Health check fill_delay and the
+# fill note warn when more than this share of the bets is
+LATE_FILL_S = 60
+LATE_FILL_WARN_ABOVE = 0.2
+LAST_QUOTE_NOTE = (
+    "These prices predate the decision. Since the TWAP rule (5m from 2026-08-14, "
+    "15m from 2026-08-07) and in intrabar mode they are not tradable."
+)
+FILL_LABELS = {
+    "next_quote": "Next quote after the decision",
+    "trades": "Real trades (Data API)",
+    "last_quote": "Last quote before the decision (optimistic, invalid for TWAP and intrabar)",
+}
+FILL_NAMES = {"next_quote": "next quote", "trades": "real trades", "last_quote": "last quote"}
 
 BREAKDOWN_TABS = (
     ("tfs", "Timeframes"),
@@ -56,6 +107,7 @@ BREAKDOWN_TABS = (
     ("entry_bucket", "Entry price"),
     ("signal", "Signal"),
     ("smt_cycle", "SMT cycle"),
+    ("month", "Month"),
 )
 OUTCOME_LABELS = (
     ("unresolved", "Unresolved market"),
@@ -64,7 +116,10 @@ OUTCOME_LABELS = (
     ("conflict", "Signals disagree"),
     ("no_data", "No candle data"),
     ("filtered", "Filtered out"),
-    ("no_price", "No price within 120 s"),
+    ("gated", "Gated by a signal filter"),
+    ("no_price", "No quote in time (max wait)"),
+    ("no_fill", "Not enough real trades in the fill window"),
+    ("no_trades", "Real trades not synced"),
     ("above_cap", "Entry above price cap"),
     ("bets", "Bet placed"),
 )
@@ -142,6 +197,16 @@ def default_form(today: date) -> dict:
         "smt_min_corr": base.smt.min_corr,
         "smt_tol_pct": base.smt.tol_pct,
         "confluence_k": base.confluence_k,
+        "baseline": base.baseline,
+        "baseline_n": base.baseline_n,
+        "fill": base.fill,
+        "latency_s": base.latency_s,
+        "max_wait_s": base.max_wait_s,
+        "fill_window_s": base.fill_window_s,
+        "trend_filter": base.trend_filter,
+        "vol_filter": base.vol_filter,
+        "min_strength": base.min_strength,
+        "first_touch_only": base.first_touch_only,
     }
 
 
@@ -150,8 +215,12 @@ def settings_from_form(form: dict) -> BacktestSettings:
 
     Timeframes (A's and B's) are ordered by length without duplicates, rule_n and smt_rule_n
     only count for "atleast", dr_width only for an Auto PO3, max_minute only for the intrabar
-    mode (None there means the duration's default), confluence_k only after close, and a
-    filter that is empty or lists every value is no filter. Raises ValueError for a form that
+    mode (None there means the duration's default), max_wait_s only for the next_quote fill,
+    fill_window_s only for the trades fill, confluence_k only after close, min_strength and
+    first_touch_only only for the signals that read A (mid and confluence), and a
+    filter that is empty or lists every value is no filter. The baseline signal is decided
+    after close only, and its kind and n are kept only for it (n only for the kinds that look
+    back). Raises ValueError for a form that
     cannot run.
     """
     start_ts = utc_midnight(form["start_date"])
@@ -164,11 +233,15 @@ def settings_from_form(form: dict) -> BacktestSettings:
     smt_tfs = _timeframes(form["smt_tfs"], duration, "SMT timeframe")
     signal = form["signal"]
     cycles = frozenset(form["smt_cycles"])
-    if signal != "mid" and not cycles:
+    if signal in ("smt", "confluence") and not cycles:
         raise ValueError("Pick at least one SMT cycle.")
 
     po3 = _po3(form["po3"])
-    mode = form["mode"]
+    baseline = signal == "baseline"
+    mode = "after_close" if baseline else form["mode"]
+    kind = form["baseline"] if baseline else BacktestSettings.baseline
+    fill = form["fill"]
+    reads_a = signal in A_SIGNALS
     return BacktestSettings(
         asset=form["asset"],
         duration=duration,
@@ -205,7 +278,191 @@ def settings_from_form(form: dict) -> BacktestSettings:
         smt_rule=form["smt_rule"],
         smt_rule_n=_rule_n(form["smt_rule"], form["smt_rule_n"], smt_tfs, "SMT timeframe"),
         confluence_k=int(form["confluence_k"]) if mode == "after_close" else 0,
+        baseline=kind,
+        baseline_n=int(form["baseline_n"]) if baseline and kind in BASELINES_WITH_N else 1,
+        fill=fill,
+        latency_s=int(form["latency_s"]),
+        max_wait_s=int(form["max_wait_s"]) if fill == "next_quote" else BacktestSettings.max_wait_s,
+        fill_window_s=(
+            int(form["fill_window_s"]) if fill == "trades" else BacktestSettings.fill_window_s
+        ),
+        trend_filter=form["trend_filter"],
+        vol_filter=form["vol_filter"],
+        min_strength=float(form["min_strength"]) if reads_a else BacktestSettings.min_strength,
+        first_touch_only=(
+            bool(form["first_touch_only"]) if reads_a else BacktestSettings.first_touch_only
+        ),
     )
+
+
+def shown_keys(form: dict) -> set[str]:
+    """The form keys whose widgets the sidebar renders for these values; the rest are hidden."""
+    signal, mode = form["signal"], form["mode"]
+    keys = set(ALWAYS_SHOWN_KEYS)
+    keys.add("fill")
+    keys.add("latency_s")
+    if form["fill"] == "next_quote":
+        keys.add("max_wait_s")
+    if form["fill"] == "trades":
+        keys.add("fill_window_s")
+    if signal == "baseline":
+        keys.add("baseline")
+        if form["baseline"] in BASELINES_WITH_N:
+            keys.add("baseline_n")
+    else:
+        keys.add("mode")
+        if mode == "intrabar":
+            keys.add("max_minute")
+    if signal in ("mid", "confluence"):
+        keys |= set(MID_FORM_KEYS) - {"rule_n"}
+        keys |= set(A_GATE_KEYS)
+        if form["rule"] == "atleast":
+            keys.add("rule_n")
+    if signal in ("smt", "confluence"):
+        keys |= set(SMT_FORM_KEYS) - {"smt_rule_n"}
+        if form["smt_rule"] == "atleast":
+            keys.add("smt_rule_n")
+    if signal == "confluence" and mode == "after_close":
+        keys.add("confluence_k")
+    return keys
+
+
+def widget_bounds(form: dict) -> dict[str, int]:
+    """The upper bound of each number input whose bound depends on other widgets."""
+    return {
+        "max_minute": window_minutes(form["duration"]) - 1,
+        "rule_n": max(len(form["tfs"]), 1),
+        "smt_rule_n": max(len(form["smt_tfs"]), 1),
+    }
+
+
+def form_from_settings(s: BacktestSettings, base_form: dict) -> dict:
+    """The sidebar values that make settings_from_form return s again.
+
+    asset, duration, start_date, end_date and holdout_pct are the range and the market, which
+    a preset does not hold: they come from base_form. Raises ValueError for settings the form
+    cannot hold: a value outside the widget's options or bounds, or one that settings_from_form
+    would change (a non-default value of a section the signal hides, a filter that lists
+    every value). An intrabar max_minute of None is the duration's default.
+    """
+    _check_options(s, base_form["asset"])
+    defaults = default_form(date(2000, 1, 1))
+    max_minute = s.max_minute
+    if s.mode == "intrabar" and max_minute is None:
+        max_minute = default_max_minute(base_form["duration"])
+        s = replace(s, max_minute=max_minute)
+    form = {
+        **defaults,
+        **{key: base_form[key] for key in FORM_FROM_BASE},
+        "tfs": list(s.tfs),
+        "rule": s.rule,
+        "rule_n": s.rule_n,
+        "kinds": [kind for kind in KIND_OPTIONS if kind in s.mid.kinds],
+        "touch": s.mid.touch,
+        "close_rule": s.mid.close_rule,
+        "direction": s.mid.direction,
+        "po3": next(option for option in PO3_OPTIONS if option == s.po3),
+        "dr_width": s.dr_width,
+        "stake": s.stake,
+        "premium": s.premium,
+        "price_cap": s.price_cap,
+        "sessions": [name for name in SESSION_OPTIONS if name in (s.sessions or ())],
+        "hours": sorted(s.hours or ()),
+        "weekdays": sorted(s.weekdays or ()),
+        "mode": s.mode,
+        "max_minute": max_minute,
+        "signal": s.signal,
+        "smt_tfs": list(s.smt_tfs),
+        "smt_rule": s.smt_rule,
+        "smt_rule_n": s.smt_rule_n,
+        "smt_cycles": [cycle for cycle in CYCLES if cycle in s.smt.cycles],
+        "smt_state": s.smt.state,
+        "smt_min_corr": s.smt.min_corr,
+        "smt_tol_pct": s.smt.tol_pct,
+        "confluence_k": s.confluence_k,
+        "baseline": s.baseline,
+        "baseline_n": s.baseline_n,
+        "fill": s.fill,
+        "latency_s": s.latency_s,
+        "max_wait_s": s.max_wait_s,
+        "fill_window_s": s.fill_window_s,
+        "trend_filter": s.trend_filter,
+        "vol_filter": s.vol_filter,
+        "min_strength": s.min_strength,
+        "first_touch_only": s.first_touch_only,
+    }
+    shown = shown_keys(form)
+    for key in defaults:
+        if key not in shown and key not in FORM_FROM_BASE:
+            form[key] = defaults[key]  # a hidden widget reads as its default
+    probe = settings_from_form(
+        {**form, "start_date": date(2000, 1, 1), "end_date": date(2000, 1, 2)}
+    )
+    expected = replace(
+        s,
+        asset=probe.asset,
+        duration=probe.duration,
+        start_ts=probe.start_ts,
+        end_ts=probe.end_ts,
+        holdout_frac=probe.holdout_frac,
+    )
+    if probe != expected:
+        changed = [
+            name for name in vars(expected) if getattr(probe, name) != getattr(expected, name)
+        ]
+        raise ValueError(_unholdable_message(changed, shown))
+    return form
+
+
+def _unholdable_message(changed: list[str], shown: set[str]) -> str:
+    message = f"the sidebar cannot hold these settings as they are, differing in: {changed}"
+    hidden = [name for name in changed if not set(WIDGETS_OF.get(name, (name,))) <= shown]
+    if hidden:
+        message += f"; a section the signal hides always reads as its defaults: {hidden}"
+    return message
+
+
+def _check_options(s: BacktestSettings, asset: str) -> None:
+    choices = {
+        "rule": (s.rule, RULE_LABELS),
+        "touch": (s.mid.touch, TOUCH_OPTIONS),
+        "close_rule": (s.mid.close_rule, CLOSE_RULE_OPTIONS),
+        "direction": (s.mid.direction, DIRECTION_OPTIONS),
+        "po3": (s.po3, PO3_OPTIONS),
+        "dr_width": (s.dr_width, DR_WIDTH),
+        "signal": (s.signal, SIGNAL_LABELS),
+        "mode": (s.mode, MODE_LABELS),
+        "smt_rule": (s.smt_rule, RULE_LABELS),
+        "smt_state": (s.smt.state, SMT_STATE_LABELS),
+        "baseline": (s.baseline, BASELINE_LABELS),
+        "fill": (s.fill, FILL_LABELS),
+        "trend_filter": (s.trend_filter, TREND_LABELS),
+        "vol_filter": (s.vol_filter, VOL_LABELS),
+    }
+    for name, (value, options) in choices.items():
+        if value not in options:
+            raise ValueError(f"{name} {value!r} is not one of {list(options)}")
+    lists = {
+        "kinds": (s.mid.kinds, KIND_OPTIONS),
+        "smt_cycles": (s.smt.cycles, CYCLES),
+        "sessions": (s.sessions or (), SESSION_OPTIONS),
+        "hours": (s.hours or (), range(24)),
+        "weekdays": (s.weekdays or (), range(len(WEEKDAY_NAMES))),
+    }
+    for name, (values, options) in lists.items():
+        unknown = sorted(value for value in values if value not in options)
+        if unknown:
+            raise ValueError(f"{name} {unknown} are not among {list(options)}")
+    bounds = (
+        ("stake", s.stake, STAKE_MIN, None),
+        ("premium", s.premium, 0.0, PREMIUM_MAX),
+        ("price_cap", s.price_cap, *PRICE_CAP_RANGE),
+        ("smt_min_corr", s.smt.min_corr, 1, len(CORRELATES[asset])),
+        ("smt_tol_pct", s.smt.tol_pct, 0.0, None),
+    )
+    for name, value, low, high in bounds:
+        if value < low or (high is not None and value > high):
+            raise ValueError(f"{name} {value} is outside the sidebar's range")
 
 
 def window_minutes(duration: str) -> int:
@@ -231,6 +488,9 @@ def smt_cycles_note(cycles: frozenset[str], tfs: tuple[str, ...]) -> str | None:
     return f"Cycles that run on none of the selected timeframes and never fire: {', '.join(idle)}."
 
 
+_DEFAULTS = {field.name: field.default for field in fields(BacktestSettings)}
+
+
 def holdout_from(s: BacktestSettings) -> float:
     return s.start_ts + (1 - s.holdout_frac) * (s.end_ts - s.start_ts)
 
@@ -243,10 +503,12 @@ def describe_settings(s: BacktestSettings) -> str:
         f"{s.asset.upper()} {s.duration}, {_utc_text(s.start_ts)} to {_utc_text(s.end_ts)} UTC",
         f"decided {decided}",
         f"signal: {SIGNAL_LABELS[s.signal]}",
-        *(_mid_parts(s) if s.signal != "smt" else []),
-        *(_smt_parts(s) if s.signal != "mid" else []),
+        *(_mid_parts(s) if s.signal in ("mid", "confluence") else []),
+        *(_smt_parts(s) if s.signal in ("smt", "confluence") else []),
+        *([_baseline_part(s)] if s.signal == "baseline" else []),
         f"stake ${s.stake:g}, premium {s.premium:g}, price cap {s.price_cap:g}",
         f"holdout {s.holdout_frac * 100:g}%",
+        _fill_part(s),
     ]
     filters = []
     if s.sessions is not None:
@@ -257,7 +519,32 @@ def describe_settings(s: BacktestSettings) -> str:
         filters.append("weekdays " + ", ".join(WEEKDAY_NAMES[day] for day in sorted(s.weekdays)))
     if filters:
         parts.append("filters: " + ", ".join(filters))
+    gates = _gate_parts(s)
+    if gates:
+        parts.append("gates: " + ", ".join(gates))
     return " | ".join(parts)
+
+
+def _fill_part(s: BacktestSettings) -> str:
+    text = f"fill: {FILL_NAMES[s.fill]}, latency {s.latency_s} s"
+    if s.max_wait_s != _DEFAULTS["max_wait_s"]:
+        text += f", max wait {s.max_wait_s} s"
+    if s.fill_window_s != _DEFAULTS["fill_window_s"]:
+        text += f", fill window {s.fill_window_s} s"
+    return text
+
+
+def _gate_parts(s: BacktestSettings) -> list[str]:
+    gates = []
+    if s.trend_filter != "off":
+        gates.append(f"trend {s.trend_filter}")
+    if s.vol_filter != "off":
+        gates.append(f"volatility {s.vol_filter}")
+    if s.min_strength > 0:
+        gates.append(f"min strength {s.min_strength:g}")
+    if s.first_touch_only:
+        gates.append("first touch only")
+    return gates
 
 
 def _mid_parts(s: BacktestSettings) -> list[str]:
@@ -269,6 +556,11 @@ def _mid_parts(s: BacktestSettings) -> list[str]:
         f"{s.mid.direction} on {s.mid.touch} touch, close {s.mid.close_rule}, levels {kinds}",
         po3,
     ]
+
+
+def _baseline_part(s: BacktestSettings) -> str:
+    text = f"Baseline: {BASELINE_LABELS[s.baseline]}"
+    return f"{text} (n={s.baseline_n})" if s.baseline in BASELINES_WITH_N else text
 
 
 def _smt_parts(s: BacktestSettings) -> list[str]:
@@ -363,6 +655,7 @@ def summary_tiles(summary: dict) -> list[tuple[str, str]]:
         ("win rate", fmt_pct(summary["win_rate"])),
         ("break-even", fmt_pct(summary["break_even"])),
         ("p-value", fmt_p(summary["p_value"])),
+        ("p (day bootstrap)", fmt_p(summary["p_boot"])),
         ("PnL", fmt_money(summary["pnl"])),
         ("ROI", fmt_pct(summary["roi"])),
         ("max DD", fmt_money(summary["max_drawdown"])),
@@ -382,18 +675,16 @@ def summary_note(summary: dict) -> str:
     )
 
 
-def stale_quote_share(bets: pd.DataFrame) -> float:
+def fill_note(bets: pd.DataFrame, fill: str) -> str | None:
+    if fill == "last_quote":
+        return LAST_QUOTE_NOTE
     if bets.empty:
-        return math.nan
-    return float((bets["entry_age_s"] > STALE_QUOTE_S).mean())
-
-
-def approximation_note(bets: pd.DataFrame) -> str | None:
-    share = stale_quote_share(bets)
-    if share > APPROX_WARN_ABOVE:
+        return None
+    share = float((bets["entry_delay_s"] > LATE_FILL_S).mean())
+    if share > LATE_FILL_WARN_ABOVE:
         return (
-            f"Entry prices are approximate: {fmt_pct(share)} of bets use a quote "
-            f"older than {STALE_QUOTE_S} s"
+            f"{fmt_pct(share)} of bets were filled more than {LATE_FILL_S} s after the "
+            "decision; their prices include later moves (conservative)."
         )
     return None
 
@@ -437,6 +728,28 @@ def empty_breakdown_note(sample: pd.DataFrame, by: str) -> str:
     if len(sample) and by in sample and sample[by].isna().all():
         return NO_LEVEL_NOTE  # groupby drops the null keys of bets that have no level
     return NO_BETS_NOTE
+
+
+def coverage_block_message(share: float) -> str | None:
+    if math.isnan(share):
+        return NO_CLOSED_WINDOW
+    if share >= COVERAGE_MIN:
+        return None
+    return (
+        f"Only {floor_pct(share)} of the range's windows are synced "
+        f"(minimum {COVERAGE_MIN_TEXT}). Press Sync data, or tick 'Run anyway on partial data'."
+    )
+
+
+def coverage_view(months: pd.DataFrame) -> pd.DataFrame:
+    return pd.DataFrame(
+        {
+            "Month": months["month"],
+            "Expected": months["expected"],
+            "Stored": months["stored"],
+            "Share (%)": months["share"] * 100,
+        }
+    )
 
 
 def coverage(counts: dict[str, int]) -> float:
@@ -490,6 +803,58 @@ def breakdown_view(table: pd.DataFrame, by: str) -> pd.DataFrame:
     )
 
 
+def in_sample_bets(bets: pd.DataFrame) -> pd.DataFrame:
+    """The bets before the holdout; all of them when the frame has no holdout column."""
+    if "holdout" not in bets:
+        return bets
+    return bets[~bets["holdout"].astype(bool)]
+
+
+def accuracy_tiles(values: dict) -> list[tuple[str, str]]:
+    """Label and text of the accuracy tiles: the hit rate against 0.5 and against the price."""
+    low, high = values["excess_ci_low"], values["excess_ci_high"]
+    return [
+        ("n", str(values["n"])),
+        ("hit rate", fmt_pct(values["hit_rate"])),
+        ("p vs 0.5", fmt_p(values["p_vs_half"])),
+        ("excess over price", _fmt_pp(values["excess"])),
+        ("excess 95% CI", f"{_fmt_pp(low)} to {_fmt_pp(high)}"),
+    ]
+
+
+def _fmt_pp(fraction: float) -> str:
+    return "n/a" if math.isnan(fraction) else f"{fraction * 100:+.1f} pp"
+
+
+def conditions_view(table: pd.DataFrame) -> pd.DataFrame:
+    """The condition table for display: groups as text, flagged rows first (then by q)."""
+    ordered = table.assign(_rank=table["q"].fillna(float("inf"))).sort_values(
+        ["flagged", "_rank"], ascending=[False, True], kind="stable"
+    )
+    return pd.DataFrame(
+        {
+            "Condition": ordered["condition"].astype(str),
+            "Group": ordered["group"].map(str),
+            "n": ordered["n"],
+            "Hit rate (%)": ordered["hit_rate"] * 100,
+            "Excess (pp)": ordered["excess"] * 100,
+            "p vs rest": ordered["p_vs_rest"],
+            "q": ordered["q"],
+            "Stands out": ordered["flagged"].map({True: "yes", False: ""}),
+        }
+    ).reset_index(drop=True)
+
+
+def horizon_view(table: pd.DataFrame) -> pd.DataFrame:
+    return pd.DataFrame(
+        {
+            "k (1 = the bet's own window)": table["k"],
+            "n": table["n"],
+            "Hit rate (%)": table["hit_rate"] * 100,
+        }
+    )
+
+
 def ordered_trades(bets: pd.DataFrame) -> pd.DataFrame:
     return bets.sort_values("start_ts", kind="stable").reset_index(drop=True)
 
@@ -512,7 +877,7 @@ def trades_view(ordered: pd.DataFrame) -> pd.DataFrame:
             "Level": ordered["kind"],
             "Mid": ordered["mid"],
             "Entry": ordered["entry"],
-            "Quote age (s)": ordered["entry_age_s"],
+            "Fill delay (s)": ordered["entry_delay_s"],
             "Fee/share": ordered["fee_ps"],
             "Result": ordered["won"].map({True: "Win", False: "Loss"}),
             "PnL": ordered["pnl"],
@@ -556,11 +921,12 @@ def drilldown_timeframes(bet: pd.Series, s: BacktestSettings) -> tuple[list[str]
 
     The grid is A's (s.tfs) for the mid and confluence signals and B's (s.smt_tfs) for smt. It
     starts on the largest timeframe that fired on that side, read off the bet's tfs text, which
-    is "1m+5m" or, for confluence, "A:1m+5m|B:5m" (the side before the bar is A's).
+    is "1m+5m" or, for confluence, "A:1m+5m|B:5m" (the side before the bar is A's). A baseline
+    bet (tfs "baseline:up") fired none, so it starts on the largest offered.
     """
     offered = s.smt_tfs if s.signal == "smt" else s.tfs
-    fired = bet["tfs"].split("|")[0].removeprefix("A:")
-    return list(offered), fired.split("+")[-1]
+    fired = bet["tfs"].split("|")[0].removeprefix("A:").split("+")[-1]
+    return list(offered), fired if fired in offered else offered[-1]  # a baseline bet fires none
 
 
 def smt_line_of(bet: pd.Series) -> tuple[float, float, float, float] | None:
@@ -787,3 +1153,23 @@ def _is_touched(bet: pd.Series, band: Band) -> bool:
 def _price_at(candles: pd.DataFrame, decision_ts: int) -> float:
     before = candles[candles["ts"] < decision_ts]
     return float(before["close"].iloc[-1]) if len(before) else float(candles["open"].iloc[0])
+
+
+def ordered_jobs(jobs: list[JobState]) -> list[JobState]:
+    """Running jobs first; each group keeps its order (list_jobs gives newest first)."""
+    return sorted(jobs, key=lambda job: job.state != RUNNING)
+
+
+def job_fraction(job: JobState) -> float:
+    if job.total <= 0:
+        return 0.0
+    return min(max(job.done / job.total, 0.0), 1.0)
+
+
+def job_line(job: JobState) -> str:
+    parts = [f"{job.kind or 'job'} {job.id}", job.state]
+    if job.message:
+        parts.append(job.message)
+    if job.error:
+        parts.append(job.error)
+    return " - ".join(parts)

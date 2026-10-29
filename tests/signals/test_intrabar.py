@@ -100,6 +100,7 @@ def test_closed_partial_equals_mid_reaction_series(tf):
             assert reading.dir == combined_dirs[decision_ts]
             assert reading.detail["kind"] == row["kind"]
             assert reading.detail["mid"] == pytest.approx(row["mid"], nan_ok=True)
+            assert reading.detail["strength"] == pytest.approx(row["strength"], nan_ok=True)
             compared += 1
             fired += reading.dir not in (0, CONFLICT_DIR)
             conflicts += reading.dir == CONFLICT_DIR
@@ -131,7 +132,7 @@ def test_forming_reaction_fires_before_close():
     readings = {minute: source.at(bar_ts + 60 * minute) for minute in range(1, 6)}
 
     assert readings[2].dir == 0
-    assert readings[3] == TfReading(1, {"kind": "RHRL", "mid": 4131.0})
+    assert readings[3] == TfReading(1, {"kind": "RHRL", "mid": 4131.0, "strength": pytest.approx(4 / 9)})
     assert readings[4].dir == 0
     assert readings[5].dir == 0 and readings[5].detail["kind"] is None
     closed_row = mid_reaction_series(resample(frame, "5m"), 300, MidReactionCfg(), po3=81).iloc[1]
@@ -177,7 +178,7 @@ def test_bar_after_a_gap_is_judged_on_the_last_closed_bar_before_it():
     reading = source.at(BASE + 60 * 15)
 
     assert series.iloc[1]["dir"] == 1
-    assert reading == TfReading(1, {"kind": "RHRL", "mid": 4131.0})
+    assert reading == TfReading(1, {"kind": "RHRL", "mid": 4131.0, "strength": 1.0})
 
 
 def test_first_bar_has_no_previous_bar_to_judge_on():
@@ -206,7 +207,7 @@ def test_repeating_a_decision_ts_is_allowed():
 
     second = source.at(BASE + 60 * 8)
 
-    assert first == second == TfReading(1, {"kind": "RHRL", "mid": 4131.0})
+    assert first == second == TfReading(1, {"kind": "RHRL", "mid": 4131.0, "strength": pytest.approx(4 / 9)})
 
 
 def test_decision_ts_must_be_a_minute():

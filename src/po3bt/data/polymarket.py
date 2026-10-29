@@ -12,6 +12,8 @@ from po3bt.timeutil import NY
 
 GAMMA_URL = "https://gamma-api.polymarket.com/events"
 CLOB_URL = "https://clob.polymarket.com/prices-history"
+DATA_API_URL = "https://data-api.polymarket.com/trades"
+TRADES_PAGE = 500
 
 REQUEST_TIMEOUT_S = 30
 USER_AGENT = "po3bt/0.1 (+polymarket backtester)"
@@ -23,7 +25,13 @@ RETRYABLE_ERRORS = (
     requests.exceptions.ContentDecodingError,
 )
 
-LONG_NAMES = {"btc": "bitcoin", "eth": "ethereum", "sol": "solana"}
+LONG_NAMES = {
+    "btc": "bitcoin",
+    "eth": "ethereum",
+    "sol": "solana",
+    "xrp": "xrp",
+    "doge": "dogecoin",
+}
 WINDOW_S = {"5m": 300, "15m": 900, "1h": 3600}
 MONTHS = (
     "january", "february", "march", "april", "may", "june",
@@ -59,7 +67,7 @@ class Market:
     fee_known: bool  # False when fees are not disabled but the feeSchedule is missing or unusable
 
 
-def _window_seconds(duration: str) -> int:
+def window_seconds(duration: str) -> int:
     try:
         return WINDOW_S[duration]
     except KeyError:
@@ -74,7 +82,7 @@ def slug_for(asset: str, duration: str, start_ts: int) -> str:
     """
     if asset not in LONG_NAMES:
         raise ValueError(f"unknown asset: {asset!r}")
-    _window_seconds(duration)
+    window_seconds(duration)
     if duration != "1h":
         return f"{asset}-updown-{duration}-{start_ts}"
     local = datetime.fromtimestamp(start_ts, tz=NY)
@@ -90,7 +98,7 @@ def window_starts(duration: str, start_ts: int, end_ts: int) -> list[int]:
     New York offsets are whole hours, so every UTC top-of-hour is a New York top-of-hour
     and the hourly grid needs no timezone handling.
     """
-    step = _window_seconds(duration)
+    step = window_seconds(duration)
     first = -(-start_ts // step) * step
     return list(range(first, end_ts, step))
 
@@ -200,6 +208,22 @@ def parse_event(event: dict) -> Market | None:
         raise MalformedEvent(f"malformed event {slug!r}: {exc!r}") from exc
 
 
+_TRADE_OUTCOMES = {"Up": 1, "Down": 0}
+
+
+def _parse_trade(item: object, condition_id: str) -> tuple[int, int, str, float, float]:
+    try:
+        return (
+            int(item["timestamp"]),
+            _TRADE_OUTCOMES[item["outcome"]],
+            str(item["side"]),
+            float(item["price"]),
+            float(item["size"]),
+        )
+    except (KeyError, TypeError, ValueError, OverflowError) as exc:
+        raise PermanentFetchError(f"trades of {condition_id!r}: unreadable trade") from exc
+
+
 class _TokenBucket:
     """Spaces requests at least 1/rate seconds apart.
 
@@ -235,6 +259,7 @@ class PolymarketClient:
         session: requests.Session | None = None,
         max_rps_gamma: float = 35,  # 70% of the documented 500 req/10s
         max_rps_clob: float = 70,  # 70% of 1000 req/10s
+        max_rps_data: float = 10,
         sleep: Callable[[float], None] = time.sleep,
         clock: Callable[[], float] = time.monotonic,
     ) -> None:
@@ -242,6 +267,7 @@ class PolymarketClient:
         self._sleep = sleep
         self._gamma_bucket = _TokenBucket(max_rps_gamma, clock, sleep)
         self._clob_bucket = _TokenBucket(max_rps_clob, clock, sleep)
+        self._data_bucket = _TokenBucket(max_rps_data, clock, sleep)
 
     def fetch_event(self, slug: str) -> dict | None:
         """The Gamma event with this slug, or None when no such event exists."""
@@ -261,6 +287,33 @@ class PolymarketClient:
             return [(int(point["t"]), float(point["p"])) for point in history]
         except (KeyError, TypeError, ValueError, OverflowError) as exc:
             raise PermanentFetchError(f"prices of {up_token!r}: unreadable point") from exc
+
+    def fetch_trades(
+        self, condition_id: str, since_ts: int, page_size: int = TRADES_PAGE
+    ) -> list[tuple[int, int, str, float, float]]:
+        """The taker trades (t, outcome 1 Up / 0 Down, side, price, size) with t >= since_ts.
+
+        The Data API lists trades newest first, so pages are read until one is empty, short, or
+        reaches back before since_ts. The result is sorted by t.
+        """
+        trades: list[tuple[int, int, str, float, float]] = []
+        offset = 0
+        while True:
+            params = {
+                "market": condition_id,
+                "takerOnly": "true",
+                "limit": page_size,
+                "offset": offset,
+            }
+            page = self._get_json(self._data_bucket, DATA_API_URL, params)
+            if not isinstance(page, list):
+                raise PermanentFetchError(f"trades of {condition_id!r}: expected a list")
+            rows = [_parse_trade(item, condition_id) for item in page]
+            trades.extend(row for row in rows if row[0] >= since_ts)
+            if len(rows) < page_size or min(row[0] for row in rows) < since_ts:
+                break
+            offset += page_size
+        return sorted(trades, key=lambda row: row[0])
 
     def _get_json(self, bucket: _TokenBucket, url: str, params: dict) -> object:
         """GET url and decode the JSON body, retrying 429, 5xx and RETRYABLE_ERRORS.
