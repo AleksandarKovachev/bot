@@ -41,18 +41,27 @@ def bull_bar(ts, low, corr_low, close=None):
     return ts, FLAT_HIGH, low, close, list(FLAT_CORR_HIGH[: len(corr_low)]), list(corr_low)
 
 
+def warm_bar(n_corr=2, ts=None):
+    # A cycle's first window is partial and never a reference (v29.6), so every scenario starts
+    # with this one neutral bar in the window before A. Far above and below every later value,
+    # it agrees with every correlate, so A itself diverges from nothing.
+    ts = bar_ts(-1, 2) if ts is None else ts
+    return ts, 1000.0, 1.0, 500.0, [1000.0] * n_corr, [1.0] * n_corr
+
+
 def window_a(n_corr=2):
     # Window A of the bear scenarios: the chart high 100 is on bar 2, where every correlate peaks.
     corr = ((48.0, 68.0, 28.0), (50.0, 70.0, 30.0), (49.0, 69.0, 29.0))
     highs = (98.0, 100.0, 99.0)
-    return [bear_bar(bar_ts(0, m), highs[m], corr[m][:n_corr]) for m in range(3)]
+    bars = [bear_bar(bar_ts(0, m), highs[m], corr[m][:n_corr]) for m in range(3)]
+    return [warm_bar(n_corr), *bars]
 
 
 def bull_window_a():
     # Window A of the bull scenarios: the chart low 90 is on bar 2, where both correlates bottom.
     corr = ((42.0, 62.0), (40.0, 60.0), (41.0, 61.0))
     lows = (92.0, 90.0, 91.0)
-    return [bull_bar(bar_ts(0, m), lows[m], corr[m]) for m in range(3)]
+    return [warm_bar(), *(bull_bar(bar_ts(0, m), lows[m], corr[m]) for m in range(3))]
 
 
 def bull_window_b():
@@ -67,6 +76,11 @@ def bear_window_b(n_corr=2, corr_b0=None):
     return [
         bear_bar(bar_ts(1, m), 101.0 - m, [h - m for h in corr_b0]) for m in range(3)
     ]
+
+
+def two_sided_bar(ts, high, low, corr_high, corr_low, close=None):
+    close = (high + low) / 2 if close is None else close
+    return ts, high, low, close, list(corr_high), list(corr_low)
 
 
 def run(engine, bars):
@@ -341,9 +355,95 @@ def test_reverse_bull_smt_has_no_catch_up_and_ends_on_close_break():
     assert not close_break.chart_bull[CI_3M] and close_break.line_bull[CI_3M] is None
 
 
+def test_first_window_seen_is_never_a_reference():
+    # v29.6: the engine cannot know whether the window it starts in is complete, so it is no
+    # reference even when the first bar opens it. B's higher high against A forms nothing; C's
+    # against B does (correlate 1 makes a lower high, 48 < 49).
+    engine = SmtEngine(TF_1M, 2, THREE_M)
+    run(engine, window_a()[1:])
+
+    against_a = run(engine, bear_window_b())
+    against_b = engine.step(*bear_bar(bar_ts(2), 102.0, (48.0, 72.0)))
+
+    assert not any(step.forming_bear[CI_3M] or step.chart_bear[CI_3M] for step in against_a)
+    assert against_b.forming_bear[CI_3M] and against_b.new_bear[CI_3M]
+    assert against_b.n_bear[CI_3M] == 1
+    assert against_b.line_bear[CI_3M] == SmtLine(bar_ts(2), bar_ts(1), 101.0, bar_ts(2), 102.0)
+
+
+@pytest.mark.parametrize(
+    "inverted, slot2_low_b, forms",
+    [((False, True), 61.0, True), ((False, True), 59.0, False), ((), 61.0, False)],
+)
+def test_inverted_correlate_confirms_a_higher_high_with_a_lower_low(inverted, slot2_low_b, forms):
+    # Slot 2 moves opposite to the chart (a dollar index against gold), so the chart's higher high
+    # needs its LOWER low; its higher high 81 confirms only a normal correlate. The chart low stays
+    # at 90, so the bull pass sees no change.
+    engine = SmtEngine(TF_1M, 2, THREE_M, inverted=inverted)
+    engine.step(*warm_bar(ts=bar_ts(-1)))
+    engine.step(*two_sided_bar(bar_ts(0), 100.0, 90.0, (50.0, 80.0), (40.0, 60.0)))
+
+    step = engine.step(*two_sided_bar(bar_ts(1), 101.0, 90.0, (51.0, 81.0), (41.0, slot2_low_b)))
+
+    assert step.forming_bear[CI_3M] is forms
+    assert step.n_bear[CI_3M] == int(forms)
+    assert not step.forming_bull[CI_3M]
+
+
+@pytest.mark.parametrize("inverted, forms", [((False, True), True), ((), False)])
+def test_inverted_correlate_confirms_a_lower_low_with_a_higher_high(inverted, forms):
+    # The bull mirror: the chart's lower low 89 needs slot 2's higher high; it makes a lower high
+    # 79 (and a lower low 59, which only a normal correlate would count as agreement).
+    engine = SmtEngine(TF_1M, 2, THREE_M, inverted=inverted)
+    engine.step(*warm_bar(ts=bar_ts(-1)))
+    engine.step(*two_sided_bar(bar_ts(0), 100.0, 90.0, (50.0, 80.0), (40.0, 60.0)))
+
+    step = engine.step(*two_sided_bar(bar_ts(1), 100.0, 89.0, (50.0, 79.0), (39.0, 59.0)))
+
+    assert step.forming_bull[CI_3M] is forms
+    assert step.n_bull[CI_3M] == int(forms)
+    assert not step.forming_bear[CI_3M]
+
+
+def test_inverted_correlate_catches_up_by_taking_its_old_low():
+    # B: the bear SMT of slot 2 (its low 61 stays above A's 60). At the rollover it is protected
+    # with slot 2's level 60; correlate 1 confirmed (51 > 50) and has none. In C the chart holds
+    # B's high 101 exactly, so no new SMT can form: 60.5 keeps the line, 59.5 is the catch-up.
+    engine = SmtEngine(TF_1M, 2, THREE_M, inverted=(False, True))
+    engine.step(*warm_bar(ts=bar_ts(-1)))
+    engine.step(*two_sided_bar(bar_ts(0), 100.0, 90.0, (50.0, 80.0), (40.0, 60.0)))
+    standing = engine.step(*two_sided_bar(bar_ts(1), 101.0, 90.0, (51.0, 81.0), (41.0, 61.0)))
+
+    short = engine.step(*two_sided_bar(bar_ts(2, 0), 101.0, 90.0, (50.0, 80.0), (41.0, 60.5), 92.0))
+    taken = engine.step(*two_sided_bar(bar_ts(2, 1), 101.0, 90.0, (50.0, 80.0), (41.0, 59.5), 92.0))
+
+    assert standing.forming_bear[CI_3M] and standing.n_bear[CI_3M] == 1
+    assert short.chart_bear[CI_3M] and not short.forming_bear[CI_3M]
+    assert short.line_bear[CI_3M].id_ts == bar_ts(1)
+    assert not taken.chart_bear[CI_3M] and taken.line_bear[CI_3M] is None
+
+
+def test_correlates_without_an_inverted_flag_are_normal():
+    # One flag for two correlates: slot 1 is inverted (its lower low 39 confirms the higher high)
+    # and slot 2 is normal, so its lower high 79 is the one divergence.
+    engine = SmtEngine(TF_1M, 2, THREE_M, inverted=(True,))
+    engine.step(*warm_bar(ts=bar_ts(-1)))
+    engine.step(*two_sided_bar(bar_ts(0), 100.0, 90.0, (50.0, 80.0), (40.0, 60.0)))
+
+    step = engine.step(*two_sided_bar(bar_ts(1), 101.0, 90.0, (51.0, 79.0), (39.0, 60.0)))
+
+    assert step.forming_bear[CI_3M] and step.n_bear[CI_3M] == 1
+
+
+def test_more_inverted_flags_than_correlates_is_rejected():
+    with pytest.raises(ValueError, match="inverted"):
+        SmtEngine(TF_1M, 1, THREE_M, inverted=(False, True))
+
+
 @pytest.mark.parametrize("tol_pct, forms", [(0.0, True), (0.5, False)])
 def test_tolerance_hides_small_divergence(tol_pct, forms):
     engine = SmtEngine(TF_1M, 2, THREE_M, tol_pct=tol_pct)
+    engine.step(*warm_bar(ts=bar_ts(-1)))
     engine.step(*bear_bar(bar_ts(0), 100.0, (1000.0, 70.0)))
 
     step = engine.step(*bear_bar(bar_ts(1), 101.0, (999.0, 71.0)))
@@ -359,6 +459,7 @@ def test_sess_option_a_uses_higher_of_asia_and_london_high():
     london_high_ts = asia_open + 9 * 3600
     ny_open = asia_open + 12 * 3600
     engine = SmtEngine(TF_15M, 2, frozenset({"SESS"}))
+    engine.step(*warm_bar(ts=asia_open - TF_15M))   # 18:45: Asia is then a full window
     for ts in range(asia_open, ny_open, TF_15M):
         if ts == asia_high_ts:
             engine.step(*bear_bar(ts, 110.0, (55.0, 75.0)))
@@ -429,6 +530,7 @@ def test_peek_equals_step_without_close_break():
 @pytest.mark.parametrize("corr2_a, corr2_b", [(NAN, 10.0), (70.0, NAN)])
 def test_nan_correlate_never_diverges(corr2_a, corr2_b):
     engine = SmtEngine(TF_1M, 2, THREE_M)
+    engine.step(*warm_bar(ts=bar_ts(-1)))
     engine.step(*bear_bar(bar_ts(0), 100.0, (50.0, corr2_a)))
 
     step = engine.step(*bear_bar(bar_ts(1), 101.0, (51.0, corr2_b)))
@@ -453,13 +555,14 @@ def test_align_correlates_forward_fills_gaps_and_leaves_leading_nan():
     np.testing.assert_array_equal(lows[:, 1], [5.0, 6.0, 7.0, 8.0])
 
 
-def test_smt_series_equals_stepping_engine():
+@pytest.mark.parametrize("inverted", [(), (False, True, False)])
+def test_smt_series_equals_stepping_engine(inverted):
     chart, corr = walk_frames(seed=9, n=576, tf_secs=TF_5M, start_ts=T0, n_corr=3)
     # One correlate lists late and one misses bars, so the aligned values hold NaN and repeats.
     corr = [corr[0].iloc[40:], corr[1].drop(index=range(100, 400, 7)), corr[2]]
-    engine = SmtEngine(TF_5M, 3, DEFAULT_CYCLES)
+    engine = SmtEngine(TF_5M, 3, DEFAULT_CYCLES, inverted=inverted)
 
-    series = smt_series(chart, corr, TF_5M, DEFAULT_CYCLES)
+    series = smt_series(chart, corr, TF_5M, DEFAULT_CYCLES, inverted=inverted)
     steps = [engine.step(*bar) for bar in bar_rows(chart, corr)]
 
     np.testing.assert_array_equal(series.ts, chart["ts"].to_numpy())

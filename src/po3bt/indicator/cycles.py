@@ -1,6 +1,10 @@
-"""NY cycle clock and cycle ids: a port of the indicator's Pine v6 SMT setup (ICT PO3, lines 1126-1136 and 2688-2705).
+"""NY cycle clock and cycle ids: a port of the SMT setup of the ICT SMT Cycles indicator (v29.6).
 
-Every id is computed from the bar's OPEN time in America/New_York, so the clock follows DST.
+Every id is computed from the bar's OPEN time in America/New_York, so the clock follows DST. An id
+only has to change exactly at its cycle's boundary, because the engine compares it with the
+previous bar's. sess_day is an absolute day number, so the 3M ... D ids carry no year term (v27.11
+added the calendar year, which split every intraday window and the Day window at 00:00 NY on
+Jan 1); the Week id uses the ISO week-year, so a week that starts in December keeps its id on Jan 1.
 """
 
 import math
@@ -16,7 +20,8 @@ CYCLES: tuple[str, ...] = ("3M", "10M", "30M", "90M", "AM/PM", "SESS", "D", "W",
 NC = 11
 # Pine min_ok (L2693): a cycle runs only where the chart bar is at most this many minutes.
 MIN_OK_MINUTES: tuple[int, ...] = (2, 5, 15, 30, 60, 60, 1440, 10080, 43200, 131040, 525600)
-# The Pine input defaults (i_smt_*).
+# The cycles the backtester runs: the v27.11 Pine input defaults (i_smt_*). ICT SMT Cycles v29.x
+# turns 3m and 10m off by default; tick them for a parity export (docs/parity.md).
 DEFAULT_CYCLES = frozenset({"3M", "10M", "30M", "90M", "AM/PM", "SESS", "D", "W"})
 # The longest window of each cycle, in seconds; used for warm-up.
 CYCLE_SPAN_S: dict[str, int] = {
@@ -53,7 +58,7 @@ def cycle_ids(ts: int) -> tuple[int, ...]:
     local = datetime.fromtimestamp(ts, tz=NY)
     yr = local.year
     mo = local.month
-    wk = local.isocalendar().week
+    iso = local.isocalendar()
     ny_mins = local.hour * 60 + local.minute
     # Minutes from 19:00 NY.
     mfo = ny_mins - _SESSION_ROLL_MINS if ny_mins >= _SESSION_ROLL_MINS else ny_mins + 300
@@ -62,15 +67,16 @@ def cycle_ids(ts: int) -> tuple[int, ...]:
     sess_day = day_key + 1 if ny_mins >= _SESSION_ROLL_MINS else day_key
     am_pm = 0 if 720 <= mfo < 990 else 1 if 990 <= mfo < 1260 else -1
     sess = 0 if mfo < 450 else 1 if mfo < 720 else 2 if mfo < 1260 else -1
+    # The slot multipliers stay above the slot count per day: 480, 144, 48, 16, 3, 4.
     return (
-        mfo // 3 + sess_day * 500 + yr * 200000,
-        mfo // 10 + sess_day * 200 + yr * 80000,
-        mfo // 30 + sess_day * 100 + yr * 40000,
-        mfo // 90 + sess_day * 20 + yr * 8000,
-        am_pm + sess_day * 10 + yr * 4000,
-        sess + sess_day * 10 + yr * 4000,
-        sess_day + yr * 400,
-        wk + yr * 60,
+        mfo // 3 + sess_day * 500,
+        mfo // 10 + sess_day * 200,
+        mfo // 30 + sess_day * 100,
+        mfo // 90 + sess_day * 20,
+        am_pm + sess_day * 10,
+        sess + sess_day * 10,
+        sess_day,
+        iso.week + iso.year * 60,
         mo + yr * 20,
         math.ceil(mo / 3.0) + yr * 10,
         yr,
@@ -86,21 +92,23 @@ def cycle_id_matrix(ts: np.ndarray) -> np.ndarray:
     ny_mins = wall_secs % 86400 // 60
     yr = local.year.to_numpy(dtype=np.int64)
     mo = local.month.to_numpy(dtype=np.int64)
-    wk = local.isocalendar().week.to_numpy(dtype=np.int64)
+    iso = local.isocalendar()
+    wk = iso["week"].to_numpy(dtype=np.int64)
+    wk_yr = iso["year"].to_numpy(dtype=np.int64)
     after_roll = ny_mins >= _SESSION_ROLL_MINS
     mfo = np.where(after_roll, ny_mins - _SESSION_ROLL_MINS, ny_mins + 300)
     sess_day = np.where(after_roll, day_key + 1, day_key)
     am_pm = np.where((mfo >= 720) & (mfo < 990), 0, np.where((mfo >= 990) & (mfo < 1260), 1, -1))
     sess = np.where(mfo < 450, 0, np.where(mfo < 720, 1, np.where(mfo < 1260, 2, -1)))
     ids = np.empty((len(seconds), NC), dtype=np.int64)
-    ids[:, 0] = mfo // 3 + sess_day * 500 + yr * 200000
-    ids[:, 1] = mfo // 10 + sess_day * 200 + yr * 80000
-    ids[:, 2] = mfo // 30 + sess_day * 100 + yr * 40000
-    ids[:, 3] = mfo // 90 + sess_day * 20 + yr * 8000
-    ids[:, 4] = am_pm + sess_day * 10 + yr * 4000
-    ids[:, 5] = sess + sess_day * 10 + yr * 4000
-    ids[:, 6] = sess_day + yr * 400
-    ids[:, 7] = wk + yr * 60
+    ids[:, 0] = mfo // 3 + sess_day * 500
+    ids[:, 1] = mfo // 10 + sess_day * 200
+    ids[:, 2] = mfo // 30 + sess_day * 100
+    ids[:, 3] = mfo // 90 + sess_day * 20
+    ids[:, 4] = am_pm + sess_day * 10
+    ids[:, 5] = sess + sess_day * 10
+    ids[:, 6] = sess_day
+    ids[:, 7] = wk + wk_yr * 60
     ids[:, 8] = mo + yr * 20
     ids[:, 9] = (mo + 2) // 3 + yr * 10
     ids[:, 10] = yr

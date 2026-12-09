@@ -338,3 +338,36 @@ def test_sma_series_needs_a_full_window_of_non_na_values():
 
 def test_sma_series_shorter_than_window_is_all_na():
     assert np.isnan(sma_series(np.array([1.0, 2.0]), 5)).all()
+
+
+@pytest.mark.parametrize(
+    "price, kind, mult",
+    [
+        (1.0853, "forex", 1e4),
+        (0.6512, "forex", 1e4),
+        (151.23, "forex_jpy", 100),
+        (2650.0, "metal", 1),
+        (0.5, "index", 1000),
+        (0.5, "other", 1000),
+    ],
+)
+def test_auto_mult_by_kind(price, kind, mult):
+    assert auto_mult(price, kind) == mult
+
+
+@pytest.mark.parametrize(
+    "close, kind, mintick",
+    [(1.08, "forex", 0.00001), (151.5, "forex_jpy", 0.001)],
+)
+def test_po3_series_forex_works_in_pips(close, kind, mintick):
+    # Price target 1.08 * 10000 * 0.005 = 54 (151.5 * 100 * 0.005 = 75.75) -> the 81 tier. The
+    # crypto multiplier would see 0.0054 / 0.7575 and fall to the bottom tier.
+    result = po3_series(flat_bars(close), 900, mintick=mintick, kind=kind)
+
+    assert (result == 81).all()
+    assert (po3_series(flat_bars(close), 900, mintick=mintick) == 3).all()
+
+
+def test_po3_series_unknown_kind_raises():
+    with pytest.raises(ValueError, match="kind"):
+        po3_series(flat_bars(1.08), 900, kind="fx")

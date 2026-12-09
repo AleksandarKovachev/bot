@@ -253,6 +253,13 @@ def line_values(line):
     return (line.id_ts, line.x1_ts, line.y1, line.x2_ts, line.y2)
 
 
+def with_warm_up(candles):
+    # A cycle's first window is partial and never a reference (v29.6), so one flat minute at
+    # 18:59 NY, in the 30M window before BASE, makes the window at BASE a full reference.
+    level = candles[0][0]
+    return make_candles([(level, level, level, level), *candles], first_minute=-1)
+
+
 def first_window(level, high):
     # the first 30M window: flat at level, with one minute (the tenth) reaching high
     candles = [(level, level, level, level)] * WINDOW_2
@@ -319,8 +326,8 @@ def test_smt_intrabar_closed_minutes_equal_smt_signal_series(tf, state):
 
 
 def test_smt_fires_intrabar_before_close():
-    chart = make_candles([*first_window(100.0, 101.0), *CHART_SECOND_WINDOW])
-    correlate = make_candles([*first_window(50.0, 51.0), *CORRELATE_SECOND_WINDOW])
+    chart = with_warm_up([*first_window(100.0, 101.0), *CHART_SECOND_WINDOW])
+    correlate = with_warm_up([*first_window(50.0, 51.0), *CORRELATE_SECOND_WINDOW])
     source = smt_source_for(chart, [correlate], "5m")
     bar_ts = BASE + 60 * WINDOW_2
 
@@ -342,10 +349,10 @@ def test_correlate_without_minute_uses_last_value():
     # The correlate's first minute of the second window is missing, so at the decision its
     # forming bar has no minute yet and it keeps its last value, 50: below its high of 51 while
     # the chart already took its own. Its next minute (52) is not known at the decision.
-    chart = make_candles([*first_window(100.0, 101.0), (100.0, 102.0, 100.0, 101.0)])
+    chart = with_warm_up([*first_window(100.0, 101.0), (100.0, 102.0, 100.0, 101.0)])
     correlate = pd.concat(
         [
-            make_candles(first_window(50.0, 51.0)),
+            with_warm_up(first_window(50.0, 51.0)),
             make_candles([(50.0, 52.0, 50.0, 51.5)], first_minute=WINDOW_2 + 1),
         ],
         ignore_index=True,
@@ -406,8 +413,8 @@ def test_smt_intrabar_backwards_raises():
 
 
 def test_smt_intrabar_repeating_a_decision_ts_is_allowed():
-    chart = make_candles([*first_window(100.0, 101.0), *CHART_SECOND_WINDOW])
-    correlate = make_candles([*first_window(50.0, 51.0), *CORRELATE_SECOND_WINDOW])
+    chart = with_warm_up([*first_window(100.0, 101.0), *CHART_SECOND_WINDOW])
+    correlate = with_warm_up([*first_window(50.0, 51.0), *CORRELATE_SECOND_WINDOW])
     source = smt_source_for(chart, [correlate], "1m")
     closing = BASE + 60 * (WINDOW_2 + 2)  # the 1m bar of the chart's 102 closes here
 

@@ -1,6 +1,8 @@
 """PO3 dealing-range grid: a port of the indicator's Pine v6 math (ICT PO3, lines 1196-1262).
 
-Crypto only: the metals reference is inactive, so the spot price is the close and the basis is 0.
+The metals futures reference is not ported (one feed per run), so the spot price is the close and
+the basis is 0. `kind` picks the multiplier as Pine does: 5 digits for forex (100 for JPY pairs),
+the integer part for everything else (crypto, indices, metals, a dollar index).
 """
 
 import math
@@ -45,8 +47,16 @@ class Band:
     hi: float
 
 
-def auto_mult(price: float) -> float:
-    """Pine nf_mult (L1196): scale sub-$1 prices up so the grid works in whole units."""
+KINDS = ("crypto", "index", "metal", "forex", "forex_jpy", "other")
+
+
+def auto_mult(price: float, kind: str = "crypto") -> float:
+    """Pine auto_mult: 10000 for forex, 100 for JPY forex pairs, else nf_mult (L1196), which
+    scales sub-$1 prices up so the grid works in whole units."""
+    if kind == "forex_jpy":
+        return 100.0
+    if kind == "forex":
+        return 10000.0
     p_abs = abs(price)
     if p_abs >= 1.0:
         return 1.0
@@ -142,10 +152,13 @@ def po3_series(
     po3: str | int = "Auto",
     dr_width: str = "Auto",
     mintick: float = 0.01,
+    kind: str = "crypto",
 ) -> pd.Series:
     """The PO3 size (Pine po3_num after the L1224 bump) for every bar, indexed like bars."""
     if dr_width not in DR_WIDTH:
         raise ValueError(f"unknown dr_width {dr_width!r}, expected one of {list(DR_WIDTH)}")
+    if kind not in KINDS:
+        raise ValueError(f"unknown kind {kind!r}, expected one of {list(KINDS)}")
     width_factor = DR_WIDTH[dr_width]
     manual_po3 = None if po3 == "Auto" else float(po3)
     timeframe_factor = tf_factor(tf_secs)
@@ -161,7 +174,7 @@ def po3_series(
 
     values = []
     for c, smooth in zip(close.tolist(), atr_smooth):
-        mult = auto_mult(c)
+        mult = auto_mult(c, kind)
         if manual_po3 is None:
             atr_target = (0.0 if math.isnan(smooth) else smooth) * mult * 3.0
             price_target = c * mult * 0.005 * timeframe_factor

@@ -1,11 +1,12 @@
 """Bar-for-bar parity of the port with TradingView, through the indicator's hidden PX plots.
 
-With its "Parity export" input on, the Pine (ICT PO3 v27.11) adds seven data-window plots: the
-PO3 size, the dealing range's low and size, and the SMT state of every cycle packed into bits
-(bit ci is CYCLES[ci]): forming is Pine's cyc_bear / cyc_bull, chart is brf / blf or a protected
-level. TradingView's "Export chart data" writes them as CSV columns. read_tv_export reads that
-file, port_frame computes the same columns from Binance 1m candles and compare counts the bars
-where they differ. docs/parity.md says how to export.
+Two indicators on one chart export the seven data-window plots, each with its "Parity export"
+input on: ICT PO3 Streamlined (v28.1+) the PO3 size and the dealing range's low and size, ICT SMT
+Cycles (v29.7+) the SMT state of every cycle packed into bits (bit ci is CYCLES[ci]): forming is
+Pine's c.bon / c.uon, chart is that or a protected level. TradingView's "Export chart data" writes
+them as CSV columns. read_tv_export reads that file, port_frame computes the same columns from
+Binance 1m candles and compare counts the bars where they differ. docs/parity.md says how to
+export.
 
     python -m po3bt.parity FILE --asset btc --tf 5m [--tick 0.01] [--cache-dir DIR]
 """
@@ -42,6 +43,8 @@ VALUE_COLUMNS = ("po3", "dr_low", "dr_range", "form_bear", "form_bull", "chart_b
 OHLC_COLUMNS = ("open", "high", "low", "close")
 LEVEL_COLUMNS = ("dr_low", "dr_range")
 BIT_COLUMNS = ("form_bear", "form_bull", "chart_bear", "chart_bull")
+# ICT SMT Cycles has two correlate slots, filled by its Auto mode with the first two of CORRELATES.
+PX_SLOTS = 2
 DEFAULT_TICK = 0.01  # Binance's price step on BTCUSDT, ETHUSDT and SOLUSDT
 FIRST_ROWS = 20  # mismatching bars listed per column
 
@@ -50,7 +53,7 @@ _TICK_SLACK = 1 + 1e-6
 _BIT_VALUES = 1 << np.arange(NC, dtype=np.int64)
 _EPOCH = pd.Timestamp(0, tz="UTC")
 _FIRST_COLUMNS = ["column", "ts", "time", "tv", "port", "cycles"]
-_PARITY_OFF = "turn on the indicator's 'Parity export' input before exporting"
+_PARITY_OFF = "turn on 'Parity export' in both indicators (ICT PO3 and ICT SMT) before exporting"
 
 
 class ExportError(ValueError):
@@ -144,8 +147,11 @@ def read_tv_export(path: Path) -> pd.DataFrame:
 
     The columns are ts (the bar open in unix seconds, from UNIX or ISO time), open, high, low,
     close and the PX plots renamed to VALUE_COLUMNS, the SMT bits as ints. Other columns are
-    ignored. Raises ExportError when the file is not such an export, a PX plot is missing, or a
-    bar lacks a time or a value. OSError (e.g. a missing file) propagates.
+    ignored. The bars before the first one with every PX value are dropped: they are older than
+    an indicator's "Calculated bars", so it never computed them. Raises ExportError when the
+    file is not such an export, a PX plot is missing, no bar has every PX value, or a bar lacks
+    a time, a price or (after the first computed bar) a PX value. OSError (e.g. a missing file)
+    propagates.
     """
     try:
         raw = pd.read_csv(path, encoding="utf-8-sig", float_precision="round_trip")
@@ -157,8 +163,8 @@ def read_tv_export(path: Path) -> pd.DataFrame:
     missing = [name for name in ("time", *OHLC_COLUMNS, *PX_COLUMNS) if name not in raw.columns]
     if missing:
         raise ExportError(
-            f"{path} lacks the columns {', '.join(missing)}: turn on the indicator's 'Parity "
-            "export' input, or see docs/parity.md if it is on"
+            f"{path} lacks the columns {', '.join(missing)}: add both indicators (ICT PO3 and "
+            "ICT SMT) and turn on their 'Parity export' input, or see docs/parity.md if it is on"
         )
     if raw.empty:
         raise ExportError(f"{path} has no bars")
@@ -166,12 +172,26 @@ def read_tv_export(path: Path) -> pd.DataFrame:
     for name in OHLC_COLUMNS:
         frame[name] = _numbers(raw, name, path, "export the chart's own OHLC")
     for title, name in zip(PX_COLUMNS, VALUE_COLUMNS):
-        values = _numbers(raw, title, path, _PARITY_OFF)
-        frame[name] = values.round().astype(np.int64) if name in BIT_COLUMNS else values
+        frame[name] = pd.to_numeric(raw[title], errors="coerce").to_numpy(dtype=np.float64)
     repeated = frame["ts"][frame["ts"].duplicated()]
     if len(repeated):
         raise ExportError(f"{path} holds the bar at ts {int(repeated.iloc[0])} twice")
-    return frame.sort_values("ts", ignore_index=True)
+    frame = frame.sort_values("ts", ignore_index=True)
+    computed = frame[list(VALUE_COLUMNS)].notna().all(axis=1).to_numpy()
+    if not computed.any():
+        raise ExportError(f"{path} has no bar with a number in every PX column: {_PARITY_OFF}")
+    frame = frame.iloc[int(computed.argmax()) :].reset_index(drop=True)
+    for title, name in zip(PX_COLUMNS, VALUE_COLUMNS):
+        if frame[name].isna().any():
+            raise ExportError(f"{path} has bars without a number in {title}: {_PARITY_OFF}")
+        if name in BIT_COLUMNS:
+            frame[name] = frame[name].round().astype(np.int64)
+    return frame
+
+
+def px_correlates(asset: str) -> tuple[str, ...]:
+    """The correlates ICT SMT Cycles compares asset with: its two slots in Auto mode."""
+    return CORRELATES[asset][:PX_SLOTS]
 
 
 def _pack(flags: np.ndarray) -> np.ndarray:
@@ -184,7 +204,7 @@ def port_frame_from_candles(
 ) -> pd.DataFrame:
     """The port's values of the PX plots on every tf bar of the chart, columns as read_tv_export.
 
-    chart_1m and corr_1m are 1m candles, corr_1m in CORRELATES slot order. The levels follow the
+    chart_1m and corr_1m are 1m candles, corr_1m in px_correlates slot order. The levels follow the
     Pine's crypto path (no metals reference, Auto multiplier, no DR shift) and SMT runs the
     input defaults: DEFAULT_CYCLES at tolerance 0.
     """
@@ -208,13 +228,13 @@ def port_frame_from_candles(
 
 
 def port_frame(asset: str, tf: str, start_ts: int, end_ts: int, cache_dir: Path) -> pd.DataFrame:
-    """port_frame_from_candles on the Binance 1m candles of asset and CORRELATES[asset].
+    """port_frame_from_candles on the Binance 1m candles of asset and px_correlates(asset).
 
     Pass the first exported bar as start_ts: TradingView's history starts there, so the ATR
     seeds and the cycle windows start on the same bar.
     """
     chart = load_1m(BINANCE_SYMBOLS[asset][0], start_ts, end_ts, cache_dir)
-    corr = [load_1m(symbol, start_ts, end_ts, cache_dir) for symbol in CORRELATES[asset]]
+    corr = [load_1m(symbol, start_ts, end_ts, cache_dir) for symbol in px_correlates(asset)]
     return port_frame_from_candles(chart, corr, tf)
 
 

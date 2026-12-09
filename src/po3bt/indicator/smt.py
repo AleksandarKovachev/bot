@@ -1,14 +1,21 @@
-"""SMT cycle engine: a port of the indicator's Pine v6 f_smt_cycles() (ICT PO3 v27.11, L2674-3022).
+"""SMT cycle engine: a port of the cycle loop of the ICT SMT Cycles indicator (Pine v6, v29.6+).
 
 For every cycle (CYCLES[ci]) the engine keeps the current window (c_*) and the previous one (p_*) of
 the chart and of each correlate. A bearish SMT is the chart taking the previous window's high while
-a correlate does not, or the reverse; a bullish one is the same on the lows. The state mirrors
-Pine's per-cycle arrays (L2720-2751). Labels and the f_smt_post merge pass only change the drawing,
-so they are not ported. Line x coordinates are bar open timestamps where Pine uses bar_index.
+a correlate does not, or the reverse; a bullish one is the same on the lows. Labels and the merge
+pass only change the drawing, so they are not ported. Line x coordinates are bar open timestamps
+where Pine uses bar_index.
 
-Crypto correlates are never inverted and never in the chart's symbol group, so Pine's inv_s* and
-skip_s* branches are constant False here. That leaves the bear pass (highs) and the bull pass (lows)
-without shared state, so one _Side class runs both, given which way is "beyond".
+Rules carried over from the Pine versions:
+* v27.11 (the version first ported here): rollover, protected levels, catch-up, the London -> NY
+  "Option A" reference, tolerance, and a REVERSE SMT storing no catch-up level.
+* v29.6: a cycle's FIRST window is partial (it began before the first bar) and is never used as a
+  reference; INVERTED correlates (e.g. a dollar index against gold) are read on their opposite
+  extreme. A correlate slot that Pine skips (unticked, or in the chart's own group) is simply not
+  passed to the engine.
+
+The bear pass (highs) and the bull pass (lows) share no state, so one _Side class runs both, given
+which way is "beyond". An inverted correlate slot runs with the opposite direction inside a side.
 """
 
 import operator
@@ -96,14 +103,27 @@ _SideResult = tuple[bool, int, bool, bool, tuple | None]
 _NO_RESULT: _SideResult = (False, 0, False, False, None)
 
 
-def _n_diverging(c_ext: float, p_ext: float, c_corr: list, p_corr: list, tol: float) -> int:
+_OPPOSITE = {
+    operator.gt: operator.lt,
+    operator.lt: operator.gt,
+    operator.ge: operator.le,
+    operator.le: operator.ge,
+}
+
+
+def _n_diverging(
+    c_ext: float, p_ext: float, c_corr: list, p_corr: list, inv: tuple, tol: float
+) -> int:
     # L2913-2966: the correlates that moved against the chart, by at least tol of their level
     # (f_lt / f_gt): a lower extreme when the chart's is higher, a higher one when it is lower.
-    # The bull pass is the same rule on the lows. NaN compares false, which is Pine's na guard.
+    # The bull pass is the same rule on the lows. An inverted slot (inv[k]) moves opposite to the
+    # chart, so the rule flips for it. NaN compares false, which is Pine's na guard.
     if c_ext > p_ext:
-        return sum(c < p - abs(p) * tol for c, p in zip(c_corr, p_corr))
+        return sum((c > p + abs(p) * tol) if i else (c < p - abs(p) * tol)
+                   for c, p, i in zip(c_corr, p_corr, inv))
     if c_ext < p_ext:
-        return sum(c > p + abs(p) * tol for c, p in zip(c_corr, p_corr))
+        return sum((c < p - abs(p) * tol) if i else (c > p + abs(p) * tol)
+                   for c, p, i in zip(c_corr, p_corr, inv))
     return 0
 
 
@@ -111,9 +131,13 @@ class _Side:
     # One side of Pine's per-cycle arrays, each indexed by ci: c_hi/c_lo -> c_ext, c_s*h/c_s*l ->
     # c_corr (a row of n_corr), brf/blf -> formed, br_ln/bl_ln -> line, prot_bh/prot_bl -> prot,
     # prot_s*h/prot_s*l -> prot_corr. beyond is > for the highs and < for the lows, reaches >= / <=.
+    # cbeyond / creaches: beyond / reaches per correlate slot, flipped where cinv marks it inverted.
     __slots__ = (
         "beyond",
         "reaches",
+        "cbeyond",
+        "creaches",
+        "cinv",
         "c_ext",
         "c_ext_b",
         "c_corr",
@@ -126,9 +150,15 @@ class _Side:
         "prot_corr",
     )
 
-    def __init__(self, beyond: Callable, reaches: Callable, n_corr: int):
+    def __init__(
+        self, beyond: Callable, reaches: Callable, n_corr: int, inverted: Sequence[bool] = ()
+    ):
         self.beyond = beyond
         self.reaches = reaches
+        inv = [bool(x) for x in inverted] + [False] * (n_corr - len(inverted))
+        self.cbeyond = tuple(_OPPOSITE[beyond] if i else beyond for i in inv)
+        self.creaches = tuple(_OPPOSITE[reaches] if i else reaches for i in inv)
+        self.cinv = tuple(inv)
         self.c_ext = [_NAN] * NC
         self.c_ext_b = [0] * NC
         self.c_corr = [[_NAN] * n_corr for _ in range(NC)]
@@ -144,14 +174,19 @@ class _Side:
         new = _Side.__new__(_Side)
         new.beyond = self.beyond
         new.reaches = self.reaches
+        new.cbeyond = self.cbeyond
+        new.creaches = self.creaches
+        new.cinv = self.cinv
         for name in ("c_ext", "c_ext_b", "p_ext", "p_ext_b", "formed", "line", "prot"):
             setattr(new, name, getattr(self, name)[:])
         for name in ("c_corr", "p_corr", "prot_corr"):
             setattr(new, name, [row[:] for row in getattr(self, name)])
         return new
 
-    def roll(self, ci: int, ts: int, ext: float, corr: Sequence[float], sess_into_ny: bool) -> None:
-        # L2820-2882: a new window opens on this bar.
+    def roll(self, ci: int, ts: int, ext: float, corr: Sequence[float], sess_into_ny: bool,
+             ref_ok: bool = True) -> None:
+        # A new window opens on this bar. ref_ok is False when the closing window was the cycle's
+        # partial first one: it then becomes no reference (v29.6).
         if self.formed[ci]:
             # The SMT standing at the rollover is protected at the closed window's extreme
             # (L2821-2834, L2839-2847). A correlate that went beyond its previous extreme confirmed
@@ -159,20 +194,23 @@ class _Side:
             # SMT (the chart short of its previous extreme: _rev_b / _rev_u) stores no level at
             # all, so only the close break or a new SMT ends it. NaN p_ext is not a reverse.
             self.prot[ci] = self.c_ext[ci]
-            beyond = self.beyond
-            if beyond(self.p_ext[ci], self.c_ext[ci]):
+            if self.beyond(self.p_ext[ci], self.c_ext[ci]):
                 self.prot_corr[ci] = [_NAN] * len(self.prot_corr[ci])
             else:
                 self.prot_corr[ci] = [
-                    _NAN if p == p and beyond(c, p) else p
-                    for c, p in zip(self.c_corr[ci], self.p_corr[ci])
+                    _NAN if p == p and cb(c, p) else p
+                    for c, p, cb in zip(self.c_corr[ci], self.p_corr[ci], self.cbeyond)
                 ]
         elif self.prot[ci] != self.prot[ci]:
             self.line[ci] = None
         # p_* = c_*, except SESS Option A (L2852-2870): at the London -> NY rollover, NY keeps the
         # further of the Asia extreme (still in p_*) and the London one, with its correlate levels.
         kept = self.p_ext[ci]
-        if not sess_into_ny or kept != kept or self.reaches(self.c_ext[ci], kept):
+        if not ref_ok:
+            self.p_ext[ci] = _NAN
+            self.p_ext_b[ci] = 0
+            self.p_corr[ci] = [_NAN] * len(self.p_corr[ci])
+        elif not sess_into_ny or kept != kept or self.reaches(self.c_ext[ci], kept):
             self.p_ext[ci] = self.c_ext[ci]
             self.p_ext_b[ci] = self.c_ext_b[ci]
             self.p_corr[ci] = self.c_corr[ci]
@@ -187,19 +225,18 @@ class _Side:
             self.c_ext[ci] = ext
             self.c_ext_b[ci] = ts
         row = self.c_corr[ci]
-        reaches = self.reaches
         for k, value in enumerate(corr):
             # math.max(nz(c, v), v): v unless c already reaches it, and na when v is na.
-            if not reaches(row[k], value):
+            if not self.creaches[k](row[k], value):
                 row[k] = value
 
     def caught_up(self, ci: int) -> bool:
         # L2899 / L2908: at least one correlate diverged, so it has a level, and every one that did
         # has gone beyond it. A confirming or absent correlate has no level and is ignored.
         has_level = False
-        for c, level in zip(self.c_corr[ci], self.prot_corr[ci]):
+        for c, level, cb in zip(self.c_corr[ci], self.prot_corr[ci], self.cbeyond):
             if level == level:
-                if not self.beyond(c, level):
+                if not cb(c, level):
                     return False
                 has_level = True
         return has_level
@@ -214,7 +251,7 @@ class _Side:
             self.prot_corr[ci] = [_NAN] * len(self.prot_corr[ci])
         c_ext = self.c_ext[ci]
         p_ext = self.p_ext[ci]
-        n = _n_diverging(c_ext, p_ext, self.c_corr[ci], self.p_corr[ci], tol)
+        n = _n_diverging(c_ext, p_ext, self.c_corr[ci], self.p_corr[ci], self.cinv, tol)
         new = False
         if n:
             # L2974-2995: a new SMT replaces a protected line; Pine leaves prot_s* as they are.
@@ -239,16 +276,24 @@ class _Side:
 
 
 class _State:
-    __slots__ = ("cpid", "bear", "bull")
+    # full[ci]: the cycle's current window began at a real rollover, not on the first bar seen.
+    # inv: per correlate slot, whether it is inverted; the bear pass then reads its low and the
+    # bull pass its high.
+    __slots__ = ("cpid", "full", "inv", "bear", "bull")
 
-    def __init__(self, n_corr: int):
+    def __init__(self, n_corr: int, inverted: Sequence[bool] = ()):
         self.cpid = [-1] * NC
-        self.bear = _Side(operator.gt, operator.ge, n_corr)
-        self.bull = _Side(operator.lt, operator.le, n_corr)
+        self.full = [False] * NC
+        inv = [bool(x) for x in inverted] + [False] * (n_corr - len(inverted))
+        self.inv = tuple(inv) if any(inv) else ()
+        self.bear = _Side(operator.gt, operator.ge, n_corr, inverted)
+        self.bull = _Side(operator.lt, operator.le, n_corr, inverted)
 
     def copy(self) -> "_State":
         new = _State.__new__(_State)
         new.cpid = self.cpid[:]
+        new.full = self.full[:]
+        new.inv = self.inv
         new.bear = self.bear.copy()
         new.bull = self.bull.copy()
         return new
@@ -266,16 +311,23 @@ class _State:
         confirmed: bool,
         tol: float,
     ) -> tuple[_SideResult, _SideResult]:
-        # One cycle of f_smt_cycles() on one bar (L2819-3021). The bear and bull passes share no
-        # state, so running each whole in turn equals Pine's interleaved order.
+        # One cycle of the Pine cycle loop on one bar. The bear and bull passes share no state, so
+        # running each whole in turn equals Pine's interleaved order.
+        if self.inv:
+            bear_corr = [lo if i else hi for hi, lo, i in zip(corr_high, corr_low, self.inv)]
+            bull_corr = [hi if i else lo for hi, lo, i in zip(corr_high, corr_low, self.inv)]
+        else:
+            bear_corr, bull_corr = corr_high, corr_low
         if cid != self.cpid[ci]:
             sess_into_ny = ci == _SESS and _NY_FROM_MFO <= mfo_of(ts) < _NY_TO_MFO
-            self.bear.roll(ci, ts, high, corr_high, sess_into_ny)
-            self.bull.roll(ci, ts, low, corr_low, sess_into_ny)
+            ref_ok = self.full[ci]
+            self.bear.roll(ci, ts, high, bear_corr, sess_into_ny, ref_ok)
+            self.bull.roll(ci, ts, low, bull_corr, sess_into_ny, ref_ok)
+            self.full[ci] = self.cpid[ci] != -1
             self.cpid[ci] = cid
         else:
-            self.bear.feed(ci, ts, high, corr_high)
-            self.bull.feed(ci, ts, low, corr_low)
+            self.bear.feed(ci, ts, high, bear_corr)
+            self.bull.feed(ci, ts, low, bull_corr)
         return (
             self.bear.evaluate(ci, ts, close, confirmed, tol),
             self.bull.evaluate(ci, ts, close, confirmed, tol),
@@ -313,7 +365,10 @@ class SmtEngine:
         n_corr: int,
         cycles: frozenset[str] = DEFAULT_CYCLES,
         tol_pct: float = 0.0,
+        inverted: Sequence[bool] = (),
     ):
+        """inverted[k] marks correlate slot k as moving opposite to the chart (Pine's auto-inverted
+        dollar index against gold / silver / EUR / GBP / AUD / NZD); missing slots are normal."""
         unknown = set(cycles) - set(CYCLES)
         if unknown:
             raise ValueError(f"unknown cycles {sorted(unknown)}, expected some of {list(CYCLES)}")
@@ -321,15 +376,18 @@ class SmtEngine:
             raise ValueError(f"n_corr must be 1 to {MAX_CORRELATES}, got {n_corr}")
         if tol_pct < 0:
             raise ValueError(f"tol_pct must be >= 0, got {tol_pct}")
+        if len(inverted) > n_corr:
+            raise ValueError(f"inverted has {len(inverted)} flags for {n_corr} correlates")
         self.tf_secs = tf_secs
         self.n_corr = n_corr
+        self.inverted = tuple(bool(x) for x in inverted)
         # L2804: a disabled cycle, or one the chart TF is too long for, is reset on every bar. Both
         # are fixed for the engine's life, so such a cycle keeps its empty state and is skipped.
         self._active = tuple(
             ci for ci, name in enumerate(CYCLES) if name in cycles and runs_on(name, tf_secs)
         )
         self._tol = tol_pct / 100.0
-        self._state = _State(n_corr)
+        self._state = _State(n_corr, self.inverted)
 
     def step(
         self,
@@ -406,12 +464,13 @@ def smt_series(
     tf_secs: int,
     cycles: frozenset[str] = DEFAULT_CYCLES,
     tol_pct: float = 0.0,
+    inverted: Sequence[bool] = (),
 ) -> SmtSeries:
     """SmtEngine.step over every closed chart bar, as arrays: row i equals the step of bar i.
 
     corr holds the correlates in slot order (CORRELATES), on the chart's timeframe.
     """
-    engine = SmtEngine(tf_secs, len(corr), cycles, tol_pct)
+    engine = SmtEngine(tf_secs, len(corr), cycles, tol_pct, inverted)
     ts = chart["ts"].to_numpy(dtype=np.int64)
     n = len(ts)
     corr_high, corr_low = align_correlates(chart, corr)

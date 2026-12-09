@@ -11,6 +11,7 @@ from po3bt.parity import (
     compare,
     main,
     port_frame_from_candles,
+    px_correlates,
     read_tv_export,
 )
 
@@ -92,7 +93,7 @@ def walk_1m(seed=11):
 
 def walk_port(candles=None):
     candles = walk_1m() if candles is None else candles
-    return port_frame_from_candles(candles[CHART], [candles[s] for s in CORRELATES["btc"]], "5m")
+    return port_frame_from_candles(candles[CHART], [candles[s] for s in px_correlates("btc")], "5m")
 
 
 def write_tv_csv(frame, path):
@@ -109,6 +110,13 @@ def serve_walk(monkeypatch, candles):
         return frame[(frame["ts"] >= start_ts) & (frame["ts"] < end_ts)].reset_index(drop=True)
 
     monkeypatch.setattr("po3bt.parity.load_1m", cached_1m)
+
+
+def test_px_correlates_are_the_two_auto_slots_of_ict_smt():
+    # Pine f_auto: BTC -> ETH / SOL, ETH -> BTC / SOL, SOL -> BTC / ETH.
+    assert px_correlates("btc") == ("ETHUSDT", "SOLUSDT")
+    assert px_correlates("eth") == ("BTCUSDT", "SOLUSDT")
+    assert px_correlates("sol") == ("BTCUSDT", "ETHUSDT")
 
 
 def test_read_tv_export_accepts_unix_and_iso_time(tmp_path):
@@ -138,6 +146,10 @@ def test_read_tv_export_skips_a_byte_order_mark(tmp_path):
             id="missing_px_column",
         ),
         pytest.param(HEADER, UNIX_TIMES, ROWS_PARITY_OFF, "Parity export", id="parity_off"),
+        pytest.param(
+            HEADER, UNIX_TIMES, (ROWS[0], ROWS_PARITY_OFF[1], ROWS[2]), "PX po3",
+            id="na_after_start",
+        ),
         pytest.param(HEADER, ("monday", *UNIX_TIMES[1:]), ROWS, "time", id="bad_time"),
         pytest.param(HEADER, UNIX_TIMES, ROWS_TEXT_CLOSE, "close", id="text_price"),
         pytest.param(HEADER, (*UNIX_TIMES[:2], UNIX_TIMES[1]), ROWS, "twice", id="duplicate_bar"),
@@ -150,6 +162,15 @@ def test_read_tv_export_rejects_an_unusable_export(tmp_path, header, times, rows
 
     with pytest.raises(ExportError, match=match):
         read_tv_export(csv)
+
+
+def test_read_tv_export_drops_the_bars_before_the_first_computed_one(tmp_path):
+    # An indicator computes only its last "Calculated bars": older bars export no PX values.
+    csv = export_csv(tmp_path / "late_start.csv", UNIX_TIMES, (ROWS_PARITY_OFF[0], *ROWS[1:]))
+
+    frame = read_tv_export(csv)
+
+    pd.testing.assert_frame_equal(frame, EXPECTED.iloc[1:].reset_index(drop=True))
 
 
 def test_compare_round_trip_is_clean():

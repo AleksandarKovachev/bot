@@ -16,8 +16,8 @@ from po3bt.indicator.cycles import (
 )
 from po3bt.timeutil import NY
 
-# Pine cid_arr rows 0-5: (sess_day multiplier, year multiplier) of the intra-day cycles.
-_WINDOW_BASE = ((500, 200000), (200, 80000), (100, 40000), (20, 8000), (10, 4000), (10, 4000))
+# Pine cid_arr rows 0-5: the sess_day multiplier of the intra-day cycles (no year term since v29.6).
+_WINDOW_BASE = (500, 200, 100, 20, 10, 10)
 
 
 def ny_ts(year, month, day, hour=0, minute=0):
@@ -31,10 +31,7 @@ def window_parts(ts):
     day_key = (local.date() - date(1970, 1, 1)).days
     sess_day = day_key + 1 if local.hour * 60 + local.minute >= 1140 else day_key
     ids = cycle_ids(ts)
-    return tuple(
-        ids[ci] - sess_day * day_mult - local.year * year_mult
-        for ci, (day_mult, year_mult) in enumerate(_WINDOW_BASE)
-    )
+    return tuple(ids[ci] - sess_day * day_mult for ci, day_mult in enumerate(_WINDOW_BASE))
 
 
 def test_constants_are_consistent():
@@ -90,12 +87,25 @@ def test_session_day_follows_calendar_across_short_month():
     assert last_evening == next_midnight == midday
 
 
-def test_year_is_the_calendar_year_even_inside_the_new_year_session():
-    # Pine keys on the calendar year, so the session that opens on Dec 31 splits at midnight.
-    evening = cycle_ids(ny_ts(2026, 12, 31, 19, 0))[6]
-    after_midnight = cycle_ids(ny_ts(2027, 1, 1, 0, 0))[6]
+def test_the_new_year_session_does_not_split_at_midnight():
+    # v29.6: the intra-day and Day ids carry no year term, so the session opening on Dec 31 at
+    # 19:00 is one window through Jan 1 (v27.11 added the calendar year and split it at 00:00).
+    evening = cycle_ids(ny_ts(2026, 12, 31, 19, 0))
+    after_midnight = cycle_ids(ny_ts(2027, 1, 1, 0, 0))
 
-    assert after_midnight - evening == 400
+    for ci in (2, 4, 5, 6):  # 30M slot 10 = 00:00-00:29 differs; AM/PM, SESS and D must not
+        assert (after_midnight[ci] == evening[ci]) is (ci != 2)
+    assert after_midnight[2] - evening[2] == 10   # 00:00 is 300 minutes after 19:00: 300 // 30
+
+
+def test_week_id_uses_the_iso_week_year_across_new_year():
+    # 2025-12-29 (Mon) .. 2026-01-04 (Sun) is ISO week 1 of 2026: one Week id across Jan 1.
+    monday = cycle_ids(ny_ts(2025, 12, 29, 12, 0))[7]
+    new_year = cycle_ids(ny_ts(2026, 1, 1, 12, 0))[7]
+    next_monday = cycle_ids(ny_ts(2026, 1, 5, 0, 0))[7]
+
+    assert monday == new_year == 1 + 2026 * 60
+    assert next_monday - new_year == 1
 
 
 @pytest.mark.parametrize(
