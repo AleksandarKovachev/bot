@@ -111,20 +111,20 @@ _OPPOSITE = {
 }
 
 
-def _n_diverging(
+def _diverging(
     c_ext: float, p_ext: float, c_corr: list, p_corr: list, inv: tuple, tol: float
-) -> int:
+) -> list[bool]:
     # L2913-2966: the correlates that moved against the chart, by at least tol of their level
     # (f_lt / f_gt): a lower extreme when the chart's is higher, a higher one when it is lower.
     # The bull pass is the same rule on the lows. An inverted slot (inv[k]) moves opposite to the
     # chart, so the rule flips for it. NaN compares false, which is Pine's na guard.
     if c_ext > p_ext:
-        return sum((c > p + abs(p) * tol) if i else (c < p - abs(p) * tol)
-                   for c, p, i in zip(c_corr, p_corr, inv))
+        return [(c > p + abs(p) * tol) if i else (c < p - abs(p) * tol)
+                for c, p, i in zip(c_corr, p_corr, inv)]
     if c_ext < p_ext:
-        return sum((c < p - abs(p) * tol) if i else (c > p + abs(p) * tol)
-                   for c, p, i in zip(c_corr, p_corr, inv))
-    return 0
+        return [(c < p - abs(p) * tol) if i else (c > p + abs(p) * tol)
+                for c, p, i in zip(c_corr, p_corr, inv)]
+    return []
 
 
 class _Side:
@@ -251,7 +251,7 @@ class _Side:
             self.prot_corr[ci] = [_NAN] * len(self.prot_corr[ci])
         c_ext = self.c_ext[ci]
         p_ext = self.p_ext[ci]
-        n = _n_diverging(c_ext, p_ext, self.c_corr[ci], self.p_corr[ci], self.cinv, tol)
+        n = sum(_diverging(c_ext, p_ext, self.c_corr[ci], self.p_corr[ci], self.cinv, tol))
         new = False
         if n:
             # L2974-2995: a new SMT replaces a protected line; Pine leaves prot_s* as they are.
@@ -421,6 +421,13 @@ class SmtEngine:
         bar. Pass the partial bar's values so far; step that bar once it has closed.
         """
         return self._evaluate(self._state.copy(), ts, high, low, close, corr_high, corr_low, False)
+
+    def diverging(self, side: str, ci: int) -> tuple[int, ...]:
+        """The correlate slots that diverge in cycle ci's current window after the last step: the
+        ones n_bear / n_bull counted (the indicator's "who"). side is "bear" or "bull"."""
+        s = self._state.bear if side == "bear" else self._state.bull
+        flags = _diverging(s.c_ext[ci], s.p_ext[ci], s.c_corr[ci], s.p_corr[ci], s.cinv, self._tol)
+        return tuple(k for k, hit in enumerate(flags) if hit)
 
     def _evaluate(self, state, ts, high, low, close, corr_high, corr_low, confirmed) -> SmtStep:
         if len(corr_high) != self.n_corr or len(corr_low) != self.n_corr:

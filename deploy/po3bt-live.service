@@ -1,0 +1,16 @@
+[Unit]
+Description=po3bt live alerts (PO3 + SMT)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=po3bt
+WorkingDirectory=/opt/po3bt/app
+EnvironmentFile=/etc/po3bt-live.env
+Environment=PYTHONUNBUFFERED=1
+ExecStart=/opt/po3bt/venv/bin/python -m po3bt.live run --config /opt/po3bt/app/config/live.json
+Restart=always
+RestartSec=30
+
+[Install]
+WantedBy=multi-user.target

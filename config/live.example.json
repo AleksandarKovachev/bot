@@ -1,0 +1,24 @@
+{
+  "timeframes": ["1m", "5m", "15m", "1h"],
+  "cycles": ["30M", "90M", "AM/PM", "SESS", "D", "W"],
+  "tolerance_pct": 0.0,
+  "poll_delay_seconds": 5,
+  "data_dir": "data/live",
+  "oanda_env": "practice",
+  "warmup_bars": {"1m": 20000, "5m": 6000, "15m": 3000, "1h": 2000},
+  "alerts": {"new": true, "gone": false, "protected": false, "broken": false, "new_dealing_range": false},
+  "instruments": [
+    {"feed": "oanda", "symbol": "XAU_USD", "label": "Gold", "short": "AU", "kind": "metal", "mintick": 0.001,
+     "correlates": [{"symbol": "XAG_USD", "short": "AG"}]},
+    {"feed": "oanda", "symbol": "XAG_USD", "label": "Silver", "short": "AG", "kind": "metal", "mintick": 0.0001,
+     "correlates": [{"symbol": "XAU_USD", "short": "AU"}]},
+    {"feed": "oanda", "symbol": "NAS100_USD", "label": "Nasdaq 100", "short": "NAS", "kind": "index", "mintick": 0.1,
+     "correlates": [{"symbol": "SPX500_USD", "short": "SP5"}, {"symbol": "US30_USD", "short": "DJ"}]},
+    {"feed": "oanda", "symbol": "SPX500_USD", "label": "S&P 500", "short": "SP5", "kind": "index", "mintick": 0.1,
+     "correlates": [{"symbol": "NAS100_USD", "short": "NAS"}, {"symbol": "US30_USD", "short": "DJ"}]},
+    {"feed": "oanda", "symbol": "EUR_USD", "label": "EUR/USD", "short": "EU", "kind": "forex", "mintick": 0.00001,
+     "correlates": [{"symbol": "GBP_USD", "short": "GU"}]},
+    {"feed": "binance", "symbol": "BTCUSDT", "label": "Bitcoin", "short": "BTC", "kind": "crypto", "mintick": 0.01,
+     "correlates": [{"symbol": "ETHUSDT", "short": "ETH"}, {"symbol": "SOLUSDT", "short": "SOL"}]}
+  ]
+}

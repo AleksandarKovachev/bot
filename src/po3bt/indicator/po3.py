@@ -6,6 +6,7 @@ the integer part for everything else (crypto, indices, metals, a dollar index).
 """
 
 import math
+from collections import deque
 from dataclasses import dataclass
 
 import numpy as np
@@ -146,6 +147,35 @@ def _bump_to_min_dr_ticks(po3: float, min_dr_ticks: float) -> float:
     return po3 * 9
 
 
+def _settings(po3: str | int, dr_width: str, kind: str) -> tuple[float | None, float]:
+    # The manual PO3 (None for Auto) and the DR Width factor, after validating the inputs.
+    if dr_width not in DR_WIDTH:
+        raise ValueError(f"unknown dr_width {dr_width!r}, expected one of {list(DR_WIDTH)}")
+    if kind not in KINDS:
+        raise ValueError(f"unknown kind {kind!r}, expected one of {list(KINDS)}")
+    return (None if po3 == "Auto" else float(po3)), DR_WIDTH[dr_width]
+
+
+def _po3_value(
+    close: float,
+    smooth: float,
+    kind: str,
+    manual_po3: float | None,
+    width_factor: float,
+    timeframe_factor: float,
+    mintick: float,
+) -> float:
+    # Pine L1209-1234 for one bar: the Auto (or manual) PO3, then the min-DR-ticks bump.
+    mult = auto_mult(close, kind)
+    if manual_po3 is None:
+        atr_target = (0.0 if math.isnan(smooth) else smooth) * mult * 3.0
+        price_target = close * mult * 0.005 * timeframe_factor
+        value = auto_po3(max(atr_target, price_target) * width_factor)
+    else:
+        value = manual_po3
+    return _bump_to_min_dr_ticks(value, 5.0 * mintick * mult)
+
+
 def po3_series(
     bars: pd.DataFrame,
     tf_secs: int,
@@ -155,12 +185,7 @@ def po3_series(
     kind: str = "crypto",
 ) -> pd.Series:
     """The PO3 size (Pine po3_num after the L1224 bump) for every bar, indexed like bars."""
-    if dr_width not in DR_WIDTH:
-        raise ValueError(f"unknown dr_width {dr_width!r}, expected one of {list(DR_WIDTH)}")
-    if kind not in KINDS:
-        raise ValueError(f"unknown kind {kind!r}, expected one of {list(KINDS)}")
-    width_factor = DR_WIDTH[dr_width]
-    manual_po3 = None if po3 == "Auto" else float(po3)
+    manual_po3, width_factor = _settings(po3, dr_width, kind)
     timeframe_factor = tf_factor(tf_secs)
 
     close = bars["close"].to_numpy(dtype=float)
@@ -172,17 +197,53 @@ def po3_series(
     else:
         atr_smooth = [math.nan] * len(close)
 
-    values = []
-    for c, smooth in zip(close.tolist(), atr_smooth):
-        mult = auto_mult(c, kind)
-        if manual_po3 is None:
-            atr_target = (0.0 if math.isnan(smooth) else smooth) * mult * 3.0
-            price_target = c * mult * 0.005 * timeframe_factor
-            value = auto_po3(max(atr_target, price_target) * width_factor)
-        else:
-            value = manual_po3
-        values.append(_bump_to_min_dr_ticks(value, 5.0 * mintick * mult))
+    values = [
+        _po3_value(c, smooth, kind, manual_po3, width_factor, timeframe_factor, mintick)
+        for c, smooth in zip(close.tolist(), atr_smooth)
+    ]
     return pd.Series(values, index=bars.index, name="po3", dtype="float64")
+
+
+class Po3Tracker:
+    """po3_series one closed bar at a time, for live data: update() returns the value po3_series
+    gives the same bar of the same history (the same ATR seed and float operations)."""
+
+    def __init__(
+        self,
+        tf_secs: int,
+        po3: str | int = "Auto",
+        dr_width: str = "Auto",
+        mintick: float = 0.01,
+        kind: str = "crypto",
+    ):
+        self._manual, self._width = _settings(po3, dr_width, kind)
+        self._tf_factor = tf_factor(tf_secs)
+        self._mintick = mintick
+        self._kind = kind
+        self._prev_close: float | None = None
+        self._seed: list[float] = []
+        self._rma = math.nan
+        self._atrs: deque[float] = deque(maxlen=ATR_SMOOTH_LENGTH)
+
+    def update(self, high: float, low: float, close: float) -> float:
+        tr = high - low
+        if self._prev_close is not None:
+            gap = max(abs(high - self._prev_close), abs(low - self._prev_close))
+            tr = max(tr, gap)
+        self._prev_close = close
+        if len(self._seed) < ATR_LENGTH:
+            self._seed.append(tr)
+            if len(self._seed) == ATR_LENGTH:
+                self._rma = sum(self._seed) / ATR_LENGTH
+        else:
+            alpha = 1 / ATR_LENGTH
+            self._rma = alpha * tr + (1 - alpha) * self._rma
+        self._atrs.append(self._rma)
+        full = len(self._atrs) == ATR_SMOOTH_LENGTH
+        smooth = sum(self._atrs) / ATR_SMOOTH_LENGTH if full else math.nan
+        return _po3_value(
+            close, smooth, self._kind, self._manual, self._width, self._tf_factor, self._mintick
+        )
 
 
 def dr_low_for(close: float, po3: float, mult: float, dr_shift: int = 0) -> float:

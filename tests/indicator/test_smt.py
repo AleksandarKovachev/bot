@@ -589,3 +589,30 @@ def test_smt_series_equals_stepping_engine(inverted):
                     assert coords[ci].tolist() == expected, (i, side, ci)
     assert series.new_bear.any() and series.new_bull.any()
     assert (series.chart_bear & ~series.forming_bear).any()
+
+
+@pytest.mark.parametrize("inverted", [(), (False, True)])
+def test_diverging_names_the_slots_the_counts_count(inverted):
+    chart, corr = walk_frames(seed=21, n=1500, tf_secs=TF_1M, start_ts=T0, n_corr=2)
+    engine = SmtEngine(TF_1M, 2, DEFAULT_CYCLES, inverted=inverted)
+
+    named = 0
+    for bar in bar_rows(chart, corr):
+        step = engine.step(*bar)
+        for ci in range(NC):
+            for side in ("bear", "bull"):
+                slots = engine.diverging(side, ci)
+                assert len(slots) == getattr(step, f"n_{side}")[ci], (bar[0], side, ci)
+                assert all(0 <= k < 2 for k in slots)
+                named += len(slots)
+    assert named > 0
+
+
+def test_diverging_names_the_one_failing_correlate():
+    engine = SmtEngine(TF_1M, 2, THREE_M)
+    run(engine, window_a())
+
+    engine.step(*bear_bar(bar_ts(1), 101.0, (49.0, 71.0)))
+
+    assert engine.diverging("bear", CI_3M) == (0,)
+    assert engine.diverging("bull", CI_3M) == ()

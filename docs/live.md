@@ -1,0 +1,69 @@
+# Live alerts
+
+`po3bt.live` runs the same PO3 and SMT port as the backtests on live candles and sends each new
+SMT to Telegram. It runs 24/7 on a free Linux server, so your PC can be off.
+
+- **Feeds:** OANDA v20 for CFDs (gold, silver, indices, FX; a free practice account is enough)
+  and Binance spot for crypto (no account). TradingView and MT5 stay your charts; they are not
+  data sources here.
+- **Timeframes:** every instrument runs on several timeframes at once (default 1m, 5m, 15m and
+  1h). Each alert names its timeframe and lists the other timeframes where an SMT of the same
+  side stands on the chart.
+- **Closed bars only:** a bar is stepped once it has closed, so an alert is what the indicator
+  shows after the close. An SMT that appears and vanishes inside a forming bar is never sent.
+- **DXY:** OANDA has no dollar index. Gold and silver are compared with each other only.
+
+## Set up
+
+1. **OANDA practice token.** Open a free practice (demo) account at oanda.com, then "Manage API
+   Access" → generate a token. Keep it secret.
+2. **Telegram bot.** In Telegram, talk to @BotFather → `/newbot` → copy the bot token. Send your
+   bot any message, then open `https://api.telegram.org/bot<TOKEN>/getUpdates` and copy
+   `chat.id`.
+3. **Config.** Copy `config/live.example.json` to `config/live.json` and edit the instruments.
+   `config/live.json` is yours: the server setup never overwrites it.
+
+| Key | Meaning |
+|---|---|
+| `timeframes` | default timeframes: `1m 5m 15m 30m 1h 4h 1d`; an instrument may set its own |
+| `cycles` | SMT cycles, as in ICT SMT Cycles: `3M 10M 30M 90M AM/PM SESS D W M Q Y` |
+| `tolerance_pct` | the indicator's correlate tolerance % |
+| `warmup_bars` | bars loaded per timeframe at start-up; W needs two full weeks |
+| `alerts` | which events are sent: `new`, `gone`, `protected`, `broken`, `new_dealing_range` |
+| `instruments[].feed` | `oanda` or `binance`; the correlates use the same feed |
+| `instruments[].kind` | `forex`, `forex_jpy`, `index`, `metal`, `crypto` or `other` (the PO3 multiplier) |
+| `instruments[].mintick` | the price step, for the PO3 range and the price format |
+| `correlates[].inverted` | true for a correlate that moves opposite to the chart |
+
+OANDA symbols use an underscore: `XAU_USD`, `XAG_USD`, `NAS100_USD`, `SPX500_USD`, `US30_USD`,
+`EUR_USD`. Binance symbols do not: `BTCUSDT`.
+
+## Try it
+
+```
+export OANDA_TOKEN=...            # never commit it
+uv run python -m po3bt.live check  --config config/live.json
+uv run python -m po3bt.live replay --config config/live.json --last 30
+```
+
+`check` asks every symbol on every timeframe for its last candle and prints OK or the error.
+`replay` warms up on history and prints the last events it found (to `data/live/replay.csv`):
+compare a few with TradingView before you trust the alerts.
+
+## Run it 24/7 on a free server
+
+Any always-on Ubuntu machine works, for example an Oracle Cloud "Always Free" VM (x86 or ARM).
+The service needs no inbound port.
+
+```
+git clone https://github.com/AleksandarKovachev/bot.git && cd bot
+./deploy/setup_server.sh          # installs uv, Python 3.12, the app and a systemd service
+sudo nano /etc/po3bt-live.env     # OANDA_TOKEN, TELEGRAM_BOT_TOKEN, TELEGRAM_CHAT_ID
+sudo nano /opt/po3bt/app/config/live.json
+sudo systemctl restart po3bt-live
+journalctl -u po3bt-live -f       # the log; the first message in Telegram says "started"
+```
+
+To update: `git pull` in the checkout and run `./deploy/setup_server.sh` again, then
+`sudo systemctl restart po3bt-live`. Every event is also written to
+`/opt/po3bt/app/data/live/events.csv`.

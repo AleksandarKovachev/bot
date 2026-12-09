@@ -5,6 +5,7 @@ import pytest
 from po3bt.indicator.po3 import (
     DR_WIDTH,
     Band,
+    Po3Tracker,
     atr_series,
     auto_mult,
     auto_po3,
@@ -371,3 +372,33 @@ def test_po3_series_forex_works_in_pips(close, kind, mintick):
 def test_po3_series_unknown_kind_raises():
     with pytest.raises(ValueError, match="kind"):
         po3_series(flat_bars(1.08), 900, kind="fx")
+
+
+@pytest.mark.parametrize(
+    "kind, base, po3, dr_width",
+    [
+        ("crypto", 83000.0, "Auto", "Auto"),
+        ("forex", 1.08, "Auto", "Wider (×3)"),
+        ("metal", 2650.0, "81", "Auto"),
+    ],
+)
+def test_po3_tracker_equals_po3_series_bar_for_bar(kind, base, po3, dr_width):
+    rng = np.random.default_rng(4)
+    close = base * np.exp(np.cumsum(rng.normal(0.0, 0.003, 300)))
+    high = close * (1 + np.abs(rng.normal(0.0, 0.002, 300)))
+    low = close * (1 - np.abs(rng.normal(0.0, 0.002, 300)))
+    bars = make_bars(high, low, close)
+    tracker = Po3Tracker(900, po3=po3, dr_width=dr_width, mintick=0.00001, kind=kind)
+
+    tracked = [tracker.update(h, lo, c) for h, lo, c in zip(high, low, close)]
+
+    series = po3_series(bars, 900, po3=po3, dr_width=dr_width, mintick=0.00001, kind=kind)
+    assert tracked == series.tolist()
+    assert len(set(tracked)) > 1 or po3 != "Auto"
+
+
+def test_po3_tracker_validates_like_po3_series():
+    with pytest.raises(ValueError, match="kind"):
+        Po3Tracker(900, kind="fx")
+    with pytest.raises(ValueError, match="dr_width"):
+        Po3Tracker(900, dr_width="Huge")
