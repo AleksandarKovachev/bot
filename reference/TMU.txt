@@ -1,0 +1,1801 @@
+//@version=6
+// =============================================================================
+//  TIME CYCLES (TMU) — AMD  |  Pine Script v6
+// -----------------------------------------------------------------------------
+//  Recreates the Matrix Escape / NeverWishingTime AMD framework:
+//    • 270-min macro cycles  (3/day):   London | NY AM | NY PM (Daily AMD)
+//    • 90-minute AMD cycles  (9/day):   LO A/M/D | AM A/M/D | PM A/M/D
+//    • 30-minute cycles      (27/day, nested 3-per-90m)
+//    • 10-minute cycles      (81/day, optional, gated by TF)
+//    •  3:20 cycles          (243/day, optional, ≤1m chart) — 200s each
+//    • Higher-TF AMD         (Week/Month/Quarter/Year A/M/D phase boxes) — for
+//                            daily/weekly/monthly charts. Week: Mon-Tue/Wed/Thu-Fri;
+//                            Month: wk1/wk2/wk3+; Quarter: month1/2/3; Year: 4 quarters.
+//    • Macro Time Zones      (:45-:15 hour boundary windows, active highlight)
+//    • 369 Mode              (Tesla digit-sum time markers)
+//    • Live Status Table     (active phase at each cycle level)
+//    • Previous Cycle High / Low projection (PCH / PCL) + EQ midline
+//    • 50% EQ midlines for the LIVE 90m and 30m cycles
+//    • Asia session box (19:00 – 02:30 NY by default)
+//    • Opening anchors:  00:00  |  09:30  |  Cycle Open  |  W.O.  |  M.O.  |  Y.O.
+//    • Day / Week / Month / Year vertical dividers (hierarchy: Y > M > W > D)
+//    • Day-of-week + Month-name pane labels
+//    • Asset-agnostic: all schedules are NY-time, not broker-time
+// -----------------------------------------------------------------------------
+//  Drop-in for XAUUSD, XAGUSD, NQ, ES, FX, Crypto, Stocks.
+//  For crypto, set "Day Starts At" = 17 in Daily Divider group.
+//  For NQ/ES legacy feeds, set "Broker Server Offset" = -1.
+// =============================================================================
+indicator("Time Cycles (TMU) — AMD",
+     shorttitle = "TMU AMD",
+     overlay    = true,
+     max_boxes_count  = 500,
+     max_lines_count  = 500,
+     max_labels_count = 500)
+
+// =============================================================================
+//                                 CONSTANTS
+// =============================================================================
+TZ      = "America/New_York"
+MS_MIN  = 60 * 1000
+MS_HOUR = 60 * MS_MIN
+MS_DAY  = 24 * MS_HOUR
+
+// =============================================================================
+//                                   INPUTS
+// =============================================================================
+
+// ── Global ──────────────────────────────────────────────────────────────────
+gSet = "⚙ Settings"
+showCyclesBelowMin = input.int(60, "Show Cycles Below (Minutes)",
+     options = [1, 3, 5, 15, 30, 60, 120, 240, 1440], group = gSet,
+     tooltip = "Hide cycle drawings when chart timeframe is greater than this value.")
+showEQGlobal = input.bool(true, "Show 50% EQ Lines (90m + 30m cycles)", group = gSet)
+
+// ── TF Gating (auto-hide noisy features on higher timeframes) ──────────────
+gTFGate = "🎚 TF Gating"
+hideSessionsAboveMin = input.int(60, "Hide Session Features Above (Minutes)",
+     options = [15, 30, 60, 120, 240, 1440], group = gTFGate,
+     tooltip = "When chart TF is GREATER than this, hide: Asia session box, Session HL targets, Macro Zones. Defaults to 60min (Asia/London/NY tracking is irrelevant on Daily+ TFs).")
+hide369AboveMin = input.int(15, "Hide 369 Markers Above (Minutes)",
+     options = [1, 3, 5, 15, 30, 60], group = gTFGate,
+     tooltip = "369 markers cluster densely on higher TFs. Default = 15min (Tesla time fractality is most useful intraday).")
+hideOpensAboveMin = input.int(1440, "Hide 00:00 / 09:30 Opens Above (Minutes)",
+     options = [60, 240, 1440, 10080], group = gTFGate,
+     tooltip = "Intraday opening anchors (00:00 NY, 09:30 NY). Defaults to 1440 (show through Daily). On Weekly+, these clutter the chart.")
+hideDayDividersAboveMin = input.int(240, "Hide Day Dividers Above (Minutes)",
+     options = [60, 240, 1440], group = gTFGate,
+     tooltip = "On Daily TF each candle IS a day — day dividers become spam. Default = 240 (4H). W.O. and HTF opens remain visible.")
+hideDOWLabelsAboveMin = input.int(240, "Hide Day-of-Week Labels Above (Minutes)",
+     options = [60, 240, 1440], group = gTFGate,
+     tooltip = "Same reasoning as day dividers.")
+
+// ── HTF Reference Levels (Daily / Weekly High-Low) ──────────────────────────
+gHTF = "📈 HTF Reference Levels"
+showPDH_PDL = input.bool(true, "Show Previous Day High/Low (PDH/PDL)", group = gHTF,
+     tooltip = "Projects yesterday's NY-session high and low forward. Key liquidity targets on intraday charts. Hidden on Daily+ TFs (would equal current candle).")
+pdhColor = input.color(color.new(#FF9100, 20), "PDH/PDL Color", group = gHTF)
+showPWH_PWL = input.bool(false, "Show Previous Week High/Low (PWH/PWL)", group = gHTF,
+     tooltip = "Projects last week's high/low. HTF liquidity targets. Useful on 1H+ TFs.")
+pwhColor = input.color(color.new(#9C27B0, 20), "PWH/PWL Color", group = gHTF)
+showPMH_PML = input.bool(false, "Show Previous Month High/Low (PMH/PML)", group = gHTF)
+pmhColor = input.color(color.new(#00BCD4, 20), "PMH/PML Color", group = gHTF)
+htfStyleStr = input.string("Dashed", "HTF HL Line Style",
+     options = ["Solid", "Dashed", "Dotted"], group = gHTF)
+htfWidth   = input.int(1, "HTF HL Line Width", minval = 1, maxval = 4, group = gHTF)
+htfShowLab = input.bool(true, "Show HTF HL Text Labels", group = gHTF)
+
+// ── 270 Minute Macro Cycles ────────────────────────────────────────────────
+g270 = "🔷 270 Minute Macro Cycles (Daily AMD)"
+show270    = input.bool(true, "Show 270 Minute Macro Cycles", group = g270)
+col270Acc  = input.color(color.new(#2962FF, 0), "Macro 1 (London / Daily Acc)", group = g270)
+col270Man  = input.color(color.new(#FF5252, 0), "Macro 2 (NY AM / Daily Man)",  group = g270)
+col270Dist = input.color(color.new(#4CAF50, 0), "Macro 3 (NY PM / Daily Dist)", group = g270)
+op270      = input.int(95, "270M Background Opacity", minval = 0, maxval = 100, group = g270,
+     tooltip = "Higher = more transparent. 270m is the outermost box, so keep it light.")
+show270Lbl = input.bool(true,  "Show 270M Session Labels (London / NY AM / NY PM)", group = g270)
+show270EQ  = input.bool(false, "Show 270M EQ Line",                                  group = g270)
+
+// ── 90 Minute Cycles ────────────────────────────────────────────────────────
+g90 = "🟦 90 Minute Cycles"
+show90    = input.bool(true,                          "Show 90 Minute Cycles", group = g90)
+col90Acc  = input.color(color.new(#2962FF, 0),        "90M Accumulation",      group = g90)
+col90Man  = input.color(color.new(#FF5252, 0),        "90M Manipulation",      group = g90)
+col90Dist = input.color(color.new(#4CAF50, 0),        "90M Distribution",      group = g90)
+op90      = input.int(85, "90M Background Opacity", minval = 0, maxval = 100, group = g90)
+
+// ── 30 Minute Cycles ────────────────────────────────────────────────────────
+g30 = "🟪 30 Minute Cycles"
+show30    = input.bool(true,                          "Show 30 Minute Cycles", group = g30)
+col30Acc  = input.color(color.new(#2962FF, 0),        "30M Accumulation",      group = g30)
+col30Man  = input.color(color.new(#FF5252, 0),        "30M Manipulation",      group = g30)
+col30Dist = input.color(color.new(#4CAF50, 0),        "30M Distribution",      group = g30)
+op30      = input.int(90, "30M Background Opacity", minval = 0, maxval = 100, group = g30)
+show30Lbl = input.bool(true, "Show 30M A/M/D Phase Labels", group = g30)
+
+// ── 10 Minute Cycles ────────────────────────────────────────────────────────
+g10 = "🟧 10 Minute Cycles"
+show10    = input.bool(false, "Show 10 minute Cycles",                      group = g10)
+col10Acc  = input.color(color.new(#2962FF, 0), "10M Accumulation",          group = g10)
+col10Man  = input.color(color.new(#FF5252, 0), "10M Manipulation",          group = g10)
+col10Dist = input.color(color.new(#4CAF50, 0), "10M Distribution",          group = g10)
+op10      = input.int(90, "10M Background Opacity", minval = 0, maxval = 100, group = g10)
+max10     = input.int(100, "Max Visible 10m Boxes", minval = 10, maxval = 500, group = g10)
+show10Lbl = input.bool(false, "Show 10M A/M/D Phase Labels", group = g10,
+     tooltip = "Marks each 10-minute cycle with a small A/M/D letter colored by phase.")
+
+// ── 3:20 Cycles ─────────────────────────────────────────────────────────────
+g3 = "🟨 3:20 Cycles"
+show3 = input.bool(false, "Show 3:20 Cycles (1m chart only)", group = g3,
+     tooltip = "Each cycle = 200 seconds (3 min 20 sec). Designed for 1-minute or seconds-based charts.")
+col3Acc  = input.color(color.new(#2962FF, 0), "3:20 Accumulation", group = g3)
+col3Man  = input.color(color.new(#FF5252, 0), "3:20 Manipulation", group = g3)
+col3Dist = input.color(color.new(#4CAF50, 0), "3:20 Distribution", group = g3)
+op3      = input.int(90, "3:20 Background Opacity", minval = 0, maxval = 100, group = g3)
+max3     = input.int(200, "Max Visible 3:20 Boxes", minval = 10, maxval = 500, group = g3)
+show3Lbl = input.bool(false, "Show 3:20 A/M/D Phase Labels", group = g3)
+
+// ── Higher-TF AMD (Week / Month / Quarter / Year) ────────────────────────────
+gAMDHTF = "📆 Higher-TF AMD (W/M/Q/Y)"
+showHTFamd = input.bool(true, "Show Higher-TF AMD (master)", group = gAMDHTF,
+     tooltip = "AMD phase boxes for the big cycles, drawn high-to-low like the intraday cycles. Week: Mon-Tue=A, Wed=M, Thu-Fri=D. Month: days 1-7=A, 8-14=M, 15+=D. Quarter: month 1/2/3 = A/M/D. Year: the 4 calendar quarters (Q1=A, Q2=M, Q3=D, Q4=X). Time-anchored, so they render on any chart timeframe.")
+showWamd = input.bool(false, "Weekly AMD",    group = gAMDHTF, inline = "htf1")
+showMamd = input.bool(true,  "Monthly AMD",   group = gAMDHTF, inline = "htf1")
+showQamd = input.bool(true,  "Quarterly AMD", group = gAMDHTF, inline = "htf2")
+showYamd = input.bool(false, "Yearly (4 Q)",  group = gAMDHTF, inline = "htf2")
+colHTFacc  = input.color(color.new(#2962FF, 0), "Accumulation (A)",           group = gAMDHTF)
+colHTFman  = input.color(color.new(#FF5252, 0), "Manipulation (M)",           group = gAMDHTF)
+colHTFdist = input.color(color.new(#4CAF50, 0), "Distribution (D)",           group = gAMDHTF)
+colHTFcont = input.color(color.new(#FFA726, 0), "Continuation (X = year Q4)", group = gAMDHTF)
+opHTF      = input.int(88, "Background Opacity", minval = 0, maxval = 100, group = gAMDHTF,
+     tooltip = "Higher = more transparent.")
+maxHTF     = input.int(4, "Max boxes per cycle", minval = 1, maxval = 20, group = gAMDHTF)
+htfLblSize = input.string("Small", "Label Size", options = ["Tiny","Small","Normal","Large"], group = gAMDHTF)
+useTFgate  = input.bool(true, "Auto TF-gating", group = gAMDHTF,
+     tooltip = "Show each cycle only on chart timeframes where its phases actually resolve, so lower cycles don't collapse into 1-bar boxes and clutter. Weekly ≤ 1H · Monthly ≤ 1D · Quarterly ≤ 1W · Yearly ≤ 1M. Turn OFF to force every enabled cycle on any timeframe.")
+
+// ── Session High/Low Targets ────────────────────────────────────────────────
+gSHL = "🎯 Session High/Low Targets"
+showAsiaHL    = input.bool(true,  "Show Asia High/Low",     group = gSHL,
+     tooltip = "Projects the Asia session range (19:00-02:30 NY) as forward liquidity targets.")
+asiaHLColor   = input.color(color.new(color.gray, 0), "Asia HL Line Color", group = gSHL)
+showLondonHL  = input.bool(true,  "Show London High/Low",   group = gSHL,
+     tooltip = "London session = Macro 1 (02:30-07:00 NY). Daily Accumulation phase.")
+londonHLColor = input.color(color.new(#2962FF, 30), "London HL Line Color", group = gSHL)
+showNYAMHL    = input.bool(true,  "Show NY AM High/Low",    group = gSHL,
+     tooltip = "NY AM session = Macro 2 (07:00-11:30 NY). Daily Manipulation phase. Usually highest-volatility window.")
+nyAMHLColor   = input.color(color.new(#FF5252, 30), "NY AM HL Line Color", group = gSHL)
+showNYPMHL    = input.bool(true,  "Show NY PM High/Low",    group = gSHL,
+     tooltip = "NY PM session = Macro 3 (11:30-16:00 NY). Daily Distribution phase.")
+nyPMHLColor   = input.color(color.new(#4CAF50, 30), "NY PM HL Line Color", group = gSHL)
+sessHLStyleStr = input.string("Solid", "HL Line Style",
+     options = ["Solid", "Dashed", "Dotted"], group = gSHL)
+sessHLWidth    = input.int(1, "HL Line Width", minval = 1, maxval = 4, group = gSHL)
+sessHLLabel    = input.bool(true, "Show Session HL Text Labels", group = gSHL,
+     tooltip = "Adds 'Asia H', 'Asia L', 'London H', etc. labels to the right end of each line.")
+sessHLExtH     = input.int(8, "HL Line Extension (Hours)", minval = 1, maxval = 72, group = gSHL,
+     tooltip = "How many hours to project each session HL line forward after the session ends. Lower = less chart clutter. 8h covers the next major session.")
+
+// ── Cycle Customization (PCH / PCL / EQ) ────────────────────────────────────
+gCyc = "🧱 Cycle Customization"
+showPCHL    = input.bool(true,  "Show Previous Cycle PCH / PCL", group = gCyc)
+showCycleEQ = input.bool(true,  "Show Cycle EQ",                 group = gCyc)
+eqStyleStr     = input.string("Solid",  "EQ Line Style",      options = ["Solid", "Dashed", "Dotted"], group = gCyc)
+borderStyleStr = input.string("Dotted", "Cycle Border Style", options = ["Solid", "Dashed", "Dotted"], group = gCyc)
+pchFill   = input.color(color.new(color.green, 90), "PCH Fill Color",   group = gCyc)
+pchBorder = input.color(color.green,                "PCH Border Color", group = gCyc)
+pclFill   = input.color(color.new(color.red,   90), "PCL Fill Color",   group = gCyc)
+pclBorder = input.color(color.red,                  "PCL Border Color", group = gCyc)
+eqColor   = input.color(color.orange,               "EQ Line Color (PCH/PCL midline)", group = gCyc)
+eqThick   = input.int(2, "EQ Line Thickness", minval = 1, maxval = 5, group = gCyc)
+
+// ── Opening Lines ───────────────────────────────────────────────────────────
+gOpen = "📍 Opening Lines"
+showMid     = input.bool(true,           "Midnight (00:00) Open",     inline = "o1", group = gOpen)
+colMidLine  = input.color(color.gray,    "",                          inline = "o1", group = gOpen)
+show0930    = input.bool(true,           "09:30 NY Open",             inline = "o2", group = gOpen)
+col0930Line = input.color(color.gray,    "",                          inline = "o2", group = gOpen)
+showCO      = input.bool(true,           "Current Cycle Open (C.O.)", inline = "o3", group = gOpen)
+colCOLine   = input.color(color.gray,    "",                          inline = "o3", group = gOpen)
+showWO      = input.bool(true,           "Weekly Open (W.O.)",        inline = "o4", group = gOpen)
+colWOLine   = input.color(color.orange,  "",                          inline = "o4", group = gOpen)
+showMO      = input.bool(true,           "Monthly Open (M.O.)",       inline = "o5", group = gOpen)
+colMOLine   = input.color(color.gray,    "",                          inline = "o5", group = gOpen)
+showYO      = input.bool(true,           "Yearly Open (Y.O.)",        inline = "o6", group = gOpen)
+colYOLine   = input.color(color.gray,    "",                          inline = "o6", group = gOpen)
+openStyleStr  = input.string("Dotted", "Opening Line Style", options = ["Solid", "Dashed", "Dotted"], group = gOpen)
+openWidth     = input.int(2, "Opening Line Width", minval = 1, maxval = 5, group = gOpen)
+openLabelSize = input.string("Normal", "Opening Label Size",
+     options = ["Tiny", "Small", "Normal", "Large"], group = gOpen)
+openExtMin    = input.int(60, "Line Extension (Minutes Past Last Bar)",
+     minval = 5, maxval = 10080, group = gOpen,
+     tooltip = "How many minutes forward to extend opening lines (00:00, 09:30, C.O., W.O., M.O., Y.O.) past the current bar. On intraday charts: 30-120 min is good. On Daily charts: 1440-4320 min (1-3 days). Max = 10080 (1 week).")
+
+// ── Asia Session ────────────────────────────────────────────────────────────
+gAsia = "🌏 Asia Session"
+showAsia      = input.bool(true, "Show Asia Session Box", group = gAsia)
+asiaStartH    = input.int(19, "Asia Start Hour (NY)", minval = 0, maxval = 23, group = gAsia)
+asiaStartM    = input.int(0,  "Asia Start Minute",    minval = 0, maxval = 59, group = gAsia)
+asiaEndH      = input.int(2,  "Asia End Hour (NY)",   minval = 0, maxval = 23, group = gAsia)
+asiaEndM      = input.int(30, "Asia End Minute",      minval = 0, maxval = 59, group = gAsia)
+asiaColor     = input.color(color.new(color.gray, 85), "Asia Box Fill", group = gAsia)
+asiaBorderCol = input.color(color.new(color.gray, 60), "Asia Border",   group = gAsia)
+asiaLabelTxt  = input.string("Asia", "Asia Label Text", group = gAsia)
+
+// ── Daily / Weekly Dividers ─────────────────────────────────────────────────
+gDay = "📆 Daily / Weekly Dividers"
+showDay      = input.bool(true, "Show Day Divider",   group = gDay)
+dayWidth     = input.int(1, "Day Line Width", minval = 1, maxval = 5, group = gDay)
+showWeek     = input.bool(true, "Show Week Divider",  group = gDay)
+weekWidth    = input.int(2, "Week Line Width", minval = 1, maxval = 5, group = gDay)
+dayStartHour = input.int(0, "Day Starts At (Hour NY)", minval = 0, maxval = 23,
+     tooltip = "0 = futures/forex/stocks. 17 = crypto (5pm NY).", group = gDay)
+brokerOffsetH = input.int(0, "Broker Server Offset (Hours)", minval = -12, maxval = 12,
+     tooltip = "NQ/ES futures: -1. Forex/Crypto/Stocks: 0.", group = gDay)
+dayColor    = input.color(color.gray, "Day Line Color",  group = gDay)
+weekColor   = input.color(color.gray, "Week Line Color", group = gDay)
+dayStyleStr  = input.string("Dotted", "Day Style",  options = ["Solid", "Dashed", "Dotted"], group = gDay)
+weekStyleStr = input.string("Solid",  "Week Style", options = ["Solid", "Dashed", "Dotted"], group = gDay)
+
+// ── Month / Year Dividers ───────────────────────────────────────────────────
+gMY = "📅 Month / Year Dividers"
+showMonth     = input.bool(true, "Show Month Divider", group = gMY)
+monthWidth    = input.int(3, "Month Line Width", minval = 1, maxval = 5, group = gMY)
+monthColor    = input.color(color.gray, "Month Line Color", group = gMY)
+monthStyleStr = input.string("Dotted", "Month Style", options = ["Solid", "Dashed", "Dotted"], group = gMY)
+showYear      = input.bool(true, "Show Year Divider",  group = gMY)
+yearWidth     = input.int(3, "Year Line Width", minval = 1, maxval = 5, group = gMY)
+yearColor     = input.color(color.gray, "Year Line Color", group = gMY)
+yearStyleStr  = input.string("Dotted", "Year Style", options = ["Solid", "Dashed", "Dotted"], group = gMY)
+
+// ── Pane Labels ─────────────────────────────────────────────────────────────
+gLab = "🏷 Pane Labels"
+showDOW       = input.bool(true,  "Show Day of Week Labels",     group = gLab)
+dowColor      = input.color(color.new(color.gray, 50), "Day of Week Label Color", group = gLab)
+placeDOWBot   = input.bool(true,  "Place Days on the Bottom",    group = gLab,
+     tooltip = "When ON: day labels are anchored to a fixed Y level near the chart bottom. When OFF: labels appear just below each bar.")
+showMonthLab  = input.bool(true,  "Show Month Name Labels",      group = gLab)
+monthLabColor = input.color(color.new(color.gray, 50), "Month Name Label Color", group = gLab)
+placeMoBot    = input.bool(true,  "Place Month Labels on Bottom", group = gLab)
+botOffsetATR  = input.float(1.5, "Bottom Label ATR Offset", minval = 0.0, maxval = 10.0, step = 0.1,
+     group = gLab, tooltip = "How far below visible lows to place bottom-anchored labels, in ATR(14) units.")
+
+// ── Macro Time Zones ────────────────────────────────────────────────────────
+gMZ = "⏱ Macro Time Zones"
+showMacroZones = input.bool(false, "Show Macro Time Zones", group = gMZ,
+     tooltip = "Highlights the windows around each hour boundary when institutional algos are most active. Default :45 → :15 of next hour.")
+mzStartM     = input.int(45, "Zone Start Minute (of hour)", minval = 0, maxval = 59, group = gMZ)
+mzEndM       = input.int(15, "Zone End Minute (of next hour)", minval = 0, maxval = 59, group = gMZ)
+mzActiveCol  = input.color(color.new(#FFEB3B, 88), "Active Zone Background",   group = gMZ)
+mzUpcomCol   = input.color(color.new(color.gray, 85), "Upcoming Zone Marker", group = gMZ)
+mzOnlyKills  = input.bool(true, "Only Show During Trading Hours (02:30–16:00 NY)", group = gMZ)
+mzShowLabel  = input.bool(true, "Show Zone Time Labels", group = gMZ)
+
+// ── 369 Mode (Tesla) ────────────────────────────────────────────────────────
+g369 = "🔮 369 Mode"
+show369   = input.bool(false, "Show 369 Time Markers", group = g369,
+     tooltip = "Marks bars where the digit sum of the current NY time equals 3, 6, or 9.")
+mode369   = input.string("Minutes Only", "369 Calculation Mode",
+     options = ["Hour + Minutes", "Minutes Only"], group = g369)
+col369    = input.color(#FFD600, "369 Marker Color", group = g369)
+pos369    = input.string("Above Bar", "369 Marker Position",
+     options = ["Above Bar", "Below Bar"], group = g369)
+size369   = input.string("Tiny", "369 Marker Size",
+     options = ["Tiny", "Small", "Normal"], group = g369)
+
+// ── Status Table ────────────────────────────────────────────────────────────
+gTbl = "📊 Live Status Table"
+showTable      = input.bool(true, "Show Status Table", group = gTbl)
+tablePos       = input.string("Top Right", "Table Position",
+     options = ["Top Left", "Top Right", "Middle Right", "Bottom Left", "Bottom Right"], group = gTbl)
+tableBgCol     = input.color(color.new(#1A1A1A, 15), "Table Background", group = gTbl)
+tableTxtCol    = input.color(color.white, "Table Text Color",   group = gTbl)
+tableHdrCol    = input.color(color.new(color.gray, 70), "Table Header Background", group = gTbl)
+tableTextSize  = input.string("Small", "Table Text Size",
+     options = ["Tiny", "Small", "Normal", "Large"], group = gTbl)
+tableShowCount = input.bool(true, "Show Time Remaining in Phase", group = gTbl,
+     tooltip = "Displays minutes remaining in the current cycle for each level.")
+showBiasInTable = input.bool(true, "Show Price Bias Rows (vs 00:00, 09:30, C.O., W.O.)", group = gTbl,
+     tooltip = "Adds rows showing whether price is above (▲) or below (▼) each opening line, plus an overall directional bias score. Pure geometric relationship — NOT a trading signal.")
+
+// =============================================================================
+//                                  HELPERS
+// =============================================================================
+f_lineStyle(string s) =>
+    switch s
+        "Solid"  => line.style_solid
+        "Dashed" => line.style_dashed
+        => line.style_dotted
+
+f_labelSize(string s) =>
+    switch s
+        "Tiny"  => size.tiny
+        "Small" => size.small
+        "Large" => size.large
+        => size.normal
+
+// Chart-timeframe in minutes (1 for sub-minute, rounded otherwise)
+chartTFMinutes = math.max(1, math.round(timeframe.in_seconds(timeframe.period) / 60.0))
+showAnyCycles  = chartTFMinutes <= showCyclesBelowMin
+
+// TF Gating bools (computed once per bar). Each feature checks its own gate.
+tfGate_Sessions = chartTFMinutes <= hideSessionsAboveMin
+tfGate_369      = chartTFMinutes <= hide369AboveMin
+tfGate_Opens    = chartTFMinutes <= hideOpensAboveMin
+tfGate_DayDivs  = chartTFMinutes <= hideDayDividersAboveMin
+tfGate_DOWLabs  = chartTFMinutes <= hideDOWLabelsAboveMin
+
+// Effective show* flags = user input AND appropriate-TF gate.
+// We use a leading underscore on the new names (e.g. _showAsia) so the rest
+// of the script can reference these "TF-gated" versions cleanly. The original
+// user-input vars (showAsia, etc.) remain available for tooltip references.
+_showAsia       = showAsia       and tfGate_Sessions
+_showAsiaHL     = showAsiaHL     and tfGate_Sessions
+_showLondonHL   = showLondonHL   and tfGate_Sessions
+_showNYAMHL     = showNYAMHL     and tfGate_Sessions
+_showNYPMHL     = showNYPMHL     and tfGate_Sessions
+_showMacroZones = showMacroZones and tfGate_Sessions
+_show369        = show369        and tfGate_369
+_showMid        = showMid        and tfGate_Opens
+_show0930       = show0930       and tfGate_Opens
+_showDay        = showDay        and tfGate_DayDivs
+_showWeek       = showWeek       and (chartTFMinutes < 1440)
+_showMonth      = showMonth      and (chartTFMinutes < 10080)
+_showYear       = showYear       and (chartTFMinutes < 43200)
+_showDOW        = showDOW        and tfGate_DOWLabs
+_showMonthLab   = showMonthLab   and (chartTFMinutes < 10080)
+
+// ATR(14) — used for vertical offset of cycle labels and bottom-anchored labels.
+// nz() returns 0 during the first 14 bars when ATR isn't yet computable.
+atr14 = nz(ta.atr(14), 0)
+
+// NY time decomposition for current bar
+nyH   = hour(time, TZ)
+nyMn  = minute(time, TZ)
+nyMOD = nyH * 60 + nyMn       // minute of NY day  (0..1439)
+nyDOW = dayofweek(time, TZ)   // 1=Sun ... 7=Sat
+nyDay = dayofmonth(time, TZ)
+nyMo  = month(time, TZ)
+nyYr  = year(time, TZ)
+
+extMs = openExtMin * MS_MIN
+
+// =============================================================================
+//                       9 0 - M I N U T E   S C H E D U L E
+// =============================================================================
+// Each slot starts at the listed minute-of-NY-day. Each is 90 minutes long.
+//   slot 0 → 02:30  LO A    slot 3 → 07:00  AM A    slot 6 → 11:30  PM A
+//   slot 1 → 04:00  LO M    slot 4 → 08:30  AM M    slot 7 → 13:00  PM M
+//   slot 2 → 05:30  LO D    slot 5 → 10:00  AM D    slot 8 → 14:30  PM D
+// Phase  = slot % 3   →  0=Acc  1=Man  2=Dist
+// Macro  = slot / 3   →  0=London  1=AM  2=PM
+
+var array<int>    SLOT90_MIN = array.from(150, 240, 330, 420, 510, 600, 690, 780, 870)
+var array<string> SLOT90_LBL = array.from("LO A","LO M","LO D","AM A","AM M","AM D","PM A","PM M","PM D")
+
+get90Slot(int mod) =>
+    int s = -1
+    if mod >= 150 and mod < 960
+        s := math.floor((mod - 150) / 90)
+        if s < 0 or s > 8
+            s := -1
+    s
+
+get30Slot(int mod) =>
+    int s = -1
+    if mod >= 150 and mod < 960
+        s := math.floor((mod - 150) / 30)
+        if s < 0 or s > 26
+            s := -1
+    s
+
+get10Slot(int mod) =>
+    int s = -1
+    if mod >= 150 and mod < 960
+        s := math.floor((mod - 150) / 10)
+        if s < 0 or s > 80
+            s := -1
+    s
+
+// 270-Minute Macro slot. The full trading day is 02:30 → 16:00 NY = 810 min = 3 slots.
+//   slot 0 → 02:30 - 07:00   London   (Daily Accumulation)
+//   slot 1 → 07:00 - 11:30   NY AM    (Daily Manipulation)
+//   slot 2 → 11:30 - 16:00   NY PM    (Daily Distribution)
+get270Slot(int mod) =>
+    int s = -1
+    if mod >= 150 and mod < 960
+        s := math.floor((mod - 150) / 270)
+        if s < 0 or s > 2
+            s := -1
+    s
+
+// 3:20 cycle slot. Each slot is exactly 200,000 ms (3 min 20 sec).
+// Range: 02:30 NY → 16:00 NY = 48,600,000 ms → 243 slots (0..242).
+//   msInDay = ms elapsed since NY midnight (incl. seconds)
+//   ms0230  = 9,000,000 (= 150 min in ms)
+get3Slot(int msInDay) =>
+    int s = -1
+    int ms0230 = 9000000
+    int msMarketEnd = 57600000        // 16:00 NY = 960 min in ms
+    if msInDay >= ms0230 and msInDay < msMarketEnd
+        s := math.floor((msInDay - ms0230) / 200000)
+        if s < 0 or s > 242
+            s := -1
+    s
+
+phaseColor90(int slot) =>
+    int p = slot % 3
+    p == 0 ? col90Acc : p == 1 ? col90Man : col90Dist
+
+phaseColor30(int slot) =>
+    int p = slot % 3
+    p == 0 ? col30Acc : p == 1 ? col30Man : col30Dist
+
+phaseColor10(int slot) =>
+    int p = slot % 3
+    p == 0 ? col10Acc : p == 1 ? col10Man : col10Dist
+
+phaseColor3(int slot) =>
+    int p = slot % 3
+    p == 0 ? col3Acc : p == 1 ? col3Man : col3Dist
+
+// Short phase letter for compact labels on smaller cycles
+phaseLetter(int slot) =>
+    int p = slot % 3
+    p == 0 ? "A" : p == 1 ? "M" : "D"
+
+// 270m Macro phase color: slot 0=Daily-Acc, 1=Daily-Man, 2=Daily-Dist
+phaseColor270(int slot) =>
+    slot == 0 ? col270Acc : slot == 1 ? col270Man : col270Dist
+
+var array<string> SLOT270_LBL = array.from("London", "NY AM", "NY PM")
+
+// Seconds in current NY day → for 3:20 slot calculation
+nySec    = second(time, TZ)
+msInDayNY = nyMOD * 60000 + nySec * 1000
+
+curSlot90  = get90Slot(nyMOD)
+curSlot30  = get30Slot(nyMOD)
+curSlot10  = get10Slot(nyMOD)
+curSlot270 = get270Slot(nyMOD)
+curSlot3   = get3Slot(msInDayNY)
+
+// =============================================================================
+//                       2 7 0 - M I N U T E   M A C R O
+// =============================================================================
+//  Daily AMD container. Three boxes per day (London / NY AM / NY PM).
+//  These act as the OUTER frame and are tinted very transparently so 90m and
+//  30m boxes nested inside remain readable.
+
+var int    s270_cur   = -1
+var int    s270_start = 0
+var int    s270_end   = 0
+var float  s270_high  = na
+var float  s270_low   = na
+var box    s270_box   = na
+var label  s270_label = na
+var line   s270_eq    = na
+
+if showAnyCycles and show270 and curSlot270 != -1
+    if curSlot270 != s270_cur
+        // ─── NEW 270M MACRO ───
+        int startMin270 = 150 + curSlot270 * 270
+        int offset270   = nyMOD - startMin270
+        s270_start := time - offset270 * MS_MIN
+        s270_end   := s270_start + 270 * MS_MIN
+        s270_high  := high
+        s270_low   := low
+
+        color baseCol270 = phaseColor270(curSlot270)
+        color bgCol270   = color.new(baseCol270, op270)
+        color bdCol270   = color.new(baseCol270, 40)
+
+        s270_box := box.new(s270_start, s270_high, s270_end, s270_low,
+             border_color = bdCol270, border_style = f_lineStyle(borderStyleStr),
+             bgcolor      = bgCol270, xloc = xloc.bar_time)
+
+        if show270Lbl
+            // Position 270m label HORIZONTALLY at ~10% from left of box (not midpoint)
+            // and VERTICALLY +1.0 ATR above box.top — separates it from 90m/30m labels
+            // which sit at midpoint and at the box top respectively.
+            s270_label := label.new(s270_start + 30 * MS_MIN, s270_high + atr14,
+                 text      = array.get(SLOT270_LBL, curSlot270),
+                 color     = color.new(color.black, 100),
+                 textcolor = baseCol270,
+                 style     = label.style_label_down,
+                 size      = size.normal, xloc = xloc.bar_time)
+
+        if show270EQ and showEQGlobal
+            float eq270_0 = (s270_high + s270_low) / 2.0
+            s270_eq := line.new(s270_start, eq270_0, s270_end, eq270_0,
+                 color = baseCol270, width = eqThick,
+                 style = f_lineStyle(eqStyleStr), xloc = xloc.bar_time)
+
+        s270_cur := curSlot270
+    else
+        s270_high := math.max(s270_high, high)
+        s270_low  := math.min(s270_low,  low)
+        if not na(s270_box)
+            box.set_top(s270_box,    s270_high)
+            box.set_bottom(s270_box, s270_low)
+        if not na(s270_label)
+            label.set_y(s270_label, s270_high + atr14)
+        if not na(s270_eq)
+            float eq270Live = (s270_high + s270_low) / 2.0
+            line.set_y1(s270_eq, eq270Live)
+            line.set_y2(s270_eq, eq270Live)
+
+// =============================================================================
+//                       9 0 - M I N U T E   C Y C L E
+// =============================================================================
+var int    s90_cur   = -1
+var int    s90_start = 0
+var int    s90_end   = 0
+var float  s90_high  = na
+var float  s90_low   = na
+var float  s90_open  = na
+var box    s90_box   = na
+var label  s90_label = na
+var line   s90_eq    = na
+
+// PCH / PCL state (previous cycle high/low projected into the new cycle)
+var float  s90_prevH = na
+var float  s90_prevL = na
+var line   s90_pchLn = na
+var line   s90_pclLn = na
+var line   s90_pchEq = na
+
+// Current Cycle Open (C.O.) anchor
+var line   s90_coLine = na
+var label  s90_coLab  = na
+
+if showAnyCycles and show90 and curSlot90 != -1
+    if curSlot90 != s90_cur
+        // ────────────  NEW 90-MINUTE CYCLE  ────────────
+        if s90_cur != -1
+            s90_prevH := s90_high
+            s90_prevL := s90_low
+
+        int startMin = array.get(SLOT90_MIN, curSlot90)
+        int offsetM  = nyMOD - startMin
+        s90_start := time - offsetM * MS_MIN
+        s90_end   := s90_start + 90 * MS_MIN
+        s90_high  := high
+        s90_low   := low
+        s90_open  := open
+
+        color baseCol = phaseColor90(curSlot90)
+        color bgCol   = color.new(baseCol, op90)
+        color bdCol   = color.new(baseCol, 30)
+
+        s90_box := box.new(s90_start, s90_high, s90_end, s90_low,
+             border_color = bdCol, border_style = f_lineStyle(borderStyleStr),
+             bgcolor      = bgCol, xloc = xloc.bar_time)
+
+        s90_label := label.new(s90_start + 45 * MS_MIN, s90_high + atr14 * 0.3,
+             text      = array.get(SLOT90_LBL, curSlot90),
+             color     = color.new(color.black, 100),
+             textcolor = baseCol,
+             style     = label.style_label_down,
+             size      = size.small, xloc = xloc.bar_time)
+
+        if showCycleEQ and showEQGlobal
+            float eq0 = (s90_high + s90_low) / 2.0
+            s90_eq := line.new(s90_start, eq0, s90_end, eq0,
+                 color = baseCol, width = eqThick,
+                 style = f_lineStyle(eqStyleStr), xloc = xloc.bar_time)
+
+        // Delete old PCH / PCL / EQ projection lines
+        if not na(s90_pchLn)
+            line.delete(s90_pchLn)
+        if not na(s90_pclLn)
+            line.delete(s90_pclLn)
+        if not na(s90_pchEq)
+            line.delete(s90_pchEq)
+
+        // Project previous cycle's H / L / midline into the new cycle window
+        if showPCHL and not na(s90_prevH) and not na(s90_prevL)
+            s90_pchLn := line.new(s90_start, s90_prevH, s90_end, s90_prevH,
+                 color = pchBorder, width = 2, style = line.style_solid, xloc = xloc.bar_time)
+            s90_pclLn := line.new(s90_start, s90_prevL, s90_end, s90_prevL,
+                 color = pclBorder, width = 2, style = line.style_solid, xloc = xloc.bar_time)
+            float eqPrev = (s90_prevH + s90_prevL) / 2.0
+            s90_pchEq := line.new(s90_start, eqPrev, s90_end, eqPrev,
+                 color = eqColor, width = eqThick,
+                 style = f_lineStyle(eqStyleStr), xloc = xloc.bar_time)
+
+        // Current Cycle Open (C.O.) — refresh each new cycle
+        if not na(s90_coLine)
+            line.delete(s90_coLine)
+        if not na(s90_coLab)
+            label.delete(s90_coLab)
+        if showCO
+            s90_coLine := line.new(s90_start, s90_open, s90_end + extMs, s90_open,
+                 color = colCOLine, width = openWidth,
+                 style = f_lineStyle(openStyleStr), xloc = xloc.bar_time)
+            s90_coLab := label.new(s90_end + extMs, s90_open, text = "C.O.",
+                 color = color.new(color.black, 100), textcolor = colCOLine,
+                 style = label.style_label_left,
+                 size  = f_labelSize(openLabelSize), xloc = xloc.bar_time)
+
+        s90_cur := curSlot90
+    else
+        // ────────────  CONTINUING IN CURRENT 90M CYCLE  ────────────
+        s90_high := math.max(s90_high, high)
+        s90_low  := math.min(s90_low,  low)
+        if not na(s90_box)
+            box.set_top(s90_box,    s90_high)
+            box.set_bottom(s90_box, s90_low)
+        if not na(s90_label)
+            label.set_y(s90_label, s90_high + atr14 * 0.3)
+        if not na(s90_eq)
+            float eqLive = (s90_high + s90_low) / 2.0
+            line.set_y1(s90_eq, eqLive)
+            line.set_y2(s90_eq, eqLive)
+
+// =============================================================================
+//                       3 0 - M I N U T E   C Y C L E
+// =============================================================================
+var int   s30_cur   = -1
+var int   s30_start = 0
+var int   s30_end   = 0
+var float s30_high  = na
+var float s30_low   = na
+var box   s30_box   = na
+var line  s30_eq    = na
+var label s30_label = na
+
+if showAnyCycles and show30 and curSlot30 != -1
+    if curSlot30 != s30_cur
+        int s30StartMin = 150 + curSlot30 * 30
+        int offset30    = nyMOD - s30StartMin
+        s30_start := time - offset30 * MS_MIN
+        s30_end   := s30_start + 30 * MS_MIN
+        s30_high  := high
+        s30_low   := low
+
+        color baseCol30 = phaseColor30(curSlot30)
+        color bgCol30   = color.new(baseCol30, op30)
+        color bdCol30   = color.new(baseCol30, 30)
+
+        s30_box := box.new(s30_start, s30_high, s30_end, s30_low,
+             border_color = bdCol30, border_style = f_lineStyle(borderStyleStr),
+             bgcolor      = bgCol30, xloc = xloc.bar_time)
+
+        if show30Lbl
+            // 30m label sits at the RIGHT-TOP of its box (not midpoint), so it
+            // does not collide with 90m label which sits at the 90m midpoint.
+            s30_label := label.new(s30_start + 25 * MS_MIN, s30_high,
+                 text      = phaseLetter(curSlot30),
+                 color     = color.new(color.black, 100),
+                 textcolor = baseCol30,
+                 style     = label.style_label_down,
+                 size      = size.tiny, xloc = xloc.bar_time)
+
+        if showCycleEQ and showEQGlobal
+            float eq30_0 = (s30_high + s30_low) / 2.0
+            s30_eq := line.new(s30_start, eq30_0, s30_end, eq30_0,
+                 color = baseCol30, width = math.max(1, eqThick - 1),
+                 style = f_lineStyle(eqStyleStr), xloc = xloc.bar_time)
+
+        s30_cur := curSlot30
+    else
+        s30_high := math.max(s30_high, high)
+        s30_low  := math.min(s30_low,  low)
+        if not na(s30_box)
+            box.set_top(s30_box,    s30_high)
+            box.set_bottom(s30_box, s30_low)
+        if not na(s30_label)
+            label.set_y(s30_label, s30_high)
+        if not na(s30_eq)
+            float eq30Live = (s30_high + s30_low) / 2.0
+            line.set_y1(s30_eq, eq30Live)
+            line.set_y2(s30_eq, eq30Live)
+
+// =============================================================================
+//                       1 0 - M I N U T E   C Y C L E
+// =============================================================================
+var int       s10_cur   = -1
+var int       s10_start = 0
+var float     s10_high  = na
+var float     s10_low   = na
+var box       s10_box   = na
+var label     s10_label = na
+var array<box>   s10_hist    = array.new<box>()
+var array<label> s10_lblHist = array.new<label>()
+
+if showAnyCycles and show10 and chartTFMinutes <= 10 and curSlot10 != -1
+    if curSlot10 != s10_cur
+        int s10StartMin = 150 + curSlot10 * 10
+        int offset10    = nyMOD - s10StartMin
+        s10_start := time - offset10 * MS_MIN
+        s10_high  := high
+        s10_low   := low
+        int s10_endT = s10_start + 10 * MS_MIN
+
+        color baseCol10 = phaseColor10(curSlot10)
+        color bgCol10   = color.new(baseCol10, op10)
+        color bdCol10   = color.new(baseCol10, 30)
+
+        s10_box := box.new(s10_start, s10_high, s10_endT, s10_low,
+             border_color = bdCol10, border_style = line.style_dotted,
+             bgcolor      = bgCol10, xloc = xloc.bar_time)
+        array.push(s10_hist, s10_box)
+
+        if show10Lbl
+            s10_label := label.new(s10_start + 5 * MS_MIN, s10_high,
+                 text      = phaseLetter(curSlot10),
+                 color     = color.new(color.black, 100),
+                 textcolor = baseCol10,
+                 style     = label.style_label_down,
+                 size      = size.tiny, xloc = xloc.bar_time)
+            array.push(s10_lblHist, s10_label)
+
+        // Bounded history (box + label)
+        while array.size(s10_hist) > max10
+            box old = array.shift(s10_hist)
+            if not na(old)
+                box.delete(old)
+        while array.size(s10_lblHist) > max10
+            label oldLbl = array.shift(s10_lblHist)
+            if not na(oldLbl)
+                label.delete(oldLbl)
+
+        s10_cur := curSlot10
+    else
+        s10_high := math.max(s10_high, high)
+        s10_low  := math.min(s10_low,  low)
+        if not na(s10_box)
+            box.set_top(s10_box,    s10_high)
+            box.set_bottom(s10_box, s10_low)
+        if not na(s10_label)
+            label.set_y(s10_label, s10_high)
+
+// =============================================================================
+//                       3 : 2 0   C Y C L E   ( 2 0 0 s )
+// =============================================================================
+var int       s3_cur   = -1
+var int       s3_start = 0
+var float     s3_high  = na
+var float     s3_low   = na
+var box       s3_box   = na
+var label     s3_label = na
+var array<box>   s3_hist    = array.new<box>()
+var array<label> s3_lblHist = array.new<label>()
+
+// 3:20 cycles only make sense on sub-minute timeframes
+chartTFSeconds = math.max(1, math.round(timeframe.in_seconds(timeframe.period)))
+
+if showAnyCycles and show3 and chartTFSeconds <= 60 and curSlot3 != -1
+    if curSlot3 != s3_cur
+        int s3StartMs = 9000000 + curSlot3 * 200000   // ms since NY midnight
+        int offset3Ms = msInDayNY - s3StartMs
+        s3_start := time - offset3Ms
+        s3_high  := high
+        s3_low   := low
+        int s3_endT = s3_start + 200000               // +200s
+
+        color baseCol3 = phaseColor3(curSlot3)
+        color bgCol3   = color.new(baseCol3, op3)
+        color bdCol3   = color.new(baseCol3, 30)
+
+        s3_box := box.new(s3_start, s3_high, s3_endT, s3_low,
+             border_color = bdCol3, border_style = line.style_dotted,
+             bgcolor      = bgCol3, xloc = xloc.bar_time)
+        array.push(s3_hist, s3_box)
+
+        if show3Lbl
+            s3_label := label.new(s3_start + 100000, s3_high,
+                 text      = phaseLetter(curSlot3),
+                 color     = color.new(color.black, 100),
+                 textcolor = baseCol3,
+                 style     = label.style_label_down,
+                 size      = size.tiny, xloc = xloc.bar_time)
+            array.push(s3_lblHist, s3_label)
+
+        while array.size(s3_hist) > max3
+            box old3 = array.shift(s3_hist)
+            if not na(old3)
+                box.delete(old3)
+        while array.size(s3_lblHist) > max3
+            label old3Lbl = array.shift(s3_lblHist)
+            if not na(old3Lbl)
+                label.delete(old3Lbl)
+
+        s3_cur := curSlot3
+    else
+        s3_high := math.max(s3_high, high)
+        s3_low  := math.min(s3_low,  low)
+        if not na(s3_box)
+            box.set_top(s3_box,    s3_high)
+            box.set_bottom(s3_box, s3_low)
+        if not na(s3_label)
+            label.set_y(s3_label, s3_high)
+
+// =============================================================================
+//                   H I G H E R - T F   A M D   ( W / M / Q / Y )
+// =============================================================================
+//  Extends the intraday AMD idea UP to the big cycles. Each phase = a high-low
+//  box (like the 90m/30m boxes) anchored by time so it renders on any chart TF.
+//  Phase splits (NY time):
+//    • Week:    Mon-Tue = A, Wed = M, Thu-Fri = D   (weekend → no box)
+//    • Month:   day 1-7 = A, 8-14 = M, 15+ = D       (W1 / W2 / W3+)
+//    • Quarter: month 1 = A, month 2 = M, month 3 = D
+//    • Year:    the 4 calendar quarters Q1=A, Q2=M, Q3=D, Q4=X (continuation)
+//  A box grows with the running high/low while its phase lasts; when the phase
+//  id changes a new box is opened and the previous one keeps its final size.
+//  Each cycle keeps its own last-N boxes (independent var state per call-site).
+
+f_amd(bool en, int phaseId, int phaseIdx, string tag) =>
+    var box     curBox = na
+    var label   curLbl = na
+    var int     curId  = na
+    var int     startT = na
+    var float   hi     = na
+    var float   lo     = na
+    var box[]   boxes  = array.new_box(0)
+    var label[] lbls   = array.new_label(0)
+    if en and not na(phaseId)
+        _col = phaseIdx == 0 ? colHTFacc : phaseIdx == 1 ? colHTFman : phaseIdx == 2 ? colHTFdist : colHTFcont
+        if na(curId) or phaseId != curId
+            curId  := phaseId
+            startT := time
+            hi     := high
+            lo     := low
+            curBox := box.new(time, hi, time, lo, border_color = color.new(_col, 25), bgcolor = color.new(_col, opHTF), border_width = 1, xloc = xloc.bar_time)
+            curLbl := label.new(time, hi, tag, style = label.style_label_down, color = color.new(_col, 20), textcolor = color.white, size = f_labelSize(htfLblSize), xloc = xloc.bar_time)
+            array.unshift(boxes, curBox), array.unshift(lbls, curLbl)
+            while array.size(boxes) > maxHTF
+                box.delete(array.pop(boxes)), label.delete(array.pop(lbls))
+        else
+            hi := math.max(hi, high)
+            lo := math.min(lo, low)
+        if not na(curBox)
+            box.set_top(curBox, hi)
+            box.set_bottom(curBox, lo)
+            box.set_right(curBox, time)
+            label.set_y(curLbl, hi)
+            label.set_x(curLbl, int((startT + time) / 2))
+
+// Auto TF-gating: draw each cycle only where its phases resolve on the chart TF.
+_tfs = timeframe.in_seconds(timeframe.period)
+_gWk = not useTFgate or _tfs <= 3600      // Weekly    ≤ 1H
+_gMo = not useTFgate or _tfs <= 86400     // Monthly   ≤ 1D
+_gQ  = not useTFgate or _tfs <= 604800    // Quarterly ≤ 1W
+_gY  = not useTFgate or _tfs <= 2592000   // Yearly    ≤ 1M
+
+// Weekly — Mon-Tue = A, Wed = M, Thu-Fri = D (nyDOW: 1=Sun … 7=Sat)
+_wk_idx = (nyDOW == 2 or nyDOW == 3) ? 0 : nyDOW == 4 ? 1 : (nyDOW == 5 or nyDOW == 6) ? 2 : na
+_wk_id  = na(_wk_idx) ? na : (nyYr * 100 + weekofyear(time, TZ)) * 10 + _wk_idx
+_wk_tag = "W·" + (_wk_idx == 1 ? "M" : _wk_idx == 2 ? "D" : "A")
+f_amd(showHTFamd and showWamd and _gWk, _wk_id, na(_wk_idx) ? 0 : _wk_idx, _wk_tag)
+
+// Monthly — day 1-7 = A, 8-14 = M, 15+ = D
+_mo_idx = nyDay <= 7 ? 0 : nyDay <= 14 ? 1 : 2
+_mo_id  = (nyYr * 100 + nyMo) * 10 + _mo_idx
+_mo_tag = "M·" + (_mo_idx == 0 ? "A" : _mo_idx == 1 ? "M" : "D")
+f_amd(showHTFamd and showMamd and _gMo, _mo_id, _mo_idx, _mo_tag)
+
+// Quarterly — month 1/2/3 of the quarter = A/M/D
+_q_qi  = int(math.floor((nyMo - 1) / 3))     // 0..3 (which quarter of the year)
+_q_idx = (nyMo - 1) % 3                       // 0=A, 1=M, 2=D (month within quarter)
+_q_id  = (nyYr * 10 + _q_qi) * 10 + _q_idx
+_q_tag = "Q·" + (_q_idx == 0 ? "A" : _q_idx == 1 ? "M" : "D")
+f_amd(showHTFamd and showQamd and _gQ, _q_id, _q_idx, _q_tag)
+
+// Yearly — the 4 calendar quarters Q1=A, Q2=M, Q3=D, Q4=X
+_y_qi  = int(math.floor((nyMo - 1) / 3))     // 0..3 = phase (A/M/D/X)
+_y_id  = nyYr * 10 + _y_qi
+_y_tag = "Y·Q" + str.tostring(_y_qi + 1)
+f_amd(showHTFamd and showYamd and _gY, _y_id, _y_qi, _y_tag)
+
+// =============================================================================
+//                            A S I A   S E S S I O N
+// =============================================================================
+//  Asia spans 19:00-NY → 02:30-NY (crosses midnight). One box per Asia session.
+
+asiaStartMOD = asiaStartH * 60 + asiaStartM
+asiaEndMOD   = asiaEndH   * 60 + asiaEndM
+
+inAsia = asiaStartMOD > asiaEndMOD ? (nyMOD >= asiaStartMOD or nyMOD < asiaEndMOD) : (nyMOD >= asiaStartMOD and nyMOD < asiaEndMOD)
+
+var box   asiaBox   = na
+var label asiaLbl   = na
+var float asiaHigh  = na
+var float asiaLow   = na
+var int   asiaStartT = 0
+
+asiaStarted = inAsia and not inAsia[1]
+asiaEnded   = inAsia[1] and not inAsia
+
+if _showAsia and asiaStarted
+    asiaStartT := time
+    asiaHigh   := high
+    asiaLow    := low
+    // Expected end timestamp ≈ start + session duration
+    int asiaDurMin = asiaStartMOD > asiaEndMOD ? (1440 - asiaStartMOD + asiaEndMOD) : (asiaEndMOD - asiaStartMOD)
+    int asiaEndT = asiaStartT + asiaDurMin * MS_MIN
+    asiaBox := box.new(asiaStartT, asiaHigh, asiaEndT, asiaLow,
+         border_color = asiaBorderCol, border_style = line.style_dotted,
+         bgcolor      = asiaColor, xloc = xloc.bar_time)
+    asiaLbl := label.new(asiaStartT + (asiaDurMin / 2) * MS_MIN, asiaHigh,
+         text      = asiaLabelTxt,
+         color     = color.new(color.black, 100),
+         textcolor = color.new(color.gray, 30),
+         style     = label.style_label_down,
+         size      = size.small, xloc = xloc.bar_time)
+
+if _showAsia and inAsia and not na(asiaBox)
+    asiaHigh := math.max(asiaHigh, high)
+    asiaLow  := math.min(asiaLow,  low)
+    box.set_top(asiaBox,    asiaHigh)
+    box.set_bottom(asiaBox, asiaLow)
+    if not na(asiaLbl)
+        label.set_y(asiaLbl, asiaHigh)
+
+// =============================================================================
+//          S E S S I O N   H I G H / L O W   T A R G E T S
+// =============================================================================
+//  Tracks the high and low of each major session and projects them forward
+//  as horizontal liquidity targets.
+//    • Asia:      19:00 → 02:30 NY  (overnight liquidity pool)
+//    • London:    02:30 → 07:00 NY  (Macro 1 / Daily Accumulation)
+//    • NY AM:     07:00 → 11:30 NY  (Macro 2 / Daily Manipulation)
+//    • NY PM:     11:30 → 16:00 NY  (Macro 3 / Daily Distribution)
+
+inLondon = nyMOD >= 150 and nyMOD < 420
+inNYAM   = nyMOD >= 420 and nyMOD < 690
+inNYPM   = nyMOD >= 690 and nyMOD < 960
+
+sessExtMs = sessHLExtH * MS_HOUR
+sessHLStyle = f_lineStyle(sessHLStyleStr)
+
+// ──────────────  ASIA HIGH/LOW  ──────────────
+var float asiaH = na
+var float asiaL = na
+var line  asiaHLn = na
+var line  asiaLLn = na
+var label asiaHLbl = na
+var label asiaLLbl = na
+var int   asiaStartTime = 0
+
+if _showAsiaHL and inAsia and not inAsia[1]
+    asiaStartTime := time
+    asiaH := high
+    asiaL := low
+    if not na(asiaHLn)
+        line.delete(asiaHLn)
+    if not na(asiaLLn)
+        line.delete(asiaLLn)
+    if not na(asiaHLbl)
+        label.delete(asiaHLbl)
+    if not na(asiaLLbl)
+        label.delete(asiaLLbl)
+    asiaHLn := line.new(asiaStartTime, asiaH, time + sessExtMs, asiaH,
+         color = asiaHLColor, width = sessHLWidth, style = sessHLStyle, xloc = xloc.bar_time)
+    asiaLLn := line.new(asiaStartTime, asiaL, time + sessExtMs, asiaL,
+         color = asiaHLColor, width = sessHLWidth, style = sessHLStyle, xloc = xloc.bar_time)
+
+if _showAsiaHL and inAsia
+    if high > asiaH or na(asiaH)
+        asiaH := high
+        if not na(asiaHLn)
+            line.set_y1(asiaHLn, asiaH)
+            line.set_y2(asiaHLn, asiaH)
+    if low < asiaL or na(asiaL)
+        asiaL := low
+        if not na(asiaLLn)
+            line.set_y1(asiaLLn, asiaL)
+            line.set_y2(asiaLLn, asiaL)
+
+if _showAsiaHL and not na(asiaHLn) and barstate.islast
+    line.set_x2(asiaHLn, time + sessExtMs)
+    line.set_x2(asiaLLn, time + sessExtMs)
+    if sessHLLabel
+        if not na(asiaHLbl)
+            label.delete(asiaHLbl)
+        if not na(asiaLLbl)
+            label.delete(asiaLLbl)
+        asiaHLbl := label.new(time + sessExtMs, asiaH, text = "Asia H",
+             color = color.new(color.black, 100), textcolor = asiaHLColor,
+             style = label.style_label_left, size = size.tiny, xloc = xloc.bar_time)
+        asiaLLbl := label.new(time + sessExtMs, asiaL, text = "Asia L",
+             color = color.new(color.black, 100), textcolor = asiaHLColor,
+             style = label.style_label_left, size = size.tiny, xloc = xloc.bar_time)
+
+// ──────────────  LONDON HIGH/LOW  ──────────────
+var float londonH = na
+var float londonL = na
+var line  londonHLn = na
+var line  londonLLn = na
+var label londonHLbl = na
+var label londonLLbl = na
+var int   londonStartTime = 0
+
+if _showLondonHL and inLondon and not inLondon[1]
+    londonStartTime := time
+    londonH := high
+    londonL := low
+    if not na(londonHLn)
+        line.delete(londonHLn)
+    if not na(londonLLn)
+        line.delete(londonLLn)
+    if not na(londonHLbl)
+        label.delete(londonHLbl)
+    if not na(londonLLbl)
+        label.delete(londonLLbl)
+    londonHLn := line.new(londonStartTime, londonH, time + sessExtMs, londonH,
+         color = londonHLColor, width = sessHLWidth, style = sessHLStyle, xloc = xloc.bar_time)
+    londonLLn := line.new(londonStartTime, londonL, time + sessExtMs, londonL,
+         color = londonHLColor, width = sessHLWidth, style = sessHLStyle, xloc = xloc.bar_time)
+
+if _showLondonHL and inLondon
+    if high > londonH or na(londonH)
+        londonH := high
+        if not na(londonHLn)
+            line.set_y1(londonHLn, londonH)
+            line.set_y2(londonHLn, londonH)
+    if low < londonL or na(londonL)
+        londonL := low
+        if not na(londonLLn)
+            line.set_y1(londonLLn, londonL)
+            line.set_y2(londonLLn, londonL)
+
+if _showLondonHL and not na(londonHLn) and barstate.islast
+    line.set_x2(londonHLn, time + sessExtMs)
+    line.set_x2(londonLLn, time + sessExtMs)
+    if sessHLLabel
+        if not na(londonHLbl)
+            label.delete(londonHLbl)
+        if not na(londonLLbl)
+            label.delete(londonLLbl)
+        londonHLbl := label.new(time + sessExtMs, londonH, text = "London H",
+             color = color.new(color.black, 100), textcolor = londonHLColor,
+             style = label.style_label_left, size = size.tiny, xloc = xloc.bar_time)
+        londonLLbl := label.new(time + sessExtMs, londonL, text = "London L",
+             color = color.new(color.black, 100), textcolor = londonHLColor,
+             style = label.style_label_left, size = size.tiny, xloc = xloc.bar_time)
+
+// ──────────────  NY AM HIGH/LOW  ──────────────
+var float nyAMH = na
+var float nyAML = na
+var line  nyAMHLn = na
+var line  nyAMLLn = na
+var label nyAMHLbl = na
+var label nyAMLLbl = na
+var int   nyAMStartTime = 0
+
+if _showNYAMHL and inNYAM and not inNYAM[1]
+    nyAMStartTime := time
+    nyAMH := high
+    nyAML := low
+    if not na(nyAMHLn)
+        line.delete(nyAMHLn)
+    if not na(nyAMLLn)
+        line.delete(nyAMLLn)
+    if not na(nyAMHLbl)
+        label.delete(nyAMHLbl)
+    if not na(nyAMLLbl)
+        label.delete(nyAMLLbl)
+    nyAMHLn := line.new(nyAMStartTime, nyAMH, time + sessExtMs, nyAMH,
+         color = nyAMHLColor, width = sessHLWidth, style = sessHLStyle, xloc = xloc.bar_time)
+    nyAMLLn := line.new(nyAMStartTime, nyAML, time + sessExtMs, nyAML,
+         color = nyAMHLColor, width = sessHLWidth, style = sessHLStyle, xloc = xloc.bar_time)
+
+if _showNYAMHL and inNYAM
+    if high > nyAMH or na(nyAMH)
+        nyAMH := high
+        if not na(nyAMHLn)
+            line.set_y1(nyAMHLn, nyAMH)
+            line.set_y2(nyAMHLn, nyAMH)
+    if low < nyAML or na(nyAML)
+        nyAML := low
+        if not na(nyAMLLn)
+            line.set_y1(nyAMLLn, nyAML)
+            line.set_y2(nyAMLLn, nyAML)
+
+if _showNYAMHL and not na(nyAMHLn) and barstate.islast
+    line.set_x2(nyAMHLn, time + sessExtMs)
+    line.set_x2(nyAMLLn, time + sessExtMs)
+    if sessHLLabel
+        if not na(nyAMHLbl)
+            label.delete(nyAMHLbl)
+        if not na(nyAMLLbl)
+            label.delete(nyAMLLbl)
+        nyAMHLbl := label.new(time + sessExtMs, nyAMH, text = "NY AM H",
+             color = color.new(color.black, 100), textcolor = nyAMHLColor,
+             style = label.style_label_left, size = size.tiny, xloc = xloc.bar_time)
+        nyAMLLbl := label.new(time + sessExtMs, nyAML, text = "NY AM L",
+             color = color.new(color.black, 100), textcolor = nyAMHLColor,
+             style = label.style_label_left, size = size.tiny, xloc = xloc.bar_time)
+
+// ──────────────  NY PM HIGH/LOW  ──────────────
+var float nyPMH = na
+var float nyPML = na
+var line  nyPMHLn = na
+var line  nyPMLLn = na
+var label nyPMHLbl = na
+var label nyPMLLbl = na
+var int   nyPMStartTime = 0
+
+if _showNYPMHL and inNYPM and not inNYPM[1]
+    nyPMStartTime := time
+    nyPMH := high
+    nyPML := low
+    if not na(nyPMHLn)
+        line.delete(nyPMHLn)
+    if not na(nyPMLLn)
+        line.delete(nyPMLLn)
+    if not na(nyPMHLbl)
+        label.delete(nyPMHLbl)
+    if not na(nyPMLLbl)
+        label.delete(nyPMLLbl)
+    nyPMHLn := line.new(nyPMStartTime, nyPMH, time + sessExtMs, nyPMH,
+         color = nyPMHLColor, width = sessHLWidth, style = sessHLStyle, xloc = xloc.bar_time)
+    nyPMLLn := line.new(nyPMStartTime, nyPML, time + sessExtMs, nyPML,
+         color = nyPMHLColor, width = sessHLWidth, style = sessHLStyle, xloc = xloc.bar_time)
+
+if _showNYPMHL and inNYPM
+    if high > nyPMH or na(nyPMH)
+        nyPMH := high
+        if not na(nyPMHLn)
+            line.set_y1(nyPMHLn, nyPMH)
+            line.set_y2(nyPMHLn, nyPMH)
+    if low < nyPML or na(nyPML)
+        nyPML := low
+        if not na(nyPMLLn)
+            line.set_y1(nyPMLLn, nyPML)
+            line.set_y2(nyPMLLn, nyPML)
+
+if _showNYPMHL and not na(nyPMHLn) and barstate.islast
+    line.set_x2(nyPMHLn, time + sessExtMs)
+    line.set_x2(nyPMLLn, time + sessExtMs)
+    if sessHLLabel
+        if not na(nyPMHLbl)
+            label.delete(nyPMHLbl)
+        if not na(nyPMLLbl)
+            label.delete(nyPMLLbl)
+        nyPMHLbl := label.new(time + sessExtMs, nyPMH, text = "NY PM H",
+             color = color.new(color.black, 100), textcolor = nyPMHLColor,
+             style = label.style_label_left, size = size.tiny, xloc = xloc.bar_time)
+        nyPMLLbl := label.new(time + sessExtMs, nyPML, text = "NY PM L",
+             color = color.new(color.black, 100), textcolor = nyPMHLColor,
+             style = label.style_label_left, size = size.tiny, xloc = xloc.bar_time)
+
+// =============================================================================
+//          H T F   R E F E R E N C E   L E V E L S  ( P D H / P D L  e t c )
+// =============================================================================
+//  Previous Day / Week / Month High & Low. Critical liquidity targets on HTF.
+//  Computed via request.security() — single source of truth, no manual tracking.
+//
+//  These are the HTF analog of Session HL targets. While Session HL works on
+//  ≤60min charts (intraday focus), HTF Ref Levels are most useful on 30min →
+//  Daily charts where they appear as discrete projected lines.
+//
+//  Auto-hidden when the underlying TF makes them meaningless:
+//    • PDH/PDL: hidden on Daily+ (each candle IS a day)
+//    • PWH/PWL: hidden on Weekly+
+//    • PMH/PML: hidden on Monthly+
+
+htfStyle = f_lineStyle(htfStyleStr)
+
+// Effective gates: respect user toggle + suppress when TF makes them redundant
+_showPDH = showPDH_PDL and chartTFMinutes < 1440
+_showPWH = showPWH_PWL and chartTFMinutes < 10080
+_showPMH = showPMH_PML and chartTFMinutes < 43200
+
+// ── Previous Day H/L (NY-session calendar day)
+pdh = request.security(syminfo.tickerid, "D", high[1], lookahead = barmerge.lookahead_on)
+pdl = request.security(syminfo.tickerid, "D", low[1],  lookahead = barmerge.lookahead_on)
+
+var line  pdhLn  = na
+var line  pdlLn  = na
+var label pdhLab = na
+var label pdlLab = na
+
+if _showPDH and barstate.islast and not na(pdh)
+    if not na(pdhLn)
+        line.delete(pdhLn)
+    if not na(pdlLn)
+        line.delete(pdlLn)
+    if not na(pdhLab)
+        label.delete(pdhLab)
+    if not na(pdlLab)
+        label.delete(pdlLab)
+    // Project from start of current day forward by `extMs` past last bar
+    int dayStartMs = time - nyMOD * MS_MIN
+    pdhLn := line.new(dayStartMs, pdh, time + extMs, pdh,
+         color = pdhColor, width = htfWidth, style = htfStyle, xloc = xloc.bar_time)
+    pdlLn := line.new(dayStartMs, pdl, time + extMs, pdl,
+         color = pdhColor, width = htfWidth, style = htfStyle, xloc = xloc.bar_time)
+    if htfShowLab
+        pdhLab := label.new(time + extMs, pdh, text = "PDH",
+             color = color.new(color.black, 100), textcolor = pdhColor,
+             style = label.style_label_left, size = size.tiny, xloc = xloc.bar_time)
+        pdlLab := label.new(time + extMs, pdl, text = "PDL",
+             color = color.new(color.black, 100), textcolor = pdhColor,
+             style = label.style_label_left, size = size.tiny, xloc = xloc.bar_time)
+
+// ── Previous Week H/L
+pwh = request.security(syminfo.tickerid, "W", high[1], lookahead = barmerge.lookahead_on)
+pwl = request.security(syminfo.tickerid, "W", low[1],  lookahead = barmerge.lookahead_on)
+
+var line  pwhLn  = na
+var line  pwlLn  = na
+var label pwhLab = na
+var label pwlLab = na
+
+if _showPWH and barstate.islast and not na(pwh)
+    if not na(pwhLn)
+        line.delete(pwhLn)
+    if not na(pwlLn)
+        line.delete(pwlLn)
+    if not na(pwhLab)
+        label.delete(pwhLab)
+    if not na(pwlLab)
+        label.delete(pwlLab)
+    // Project from start of current week (approximate: 7 days * 1440 min)
+    int weekAnchorMs = time - 7 * MS_DAY
+    pwhLn := line.new(weekAnchorMs, pwh, time + extMs, pwh,
+         color = pwhColor, width = htfWidth, style = htfStyle, xloc = xloc.bar_time)
+    pwlLn := line.new(weekAnchorMs, pwl, time + extMs, pwl,
+         color = pwhColor, width = htfWidth, style = htfStyle, xloc = xloc.bar_time)
+    if htfShowLab
+        pwhLab := label.new(time + extMs, pwh, text = "PWH",
+             color = color.new(color.black, 100), textcolor = pwhColor,
+             style = label.style_label_left, size = size.tiny, xloc = xloc.bar_time)
+        pwlLab := label.new(time + extMs, pwl, text = "PWL",
+             color = color.new(color.black, 100), textcolor = pwhColor,
+             style = label.style_label_left, size = size.tiny, xloc = xloc.bar_time)
+
+// ── Previous Month H/L
+pmh = request.security(syminfo.tickerid, "M", high[1], lookahead = barmerge.lookahead_on)
+pml = request.security(syminfo.tickerid, "M", low[1],  lookahead = barmerge.lookahead_on)
+
+var line  pmhLn  = na
+var line  pmlLn  = na
+var label pmhLab = na
+var label pmlLab = na
+
+if _showPMH and barstate.islast and not na(pmh)
+    if not na(pmhLn)
+        line.delete(pmhLn)
+    if not na(pmlLn)
+        line.delete(pmlLn)
+    if not na(pmhLab)
+        label.delete(pmhLab)
+    if not na(pmlLab)
+        label.delete(pmlLab)
+    // Project from ~start of current month (approximate: 30 days)
+    int monthAnchorMs = time - 30 * MS_DAY
+    pmhLn := line.new(monthAnchorMs, pmh, time + extMs, pmh,
+         color = pmhColor, width = htfWidth, style = htfStyle, xloc = xloc.bar_time)
+    pmlLn := line.new(monthAnchorMs, pml, time + extMs, pml,
+         color = pmhColor, width = htfWidth, style = htfStyle, xloc = xloc.bar_time)
+    if htfShowLab
+        pmhLab := label.new(time + extMs, pmh, text = "PMH",
+             color = color.new(color.black, 100), textcolor = pmhColor,
+             style = label.style_label_left, size = size.tiny, xloc = xloc.bar_time)
+        pmlLab := label.new(time + extMs, pml, text = "PML",
+             color = color.new(color.black, 100), textcolor = pmhColor,
+             style = label.style_label_left, size = size.tiny, xloc = xloc.bar_time)
+
+// =============================================================================
+//             M I D N I G H T   ( 0 0 : 0 0   N Y )   O P E N
+// =============================================================================
+//  Captures the open price of the bar containing 00:00 NY for the current day.
+
+var line   midLine  = na
+var label  midLbl   = na
+var float  midPrice = na
+var int    midDayKey = -1
+
+nyDayKey = nyYr * 10000 + nyMo * 100 + nyDay
+
+// Only capture if we're within roughly one bar of NY midnight.
+// Prevents capturing the wrong price when the chart first loads mid-day.
+isNearMidnight = nyMOD < math.max(60, chartTFMinutes + 5)
+
+if _showMid and nyDayKey != midDayKey and isNearMidnight
+    midDayKey := nyDayKey
+    midPrice  := open
+    if not na(midLine)
+        line.delete(midLine)
+    if not na(midLbl)
+        label.delete(midLbl)
+    midLine := line.new(time, midPrice, time + 24 * MS_HOUR, midPrice,
+         color = colMidLine, width = openWidth,
+         style = f_lineStyle(openStyleStr), xloc = xloc.bar_time)
+    midLbl := label.new(time + 24 * MS_HOUR, midPrice, text = "00:00",
+         color     = color.new(color.black, 100), textcolor = colMidLine,
+         style     = label.style_label_left,
+         size      = f_labelSize(openLabelSize), xloc = xloc.bar_time)
+
+// Extend the active midnight line to the latest bar + extension
+if _showMid and not na(midLine) and barstate.islast
+    line.set_x2(midLine, time + extMs)
+    if not na(midLbl)
+        label.set_x(midLbl, time + extMs)
+
+// =============================================================================
+//                 0 9 : 3 0   N Y   O P E N   ( N Y S E )
+// =============================================================================
+//  Captures the open of the bar at/after 09:30 NY each day.
+
+var line   nineLine    = na
+var label  nineLbl     = na
+var float  ninePrice   = na
+var int    nineDayKey  = -1
+
+cross0930 = nyMOD >= 570 and (nyMOD[1] < 570 or nyDayKey != nyDayKey[1])
+if _show0930 and cross0930 and nineDayKey != nyDayKey
+    nineDayKey := nyDayKey
+    ninePrice  := open
+    if not na(nineLine)
+        line.delete(nineLine)
+    if not na(nineLbl)
+        label.delete(nineLbl)
+    nineLine := line.new(time, ninePrice, time + 24 * MS_HOUR, ninePrice,
+         color = col0930Line, width = openWidth,
+         style = f_lineStyle(openStyleStr), xloc = xloc.bar_time)
+    nineLbl := label.new(time + 24 * MS_HOUR, ninePrice, text = "09:30",
+         color     = color.new(color.black, 100), textcolor = col0930Line,
+         style     = label.style_label_left,
+         size      = f_labelSize(openLabelSize), xloc = xloc.bar_time)
+
+if _show0930 and not na(nineLine) and barstate.islast
+    line.set_x2(nineLine, time + extMs)
+    if not na(nineLbl)
+        label.set_x(nineLbl, time + extMs)
+
+// =============================================================================
+//        W E E K L Y  /  M O N T H L Y  /  Y E A R L Y   O P E N S
+// =============================================================================
+woPrice = request.security(syminfo.tickerid, "W",   open, lookahead = barmerge.lookahead_on)
+moPrice = request.security(syminfo.tickerid, "M",   open, lookahead = barmerge.lookahead_on)
+yoPrice = request.security(syminfo.tickerid, "12M", open, lookahead = barmerge.lookahead_on)
+
+// ── Weekly ────
+var line   woLine    = na
+var label  woLab     = na
+var int    woWkKey   = -1
+var float  woAnchorP = na
+var int    woAnchorT = 0
+thisWk = nyYr * 100 + weekofyear(time, TZ)
+
+if showWO and thisWk != woWkKey
+    woWkKey   := thisWk
+    woAnchorP := woPrice
+    woAnchorT := time
+    if not na(woLine)
+        line.delete(woLine)
+    if not na(woLab)
+        label.delete(woLab)
+    woLine := line.new(woAnchorT, woAnchorP, time + extMs, woAnchorP,
+         color = colWOLine, width = openWidth,
+         style = f_lineStyle(openStyleStr), xloc = xloc.bar_time)
+    woLab := label.new(time + extMs, woAnchorP, text = "W.O.",
+         color     = color.new(color.black, 100), textcolor = colWOLine,
+         style     = label.style_label_left,
+         size      = f_labelSize(openLabelSize), xloc = xloc.bar_time)
+
+if showWO and not na(woLine) and barstate.islast
+    line.set_x2(woLine, time + extMs)
+    if not na(woLab)
+        label.set_x(woLab, time + extMs)
+        label.set_y(woLab, woAnchorP)
+        line.set_y1(woLine, woAnchorP)
+        line.set_y2(woLine, woAnchorP)
+
+// ── Monthly ────
+var line   moLine    = na
+var label  moLab     = na
+var int    moKey     = -1
+var float  moAnchorP = na
+var int    moAnchorT = 0
+thisMo = nyYr * 100 + nyMo
+
+if showMO and thisMo != moKey
+    moKey     := thisMo
+    moAnchorP := moPrice
+    moAnchorT := time
+    if not na(moLine)
+        line.delete(moLine)
+    if not na(moLab)
+        label.delete(moLab)
+    moLine := line.new(moAnchorT, moAnchorP, time + extMs, moAnchorP,
+         color = colMOLine, width = openWidth,
+         style = f_lineStyle(openStyleStr), xloc = xloc.bar_time)
+    moLab := label.new(time + extMs, moAnchorP, text = "M.O.",
+         color     = color.new(color.black, 100), textcolor = colMOLine,
+         style     = label.style_label_left,
+         size      = f_labelSize(openLabelSize), xloc = xloc.bar_time)
+
+if showMO and not na(moLine) and barstate.islast
+    line.set_x2(moLine, time + extMs)
+    if not na(moLab)
+        label.set_x(moLab, time + extMs)
+        label.set_y(moLab, moAnchorP)
+        line.set_y1(moLine, moAnchorP)
+        line.set_y2(moLine, moAnchorP)
+
+// ── Yearly ────
+var line   yoLine    = na
+var label  yoLab     = na
+var int    yoKey     = -1
+var float  yoAnchorP = na
+var int    yoAnchorT = 0
+
+if showYO and nyYr != yoKey
+    yoKey     := nyYr
+    yoAnchorP := yoPrice
+    yoAnchorT := time
+    if not na(yoLine)
+        line.delete(yoLine)
+    if not na(yoLab)
+        label.delete(yoLab)
+    yoLine := line.new(yoAnchorT, yoAnchorP, time + extMs, yoAnchorP,
+         color = colYOLine, width = openWidth,
+         style = f_lineStyle(openStyleStr), xloc = xloc.bar_time)
+    yoLab := label.new(time + extMs, yoAnchorP, text = "Y.O.",
+         color     = color.new(color.black, 100), textcolor = colYOLine,
+         style     = label.style_label_left,
+         size      = f_labelSize(openLabelSize), xloc = xloc.bar_time)
+
+if showYO and not na(yoLine) and barstate.islast
+    line.set_x2(yoLine, time + extMs)
+    if not na(yoLab)
+        label.set_x(yoLab, time + extMs)
+        label.set_y(yoLab, yoAnchorP)
+        line.set_y1(yoLine, yoAnchorP)
+        line.set_y2(yoLine, yoAnchorP)
+
+// =============================================================================
+//            D A Y / W E E K / M O N T H / Y E A R   D I V I D E R S
+// =============================================================================
+//  Hierarchy: only the highest-tier divider is drawn on a shared bar.
+//      Y > M > W > D
+
+// Resolve "day starts at": shift the bar's UTC time back by (dayStartHour +
+// brokerOffsetH) hours, then read its NY calendar date. This handles DST
+// transparently because year()/month()/dayofmonth() are TZ-aware.
+//   • Futures/Forex/Stocks: dayStartHour = 0,  brokerOffset = 0
+//   • NQ/ES legacy feed:    dayStartHour = 0,  brokerOffset = -1
+//   • Crypto:               dayStartHour = 17, brokerOffset = 0
+
+int    dayShiftH  = (dayStartHour + brokerOffsetH + 240) % 24
+int    shiftedMs  = time - dayShiftH * MS_HOUR
+int    shAdjYr    = year(shiftedMs, TZ)
+int    shAdjMo    = month(shiftedMs, TZ)
+int    shAdjDay   = dayofmonth(shiftedMs, TZ)
+int    shiftedDayKey = shAdjYr * 10000 + shAdjMo * 100 + shAdjDay
+
+var int prevDayKey   = -1
+var int prevWkKey    = -1
+var int prevMoKey    = -1
+var int prevYrKey    = -1
+
+// Sentinel-gated "isNew" flags — first bar never triggers any divider
+isNewDay   = prevDayKey != -1 and shiftedDayKey != prevDayKey
+isNewWk    = prevWkKey  != -1 and thisWk        != prevWkKey
+isNewMo    = prevMoKey  != -1 and thisMo        != prevMoKey
+isNewYr    = prevYrKey  != -1 and nyYr          != prevYrKey
+
+// Hierarchy: draw highest tier only — Y > M > W > D on shared bars
+drawYear  = _showYear  and isNewYr
+drawMonth = _showMonth and isNewMo  and not drawYear
+drawWeek  = _showWeek  and isNewWk  and not drawMonth and not drawYear
+drawDay   = _showDay   and isNewDay and not drawWeek and not drawMonth and not drawYear
+
+if drawYear
+    line.new(time, 0, time, 1, color = yearColor, width = yearWidth,
+         style = f_lineStyle(yearStyleStr), xloc = xloc.bar_time, extend = extend.both)
+
+if drawMonth
+    line.new(time, 0, time, 1, color = monthColor, width = monthWidth,
+         style = f_lineStyle(monthStyleStr), xloc = xloc.bar_time, extend = extend.both)
+
+if drawWeek
+    line.new(time, 0, time, 1, color = weekColor, width = weekWidth,
+         style = f_lineStyle(weekStyleStr), xloc = xloc.bar_time, extend = extend.both)
+
+if drawDay
+    line.new(time, 0, time, 1, color = dayColor, width = dayWidth,
+         style = f_lineStyle(dayStyleStr), xloc = xloc.bar_time, extend = extend.both)
+
+// =============================================================================
+//                       D A Y - O F - W E E K   L A B E L S
+// =============================================================================
+//  Two positioning modes:
+//   • placeDOWBot = ON  → fixed Y near chart bottom (recommended; mirrors visual style)
+//   • placeDOWBot = OFF → just below each candle (yloc.belowbar)
+
+dowName(int dow) =>
+    switch dow
+        1 => "Sunday"
+        2 => "Monday"
+        3 => "Tuesday"
+        4 => "Wednesday"
+        5 => "Thursday"
+        6 => "Friday"
+        => "Saturday"
+
+// Bottom anchor for labels — sits just under the recent visible low.
+lowest500 = ta.lowest(low, 500)
+botAnchor = lowest500 - atr14 * botOffsetATR
+
+if _showDOW and isNewDay
+    if placeDOWBot
+        label.new(time, botAnchor, text = dowName(nyDOW),
+             xloc      = xloc.bar_time,
+             color     = color.new(color.black, 100),
+             textcolor = dowColor,
+             style     = label.style_none,
+             size      = size.normal)
+    else
+        label.new(time, na, text = dowName(nyDOW),
+             xloc      = xloc.bar_time,
+             yloc      = yloc.belowbar,
+             color     = color.new(color.black, 100),
+             textcolor = dowColor,
+             style     = label.style_none,
+             size      = size.normal)
+
+// =============================================================================
+//                       M O N T H   N A M E   L A B E L S
+// =============================================================================
+moName(int m) =>
+    switch m
+        1  => "January"
+        2  => "February"
+        3  => "March"
+        4  => "April"
+        5  => "May"
+        6  => "June"
+        7  => "July"
+        8  => "August"
+        9  => "September"
+        10 => "October"
+        11 => "November"
+        => "December"
+
+if _showMonthLab and isNewMo
+    if placeMoBot
+        label.new(time, botAnchor, text = moName(nyMo),
+             xloc      = xloc.bar_time,
+             color     = color.new(color.black, 100),
+             textcolor = monthLabColor,
+             style     = label.style_none,
+             size      = size.large)
+    else
+        label.new(time, na, text = moName(nyMo),
+             xloc      = xloc.bar_time,
+             yloc      = yloc.belowbar,
+             color     = color.new(color.black, 100),
+             textcolor = monthLabColor,
+             style     = label.style_none,
+             size      = size.large)
+
+// ── advance state keys (must come AFTER the divider/label blocks)
+prevDayKey := shiftedDayKey
+prevWkKey  := thisWk
+prevMoKey  := thisMo
+prevYrKey  := nyYr
+
+// =============================================================================
+//                     M A C R O   T I M E   Z O N E S
+// =============================================================================
+//  Hour-boundary windows when institutional algorithms are most active.
+//  Default = :45 of one hour → :15 of the next.
+//  If mzStartM > mzEndM (e.g. 45 → 15), the window crosses an hour boundary.
+
+inMacroZone = mzStartM > mzEndM ? (nyMn >= mzStartM or nyMn < mzEndM) : (nyMn >= mzStartM and nyMn < mzEndM)
+
+// Restrict to trading hours window if requested
+mzAllowed = mzOnlyKills ? (nyMOD >= 150 and nyMOD < 960) : true
+
+// Background tint for active zone (only on bars within zone)
+bgcolor(_showMacroZones and inMacroZone and mzAllowed ? mzActiveCol : na,
+     title = "Active Macro Zone")
+
+// Zone-start marker label (drawn once when entering a zone)
+zoneEnter = inMacroZone and not inMacroZone[1]
+if _showMacroZones and mzShowLabel and zoneEnter and mzAllowed
+    string zoneTxt = str.tostring(nyH, "00") + ":" + str.tostring(nyMn, "00")
+    label.new(time, na, text = zoneTxt,
+         xloc = xloc.bar_time, yloc = yloc.abovebar,
+         color = color.new(color.black, 100), textcolor = mzUpcomCol,
+         style = label.style_none, size = size.tiny)
+
+// =============================================================================
+//                              3 6 9   M O D E
+// =============================================================================
+//  Marks bars where the digit sum of the current NY time matches 3, 6, or 9.
+
+// Digit sum for a 0-99 integer (sufficient for hours 0-23 and minutes 0-59)
+digitSum2(int n) =>
+    int x = math.abs(n)
+    (x / 10) + (x % 10)
+
+int sum369 = mode369 == "Minutes Only" ? digitSum2(nyMn) : digitSum2(nyH) + digitSum2(nyMn)
+bool is369 = _show369 and (sum369 == 3 or sum369 == 6 or sum369 == 9)
+
+// Pine v6 requires `size` and `location` for plotshape to be const. We can't
+// use a runtime ternary on input.string(). So we emit 6 plotshape calls (one
+// per size × position combination) and gate each by boolean conditions.
+bool _is369_above = is369 and pos369 == "Above Bar"
+bool _is369_below = is369 and pos369 == "Below Bar"
+
+plotshape(_is369_above and size369 == "Tiny",   title = "369 Tiny Above",
+     style = shape.circle, location = location.abovebar, color = col369, size = size.tiny)
+plotshape(_is369_above and size369 == "Small",  title = "369 Small Above",
+     style = shape.circle, location = location.abovebar, color = col369, size = size.small)
+plotshape(_is369_above and size369 == "Normal", title = "369 Normal Above",
+     style = shape.circle, location = location.abovebar, color = col369, size = size.normal)
+plotshape(_is369_below and size369 == "Tiny",   title = "369 Tiny Below",
+     style = shape.circle, location = location.belowbar, color = col369, size = size.tiny)
+plotshape(_is369_below and size369 == "Small",  title = "369 Small Below",
+     style = shape.circle, location = location.belowbar, color = col369, size = size.small)
+plotshape(_is369_below and size369 == "Normal", title = "369 Normal Below",
+     style = shape.circle, location = location.belowbar, color = col369, size = size.normal)
+
+// =============================================================================
+//                    L I V E   S T A T U S   T A B L E
+// =============================================================================
+//  One row per active cycle level, plus Macro-Zone status.
+//  Drawn only on the latest bar to avoid table churn.
+
+// ── Phase label helpers (full word for table; A/M/D for compactness)
+phaseName(int slot) =>
+    int p = slot % 3
+    p == 0 ? "ACC" : p == 1 ? "MAN" : "DIST"
+
+phaseColForLevel(int slot, color a, color m, color d) =>
+    int p = slot % 3
+    p == 0 ? a : p == 1 ? m : d
+
+// ── Time remaining (minutes) in current cycle
+remMin90  = curSlot90  == -1 ? na : (150 + (curSlot90  + 1) * 90)  - nyMOD
+remMin30  = curSlot30  == -1 ? na : (150 + (curSlot30  + 1) * 30)  - nyMOD
+remMin10  = curSlot10  == -1 ? na : (150 + (curSlot10  + 1) * 10)  - nyMOD
+remMin270 = curSlot270 == -1 ? na : (150 + (curSlot270 + 1) * 270) - nyMOD
+
+// ── Table positioning
+posTbl = switch tablePos
+    "Top Left"     => position.top_left
+    "Top Right"    => position.top_right
+    "Middle Right" => position.middle_right
+    "Bottom Left"  => position.bottom_left
+    => position.bottom_right
+
+sizeTbl = switch tableTextSize
+    "Tiny"  => size.tiny
+    "Small" => size.small
+    "Large" => size.large
+    => size.normal
+
+var table statusTbl = table.new(posTbl, columns = 3, rows = 12,
+     bgcolor = tableBgCol, border_color = color.new(color.gray, 50),
+     border_width = 1, frame_color = color.new(color.gray, 50), frame_width = 1)
+
+// ── Bias helpers (geometric relationship: close vs reference price)
+biasArrow(float refPx) =>
+    na(refPx) ? "—" : close > refPx ? "▲" : close < refPx ? "▼" : "="
+
+biasColor(float refPx) =>
+    na(refPx) ? color.new(color.gray, 50) : close > refPx ? color.new(#4CAF50, 0) : close < refPx ? color.new(#FF5252, 0) : color.new(color.gray, 30)
+
+biasDelta(float refPx) =>
+    na(refPx) ? "—" : str.tostring(close - refPx, format.mintick)
+
+if showTable and barstate.islast
+    // Header
+    table.cell(statusTbl, 0, 0, "Cycle",  text_color = tableTxtCol, bgcolor = tableHdrCol, text_size = sizeTbl)
+    table.cell(statusTbl, 1, 0, "Phase",  text_color = tableTxtCol, bgcolor = tableHdrCol, text_size = sizeTbl)
+    table.cell(statusTbl, 2, 0, tableShowCount ? "Left" : "",
+         text_color = tableTxtCol, bgcolor = tableHdrCol, text_size = sizeTbl)
+
+    // 270m row
+    string p270txt = curSlot270 == -1 ? "—" : array.get(SLOT270_LBL, curSlot270) + " · " + phaseName(curSlot270)
+    color  p270col = curSlot270 == -1 ? color.new(color.gray, 50) : phaseColForLevel(curSlot270, col270Acc, col270Man, col270Dist)
+    table.cell(statusTbl, 0, 1, "270m", text_color = tableTxtCol, text_size = sizeTbl)
+    table.cell(statusTbl, 1, 1, p270txt, text_color = p270col, text_size = sizeTbl)
+    table.cell(statusTbl, 2, 1, tableShowCount and not na(remMin270) ? str.tostring(remMin270) + "m" : "",
+         text_color = tableTxtCol, text_size = sizeTbl)
+
+    // 90m row
+    string p90lbl = curSlot90 == -1 ? "—" : array.get(SLOT90_LBL, curSlot90)
+    color  p90col = curSlot90 == -1 ? color.new(color.gray, 50) : phaseColForLevel(curSlot90, col90Acc, col90Man, col90Dist)
+    table.cell(statusTbl, 0, 2, "90m", text_color = tableTxtCol, text_size = sizeTbl)
+    table.cell(statusTbl, 1, 2, p90lbl, text_color = p90col, text_size = sizeTbl)
+    table.cell(statusTbl, 2, 2, tableShowCount and not na(remMin90) ? str.tostring(remMin90) + "m" : "",
+         text_color = tableTxtCol, text_size = sizeTbl)
+
+    // 30m row
+    string p30txt = curSlot30 == -1 ? "—" : phaseName(curSlot30)
+    color  p30col = curSlot30 == -1 ? color.new(color.gray, 50) : phaseColForLevel(curSlot30, col30Acc, col30Man, col30Dist)
+    table.cell(statusTbl, 0, 3, "30m", text_color = tableTxtCol, text_size = sizeTbl)
+    table.cell(statusTbl, 1, 3, p30txt, text_color = p30col, text_size = sizeTbl)
+    table.cell(statusTbl, 2, 3, tableShowCount and not na(remMin30) ? str.tostring(remMin30) + "m" : "",
+         text_color = tableTxtCol, text_size = sizeTbl)
+
+    // 10m row
+    string p10txt = curSlot10 == -1 ? "—" : phaseName(curSlot10)
+    color  p10col = curSlot10 == -1 ? color.new(color.gray, 50) : phaseColForLevel(curSlot10, color.gray, color.gray, color.gray)
+    table.cell(statusTbl, 0, 4, "10m", text_color = tableTxtCol, text_size = sizeTbl)
+    table.cell(statusTbl, 1, 4, p10txt, text_color = p10col, text_size = sizeTbl)
+    table.cell(statusTbl, 2, 4, tableShowCount and not na(remMin10) ? str.tostring(remMin10) + "m" : "",
+         text_color = tableTxtCol, text_size = sizeTbl)
+
+    // Macro-zone row
+    string mzTxt = (showMacroZones and inMacroZone and mzAllowed) ? "ACTIVE" : "—"
+    color  mzColRow = (showMacroZones and inMacroZone and mzAllowed) ? color.new(#FFD600, 0) : color.new(color.gray, 50)
+    table.cell(statusTbl, 0, 5, "Macro Zone", text_color = tableTxtCol, text_size = sizeTbl)
+    table.cell(statusTbl, 1, 5, mzTxt, text_color = mzColRow, text_size = sizeTbl)
+    table.cell(statusTbl, 2, 5, "", text_color = tableTxtCol, text_size = sizeTbl)
+
+    // 369 row
+    string r369txt = is369 ? "Σ=" + str.tostring(sum369) : "—"
+    color  r369col = is369 ? col369 : color.new(color.gray, 50)
+    table.cell(statusTbl, 0, 6, "369", text_color = tableTxtCol, text_size = sizeTbl)
+    table.cell(statusTbl, 1, 6, r369txt, text_color = r369col, text_size = sizeTbl)
+    table.cell(statusTbl, 2, 6, "", text_color = tableTxtCol, text_size = sizeTbl)
+
+    // ────────────  BIAS ROWS (price vs opening lines)  ────────────
+    if showBiasInTable
+        // Row 7: vs 00:00 NY Open (Daily equilibrium)
+        table.cell(statusTbl, 0, 7, "vs 00:00", text_color = tableTxtCol, text_size = sizeTbl)
+        table.cell(statusTbl, 1, 7, biasArrow(midPrice), text_color = biasColor(midPrice), text_size = sizeTbl)
+        table.cell(statusTbl, 2, 7, biasDelta(midPrice), text_color = tableTxtCol, text_size = sizeTbl)
+
+        // Row 8: vs 09:30 NY Open (NYSE Open)
+        table.cell(statusTbl, 0, 8, "vs 09:30", text_color = tableTxtCol, text_size = sizeTbl)
+        table.cell(statusTbl, 1, 8, biasArrow(ninePrice), text_color = biasColor(ninePrice), text_size = sizeTbl)
+        table.cell(statusTbl, 2, 8, biasDelta(ninePrice), text_color = tableTxtCol, text_size = sizeTbl)
+
+        // Row 9: vs C.O. (Current 90m Cycle Open)
+        table.cell(statusTbl, 0, 9, "vs C.O.", text_color = tableTxtCol, text_size = sizeTbl)
+        table.cell(statusTbl, 1, 9, biasArrow(s90_open), text_color = biasColor(s90_open), text_size = sizeTbl)
+        table.cell(statusTbl, 2, 9, biasDelta(s90_open), text_color = tableTxtCol, text_size = sizeTbl)
+
+        // Row 10: vs W.O. (Weekly Open)
+        table.cell(statusTbl, 0, 10, "vs W.O.", text_color = tableTxtCol, text_size = sizeTbl)
+        table.cell(statusTbl, 1, 10, biasArrow(woAnchorP), text_color = biasColor(woAnchorP), text_size = sizeTbl)
+        table.cell(statusTbl, 2, 10, biasDelta(woAnchorP), text_color = tableTxtCol, text_size = sizeTbl)
+
+        // Row 11: OVERALL BIAS — majority vote across the 4 reference levels
+        int bullCount = 0
+        int bearCount = 0
+        if not na(midPrice)
+            if close > midPrice
+                bullCount := bullCount + 1
+            if close < midPrice
+                bearCount := bearCount + 1
+        if not na(ninePrice)
+            if close > ninePrice
+                bullCount := bullCount + 1
+            if close < ninePrice
+                bearCount := bearCount + 1
+        if not na(s90_open)
+            if close > s90_open
+                bullCount := bullCount + 1
+            if close < s90_open
+                bearCount := bearCount + 1
+        if not na(woAnchorP)
+            if close > woAnchorP
+                bullCount := bullCount + 1
+            if close < woAnchorP
+                bearCount := bearCount + 1
+
+        int totalRefs = bullCount + bearCount
+        string biasTxt = totalRefs == 0 ? "—" : bullCount == totalRefs ? "STRONG BULL" : bearCount == totalRefs ? "STRONG BEAR" : bullCount > bearCount ? "BULL" : bearCount > bullCount ? "BEAR" : "MIXED"
+        color  biasCol = totalRefs == 0 ? color.new(color.gray, 50) : bullCount > bearCount ? color.new(#4CAF50, 0) : bearCount > bullCount ? color.new(#FF5252, 0) : color.new(color.gray, 20)
+        string biasScore = totalRefs == 0 ? "—" : str.tostring(bullCount) + "/" + str.tostring(totalRefs)
+
+        table.cell(statusTbl, 0, 11, "BIAS", text_color = tableTxtCol, bgcolor = tableHdrCol, text_size = sizeTbl)
+        table.cell(statusTbl, 1, 11, biasTxt, text_color = biasCol, bgcolor = tableHdrCol, text_size = sizeTbl)
+        table.cell(statusTbl, 2, 11, biasScore, text_color = tableTxtCol, bgcolor = tableHdrCol, text_size = sizeTbl)
+
+// =============================================================================
+//                                 END OF SCRIPT
+// =============================================================================

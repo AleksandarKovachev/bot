@@ -1,0 +1,894 @@
+//@version=6
+// ═══════════════════════════════════════════════════════════════════════
+// ICT SMT Cycles — SMT divergence cycle engine
+//   3M / 10M / 30M / 90M / NY AM-PM / Sessions / Day / Week / Month / Quarter / Year
+// Pine Script v6  |  Companion to "ICT PO3 Streamlined" and "Time Cycles (TMU) — AMD"
+//
+// v28.0 — split out of ICT PO3 Streamlined v27.12 (each indicator gets its own calculation
+//   budget). The engine's change history (v15 … v27.12) stays in the ICT PO3 header.
+//
+// v29.0 — engine rebuilt for load time (v28.0 alone still hit "Calculation takes too long").
+//   The SMT RULES are unchanged — same windows, same divergence tests (higher/lower high vs
+//   the correlates, mirrored for lows, tolerance %), same protected-level / catch-up
+//   invalidation, London→NY reference waterfall, session-named labels, duplicate merge and
+//   midpoint labels. What changed is how much work each bar does:
+//   • One object per ACTIVE cycle (user-defined type) instead of ~35 parallel arrays read and
+//     written for all 11 cycles on every bar. Disabled or TF-hidden cycles do not exist.
+//   • A side (bearish / bullish) is re-evaluated only on a bar where its inputs moved — a new
+//     window, a new chart extreme, or a new correlate extreme. On any other bar its result
+//     cannot change, so the divergence test, the label text and the drawing calls are skipped.
+//   • Lines / labels are touched only when an SMT appears, moves or ends; the merge + label
+//     placement pass runs only on such bars and on the last bar.
+//   • 2 correlates (Ticker 3 removed). No Invert inputs: DXY against gold / silver / EUR / GBP
+//     / AUD / NZD (and those against a DXY chart) is still inverted automatically.
+//   • NY calendar fields (date / month / year / week) are converted only on a new NY date
+//     (2 timezone conversions per bar instead of 6).
+//   • Correlates: Auto / Manual (CME / Vantage / Metals presets folded into Auto). Auto is
+//     REALTIME-safe without a futures data subscription: index CFD charts → Vantage *FT futures
+//     CFDs (free realtime); a CME/COMEX futures chart → futures correlates (same delay on both
+//     sides); metals / FX / crypto → the sister symbol on the chart's OWN exchange (e.g.
+//     BINANCE:ETHUSDT → BINANCE:BTCUSDT, VANTAGE:XAUUSD → VANTAGE:XAGUSD) so both feeds share
+//     timing and session. A symbol missing on that exchange shows "no data" instead of an error.
+//   • FIX: a cycle's FIRST window on the chart is partial (it began before the first calculated
+//     bar), so it is no longer used as the reference for the next window — it produced SMTs
+//     against an incomplete previous week / day.
+//   • 3m / 10m cycles default OFF (the busiest cycles; turn them on for 1–5m scalping).
+//   • Info note (bottom-right): the correlates in use, whether inverted, or missing data.
+//
+// v29.1 — second pass from the Pine Profiler (requests 28 %, cycle loop 37 %, key switch 5 %):
+//   • Correlate requests limited to their last N bars (calc_bars_count, input "Correlate history",
+//     default 12000 — a bit above the chart's 10000 Calculated bars) instead of all history.
+//   • Window test = 2–3 integer compares per cycle (trading day + minute span; Week / Month /
+//     Quarter / Year only on a new NY date) instead of rebuilding an 11-way window key.
+//   • A standing SMT's drawings are touched only when its line end moves (new chart extreme)
+//     or its list of diverging correlates changes — not on correlate-only moves; the merge pass
+//     at a rollover only when the cycle was a merged duplicate.
+//   • Style (TradingView style guide): repeated literals as SNAKE_CASE `const`s, @function /
+//     @type annotations on the new helpers.
+//
+// v29.2 — sized for the plan's calculation-time limit. TradingView's pricing lists "Time limit
+//   for making calculations": Basic 0.5 s (5K bars), Essential / Plus / Premium 40 s, Ultimate
+//   100 s. A Daily profile (1866 bars) took 265 ms ≈ 0.14 ms/bar, so 5000 intraday bars ≈ 0.7 s
+//   is over a 0.5 s limit — that is why 1D worked and 4H / 1H / 1m did not.
+//   • Calculated bars default 10000 → 2000 (Settings › Calculation); Correlate history 2500.
+//     Raise both per chart until the error appears, then step back.
+//   • Fewer statements per cycle per bar (Pine time ≈ statements executed): correlate extremes
+//     gated by 4 global "beat its previous bar" compares; 2 instead of 4 per-cycle flags; one
+//     protected-level flag; line end compared by drawn price; tolerance / TF computed once.
+//   • Cycle checkboxes one per row — removes the 8 inline-alignment warnings (Oct 2026 rule: only
+//     the first input on an inline row may have a title).
+//
+// v29.3 — 📅 Past-period level SMT (new, default ON, Quarter × 4 = the past year):
+//   • The cycles compare a window only with the one right before it and build it from chart
+//     bars — a previous quarter / year needs that whole period inside Calculated bars, and an
+//     older quarter (e.g. Q2 of last year) is never a reference. The new section reads the
+//     Week / Month / Quarter / Year candles themselves for the chart and both correlates: for
+//     each of the last N completed periods it checks who has TAKEN that period's high / low
+//     since, and marks a level the chart took but a correlate did not (or the reverse):
+//     "Q3-25 High SMT · AU took · AG not". DXY is compared on its opposite side.
+//   • Requested on the LAST bar only (dynamic requests in a local scope) → no cost on history,
+//     no chart history needed (works on 1m); shows the CURRENT state and updates live.
+//
+// v29.4 — HTF level SMT reworked for Year / Quarter / Month together (Week dropped):
+//   • Each period has its own on/off + periods back: Year 2, Quarter 8 (this year and last year,
+//     e.g. Q3-25), Month 12. v29.3 offered one period type and 4 back (Q3-25 was out of reach).
+//   • The requested context returns ARRAYS (request.security accepts collections) instead of a
+//     tuple per level, so depth no longer counts against the 127 tuple-element limit; each
+//     request computes only its last N + 2 periods (calc_bars_count).
+//   • A price that is the high / low of a month, its quarter and its year with the same reading
+//     is ONE label: "2025 · Q3-25 · Sep 25 High SMT · AU took · AG not".
+//
+// v29.5 — HTF level SMT readability (first chart review):
+//   • Each level now knows WHEN it was taken — the first later period that broke it — and says
+//     so: "Q3-25 Low SMT · DXY took (Q4-26) · AU held" ("held" replaces "not").
+//   • New "Show": Recent (default) = only SMTs taken in the current or previous period of their
+//     type; All = every one. Old divergences (e.g. a level silver broke in Apr-25 while gold is
+//     now 30 % higher) no longer crowd the chart or stretch the price scale.
+//
+// v29.6 — HTF level SMTs drawn exactly like the cycle SMTs (requested):
+//   • A solid line from the chart's period high / low to the chart's high / low of the period in
+//     which the level was taken — a higher high when the chart took it, a lower high when only a
+//     correlate did — with the label centred on it: "Q3-25 SMT AG" (cycle style: name, SMT, the
+//     diverging correlates; merged lines "2025+Q3-25 SMT AG"). The dotted level rays are gone.
+//   • The swing's DAY is needed for the line's ends, which period candles do not carry, so the
+//     chart's Month / Quarter / Year highs / lows are tracked on daily bars in ONE request (last
+//     bar only, calc_bars_count = the days needed); correlates keep the cheap period candles.
+//     9 requests in total (was 11). Year default 2 → 1 (2025) to keep the daily request small.
+//
+// v29.7 — reverse-SMT fix + parity export:
+//   • FIX: a REVERSE SMT (the chart short of its previous high / low while a correlate went
+//     beyond its own) stores no catch-up levels at the rollover. Before, the AGREEING correlate
+//     got a level, so its taking that level ended an SMT it had never diverged on. A protected
+//     reverse SMT now ends only on a bar close beyond the level or a new SMT.
+//   • New "🧪 Parity" input (off by default): hidden data-window plots of every cycle's SMT
+//     state for the Python backtester's parity test (po3bt.parity, "Export chart data"). The
+//     PO3 / dealing-range columns come from "ICT PO3 Streamlined" v28.1 on the same chart.
+// ═══════════════════════════════════════════════════════════════════════
+indicator("ICT SMT Cycles v29.7", overlay=true,
+     max_lines_count=500, max_labels_count=500, calc_bars_count=2000)
+
+// ══════════════════════════ INPUTS ════════════════════════════════════
+grpSMT = "🔀 SMT Divergence (Cycles)"
+i_smt_mode = input.string("Auto", "Correlates", options=["Auto","Manual"], group=grpSMT,
+     tooltip="Auto — picked from the chart, realtime-safe without futures data: NQ / ES / YM CFD charts → VANTAGE SP500FT / NAS100FT / DJ30FT (free realtime futures CFDs); a CME futures chart → CME futures (same delay on both); gold ↔ silver on the chart's own exchange (COMEX futures on a COMEX chart) + TVC:DXY; FX → the sister pair on the same exchange + TVC:DXY; crypto → BTC / ETH / SOL on the same exchange. Manual — Ticker 1 / 2 exactly as entered.")
+i_smt_use1 = input.bool(true, "Ticker 1", group=grpSMT, inline="t1")
+i_smt_t1   = input.symbol("VANTAGE:SP500FT", "", group=grpSMT, inline="t1", active=i_smt_mode == "Manual" and i_smt_use1)
+i_smt_use2 = input.bool(true, "Ticker 2", group=grpSMT, inline="t2")
+i_smt_t2   = input.symbol("VANTAGE:DJ30FT", "", group=grpSMT, inline="t2", active=i_smt_mode == "Manual" and i_smt_use2,
+     tooltip="Untick a ticker to compare against the other one only (e.g. gold vs DXY without silver). The symbols are used only in Manual. DXY is inverted automatically against gold / silver / EUR / GBP / AUD / NZD, and those against a DXY chart.")
+i_smt_tol  = input.float(0.0, "Correlate tolerance %", minval=0.0, step=0.01, group=grpSMT,
+     tooltip="Correlation-lag filter. 0 (default) = exact comparison. >0 requires the correlate to miss/exceed its reference by at least this % of the level before counting as SMT, filtering tick-level noise and feed lag between instruments. Try 0.01–0.05 for index CFDs.")
+// Cycle rows. A cycle exists only where its window spans ≥2 chart bars; on bigger chart TFs
+//  it is skipped entirely (no per-bar cost).
+i_smt_3m   = input.bool(false, "3m",  group=grpSMT)
+i_smt_10m  = input.bool(false, "10m", group=grpSMT)
+i_smt_30m  = input.bool(true,  "30m", group=grpSMT)
+i_smt_90m  = input.bool(true,  "90m", group=grpSMT,
+     tooltip="Intraday cycles. Each needs a chart TF of at most 2m / 5m / 15m / 30m respectively; hidden on bigger TFs. 3m / 10m are the busiest — off by default.")
+i_smt_ampm = input.bool(true,  "NY AM/PM", group=grpSMT)
+i_smt_sess = input.bool(true,  "Sessions", group=grpSMT,
+     tooltip="Session cycles (chart TF ≤ 1h). Labels name the SWEPT reference session — e.g. 'London SMT' for a NY divergence against the London high.")
+i_smt_day  = input.bool(true,  "Day",     group=grpSMT)
+i_smt_week = input.bool(true,  "Week",    group=grpSMT)
+i_smt_mon  = input.bool(false, "Month",   group=grpSMT)
+i_smt_qtr  = input.bool(false, "Quarter", group=grpSMT)
+i_smt_year = input.bool(false, "Year",    group=grpSMT,
+     tooltip="Higher-timeframe cycles. Each needs a chart TF of at most 1D / 1W / 1M / 3M / 12M respectively. A cycle compares against a COMPLETE previous window, so e.g. Week on a 1m chart needs ~2 weeks of bars (raise Settings › Calculation › Calculated bars).")
+i_smt_info = input.bool(true, "Show correlates in use (bottom-right)", group=grpSMT)
+i_rq_bars  = input.int(2500, "Correlate history (bars)", minval=0, step=1000, group=grpSMT,
+     tooltip="How many of the correlates' most recent bars are requested and calculated (0 = all available). The two correlate requests are the costliest lines of the script, and by default TradingView would load their whole history. Keep this a bit ABOVE Settings › Calculation › Calculated bars (2000 by default) — chart bars older than the correlate history get no SMT.")
+
+grpHL = "📅 HTF level SMT (Year / Quarter / Month)"
+i_hl_show = input.string("Recent", "Show", options=["Recent", "All"], group=grpHL,
+     tooltip="Recent (default) = only SMTs whose taking side took the level in the CURRENT or the PREVIOUS period of its type (this / last month, quarter, year) — the ones that can still matter. All = every past level one side took and the other did not, however long ago (old, far-away levels also stretch the price scale).")
+i_hy_on = input.bool(true, "Year",    group=grpHL, inline="hy")
+i_hy_n  = input.int(1,  "", minval=1, maxval=5,  group=grpHL, inline="hy", active=i_hy_on)
+i_hq_on = input.bool(true, "Quarter", group=grpHL, inline="hq")
+i_hq_n  = input.int(8,  "", minval=1, maxval=12, group=grpHL, inline="hq", active=i_hq_on)
+i_hm_on = input.bool(true, "Month",   group=grpHL, inline="hm")
+i_hm_n  = input.int(12, "", minval=1, maxval=24, group=grpHL, inline="hm", active=i_hm_on,
+     tooltip="Number = how many COMPLETED periods back are checked: 1 year, 8 quarters (this year and last year, e.g. Q3-25) and 12 months by default. For each period the high and the low of the chart and of each correlate are compared. A level is TAKEN when price went beyond it after that period closed. SMT = the chart took the level and a correlate did not take its own level of the same period, or the other way round. Drawn like the cycle SMTs: a line from the chart's period high / low to the chart's high / low in the period where the level was taken (a higher high when the chart took it, a lower high when only the correlate did), label at the midpoint: 'Q3-25 SMT AG'. DXY is compared on its opposite side. Evaluated on the last bar only — any chart TF, no chart history, no cost on history; it shows the CURRENT state and updates live.")
+
+grpPX = "🧪 Parity"
+i_parity = input.bool(false, "Parity export (data window)", group=grpPX,
+     tooltip="Adds hidden data-window plots (PX smt_*) for the Python backtester's parity test. Leave off for trading.")
+
+// ══════════════════════════ HELPERS ═══════════════════════════════════
+const int   MAX_BACK   = 5000      // oldest bar_index a drawing may use (bars back)
+const int   LABEL_SPAN = 200       // an SMT label stays within this many bars of the last bar
+const color BEAR_COL   = #FF1744
+const color BULL_COL   = #00E676
+f_clamp(int b) => math.max(b, bar_index - MAX_BACK)
+
+// ── NY clock ──────────────────────────────────────────────────────────
+//  Time of day every bar (2 timezone conversions). The calendar fields only change on a new
+//  NY date, so they are converted only then: a new date = the time of day went backwards, or
+//  ≥ 23 h passed (weekend / holiday gaps, D+ charts; 23 h covers the spring-forward DST day).
+ny_h    = hour(time, "America/New_York")
+ny_m    = minute(time, "America/New_York")
+ny_mins = ny_h * 60 + ny_m
+// Minutes from 19:00 NY — the session clock: Asia 0–450, London 450–720, NY 720–1260,
+//  1260+ = 16:00–19:00 dead zone.
+mfo     = ny_mins >= 1140 ? ny_mins - 1140 : ny_mins + 300
+var int ny_mo = na, var int yr = na, var int wk = na, var int wk_yr = na, var int ny_day_key = na
+ny_new_date = na(ny_mins[1]) or ny_mins < ny_mins[1] or time - time[1] >= 82800000
+if ny_new_date
+    _dm   = dayofmonth(time, "America/New_York")
+    ny_mo := month(time, "America/New_York")
+    yr    := year(time, "America/New_York")
+    wk    := weekofyear(time, "America/New_York")
+    // ISO week-year: late-December days can be week 1 of the NEXT year, early-January days
+    //  week 52/53 of the previous one (else the week would roll again on Jan 1).
+    wk_yr := wk == 1 and ny_mo == 12 ? yr + 1 : wk >= 52 and ny_mo == 1 ? yr - 1 : yr
+    // Absolute day number (days since epoch) — survives month / year boundaries.
+    ny_day_key := math.floor(timestamp("America/New_York", yr, ny_mo, _dm, 0, 0) / 86400000)
+// Trading day: bumps by 1 at 19:00 NY (Asia opens the next day).
+sess_day = ny_mins >= 1140 ? ny_day_key + 1 : ny_day_key
+
+f_sess_name(float m) => m < 450 ? "Asia" : m < 720 ? "London" : "NY"
+// Cycle name for labels. AM/PM (4) and Sessions (5) are named by the SWEPT reference session
+//  (ref); the current-session name is only a fallback. Others keep their timeframe tag.
+f_cname(int k) =>
+    switch k
+        0 => "3M"
+        1 => "10M"
+        2 => "30M"
+        3 => "90M"
+        4 => mfo >= 720 and mfo < 990 ? "NY AM" : mfo >= 990 and mfo < 1260 ? "NY PM" : "AM/PM"
+        5 => mfo < 450 ? "Asia" : mfo < 720 ? "London" : mfo < 1260 ? "NY" : "SESS"
+        6 => "D"
+        7 => "W"
+        8 => "M"
+        9 => "Q"
+        => "Y"
+f_disp(int k, string ref) => (k == 4 or k == 5) and not na(ref) ? ref : f_cname(k)
+
+// ── Cycle windows ─────────────────────────────────────────────────────
+//  Intraday cycles (k 0–6) live inside one trading day (sess_day) as a span of minutes-from-
+//  19:00 [start, end): 3M / 10M / 30M / 90M slots, NY AM / PM, Asia / London / NY, the whole
+//  day. A bar rolls the window when the trading day changes or mfo leaves the span — two or
+//  three integer compares per cycle per bar (v29.0 rebuilt and compared a full window key).
+//  Leaving the span backwards (the repeated hour at the autumn DST change) also rolls, as the
+//  key did. Week / Month / Quarter / Year (k 7–10) can only change on a new NY date.
+//@function Start (minutes from 19:00 NY) of cycle k's window that contains minute m.
+f_win_start(int k, int m) =>
+    k == 0 ? m - m % 3 : k == 1 ? m - m % 10 : k == 2 ? m - m % 30 : k == 3 ? m - m % 90 : k == 4 ? (m < 720 ? 0 : m < 990 ? 720 : m < 1260 ? 990 : 1260) : k == 5 ? (m < 450 ? 0 : m < 720 ? 450 : m < 1260 ? 720 : 1260) : 0
+//@function End (exclusive, minutes from 19:00 NY) of cycle k's window that contains minute m.
+f_win_end(int k, int m) =>
+    k == 0 ? m - m % 3 + 3 : k == 1 ? m - m % 10 + 10 : k == 2 ? m - m % 30 + 30 : k == 3 ? m - m % 90 + 90 : k == 4 ? (m < 720 ? 720 : m < 990 ? 990 : m < 1260 ? 1260 : 1440) : k == 5 ? (m < 450 ? 450 : m < 720 ? 720 : m < 1260 ? 1260 : 1440) : 1440
+//@function Calendar key of a Week / Month / Quarter / Year cycle (k 7–10).
+f_htf_key(int k) => k == 7 ? wk + wk_yr * 60 : k == 8 ? ny_mo + yr * 20 : k == 9 ? math.ceil(ny_mo / 3.0) + yr * 10 : yr
+
+f_app(string base, string add) => str.length(base) > 0 ? base + "+" + add : add
+// Union of two "+"-delimited correlate lists, keeping base's order (merged labels only).
+f_union_who(string base, string add) =>
+    string out = base
+    if str.length(add) > 0
+        toks = str.split(add, "+")
+        for i = 0 to array.size(toks) - 1
+            t = array.get(toks, i)
+            if str.length(t) > 0 and not str.contains("+" + out + "+", "+" + t + "+")
+                out := f_app(out, t)
+    out
+// Tolerance helpers: with tol = 0 they are plain < / >.
+f_lt(float a, float b, float tol) => a < b - math.abs(b) * tol
+f_gt(float a, float b, float tol) => a > b + math.abs(b) * tol
+// SMT label at the midpoint of its line (kept within 200 bars of the current bar).
+f_place(label lb, int b1, int b2, float y1, float y2, float dflt) =>
+    _x = math.max(math.round((f_clamp(b1) + f_clamp(b2)) / 2), bar_index - LABEL_SPAN)
+    label.set_xy(lb, _x, (nz(y1, dflt) + nz(y2, dflt)) / 2)
+
+// ══════════════════════════ CORRELATES ════════════════════════════════
+//  Everything here is fixed for the chart's life → `var`, evaluated once.
+var string tk  = syminfo.ticker
+var string pfx = syminfo.prefix
+var bool is_fut    = str.contains(pfx, "CME") or str.contains(pfx, "CBOT") or str.contains(pfx, "COMEX") or str.contains(pfx, "NYMEX")
+var bool is_nq     = str.contains(tk,"NQ") or str.contains(tk,"NAS") or str.contains(tk,"US100") or str.contains(tk,"USTEC") or str.contains(tk,"NDX")
+var bool is_es     = (str.contains(tk,"ES") and not str.contains(tk,"TEST") and not str.contains(tk,"SESS")) or str.contains(tk,"SPX") or str.contains(tk,"US500") or str.contains(tk,"SP500")
+var bool is_ym     = str.contains(tk,"YM") or str.contains(tk,"DJI") or str.contains(tk,"US30") or str.contains(tk,"DJ30")
+var bool is_gold   = str.contains(tk,"XAU") or str.contains(tk,"GOLD") or str.startswith(tk,"GC") or str.startswith(tk,"MGC")
+var bool is_silver = str.contains(tk,"XAG") or str.contains(tk,"SILVER") or str.startswith(tk,"SI")
+var bool is_btc    = str.contains(tk,"BTC")
+var bool is_eth    = str.contains(tk,"ETH") and not str.contains(tk,"TETH")
+var bool is_sol    = str.contains(tk,"SOL")
+var bool is_ada    = str.contains(tk,"ADA")
+var bool is_eur    = str.contains(tk,"EURUSD")
+var bool is_gbp    = str.contains(tk,"GBPUSD")
+var bool is_aud    = str.contains(tk,"AUDUSD")
+var bool is_nzd    = str.contains(tk,"NZDUSD")
+var bool is_ucad   = str.contains(tk,"USDCAD")
+var bool is_uchf   = str.contains(tk,"USDCHF")
+var bool is_dxy    = str.contains(tk,"DXY") or str.contains(tk,"USDX") or str.startswith(tk,"DX1")
+var bool is_uj     = str.contains(tk,"USDJPY")
+var bool is_ej     = str.contains(tk,"EURJPY")
+var bool is_gj     = str.contains(tk,"GBPJPY")
+
+// Same exchange, sister symbol: swaps the first `from` in the chart's ticker for `to`
+//  (ETHUSDT → BTCUSDT, XAUUSD → XAGUSD, EURUSD → GBPUSD), so both feeds share timing,
+//  session and realtime status.
+f_swap(string tag_old, string tag_new) => pfx + ":" + str.replace(tk, tag_old, tag_new, 0)
+f_auto(int slot) =>
+    string s = ""
+    if is_nq
+        s := is_fut ? (slot == 1 ? "CME_MINI:ES1!" : "CBOT_MINI:YM1!") : (slot == 1 ? "VANTAGE:SP500FT" : "VANTAGE:DJ30FT")
+    else if is_es
+        s := is_fut ? (slot == 1 ? "CME_MINI:NQ1!" : "CBOT_MINI:YM1!") : (slot == 1 ? "VANTAGE:NAS100FT" : "VANTAGE:DJ30FT")
+    else if is_ym
+        s := is_fut ? (slot == 1 ? "CME_MINI:ES1!" : "CME_MINI:NQ1!") : (slot == 1 ? "VANTAGE:SP500FT" : "VANTAGE:NAS100FT")
+    else if is_gold
+        s := slot == 2 ? "TVC:DXY" : is_fut ? "COMEX:SI1!" : str.contains(tk, "XAU") ? f_swap("XAU", "XAG") : "OANDA:XAGUSD"
+    else if is_silver
+        s := slot == 2 ? "TVC:DXY" : is_fut ? "COMEX:GC1!" : str.contains(tk, "XAG") ? f_swap("XAG", "XAU") : "OANDA:XAUUSD"
+    else if is_btc
+        s := slot == 1 ? f_swap("BTC", "ETH") : f_swap("BTC", "SOL")
+    else if is_eth
+        s := slot == 1 ? f_swap("ETH", "BTC") : f_swap("ETH", "SOL")
+    else if is_sol
+        s := slot == 1 ? f_swap("SOL", "BTC") : f_swap("SOL", "ETH")
+    else if is_ada
+        s := slot == 1 ? f_swap("ADA", "BTC") : f_swap("ADA", "ETH")
+    else if is_eur
+        s := slot == 1 ? f_swap("EUR", "GBP") : "TVC:DXY"
+    else if is_gbp
+        s := slot == 1 ? f_swap("GBP", "EUR") : "TVC:DXY"
+    else if is_aud
+        s := slot == 1 ? f_swap("AUD", "EUR") : "TVC:DXY"
+    else if is_nzd
+        s := slot == 1 ? f_swap("NZD", "AUD") : "TVC:DXY"
+    else if is_ucad
+        s := slot == 1 ? f_swap("CAD", "CHF") : "TVC:DXY"
+    else if is_uchf
+        s := slot == 1 ? f_swap("CHF", "CAD") : "TVC:DXY"
+    else if is_dxy
+        s := slot == 1 ? "FX:EURUSD" : "FX:GBPUSD"
+    else if is_uj
+        s := slot == 1 ? f_swap("USD", "EUR") : f_swap("USD", "GBP")
+    else if is_ej
+        s := slot == 1 ? f_swap("EUR", "USD") : f_swap("EUR", "GBP")
+    else if is_gj
+        s := slot == 1 ? f_swap("GBP", "EUR") : f_swap("GBP", "USD")
+    else
+        s := slot == 1 ? "VANTAGE:SP500FT" : "VANTAGE:NAS100FT"
+    s
+
+// Short display names and instrument groups (a correlate in the chart's own group is skipped).
+f_sn(string s) =>
+    str.contains(s,"NQ") or str.contains(s,"MNQ") ? "NQ" : str.contains(s,"NAS") or str.contains(s,"US100") or str.contains(s,"USTEC") ? "NAS" : (str.contains(s,"ES") and not str.contains(s,"TEST") and not str.contains(s,"SESS")) or str.contains(s,"MES") ? "ES" : str.contains(s,"SP500") or str.contains(s,"SPX") or str.contains(s,"US500") ? "SP5" : str.contains(s,"YM") or str.contains(s,"MYM") ? "YM" : str.contains(s,"DJ") or str.contains(s,"US30") or str.contains(s,"DJI") ? "DJ" : str.contains(s,"RTY") ? "RTY" : str.contains(s,"XAU") or str.contains(s,"GOLD") or str.contains(s,"GC") ? "AU" : str.contains(s,"XAG") or str.contains(s,"SILVER") or str.contains(s,"SI") ? "AG" : str.contains(s,"BTC") ? "BTC" : (str.contains(s,"ETH") and not str.contains(s,"TETH")) ? "ETH" : str.contains(s,"SOL") ? "SOL" : str.contains(s,"ADA") ? "ADA" : str.contains(s,"EURUSD") ? "EU" : str.contains(s,"GBPUSD") ? "GU" : str.contains(s,"USDJPY") ? "UJ" : str.contains(s,"EURJPY") ? "EJ" : str.contains(s,"GBPJPY") ? "GJ" : str.contains(s,"AUDUSD") ? "AU$" : str.contains(s,"NZDUSD") ? "NZ$" : str.contains(s,"USDCAD") ? "UC" : str.contains(s,"USDCHF") ? "UCH" : str.contains(s,"DXY") or str.contains(s,"USDX") ? "DXY" : "CMP"
+f_grp(string s) =>
+    str.contains(s,"NQ") or str.contains(s,"MNQ") or str.contains(s,"NAS") or str.contains(s,"US100") or str.contains(s,"USTEC") ? "NQ" : (str.contains(s,"ES") and not str.contains(s,"TEST") and not str.contains(s,"SESS")) or str.contains(s,"MES") or str.contains(s,"SP500") or str.contains(s,"SPX") or str.contains(s,"US500") ? "ES" : str.contains(s,"YM") or str.contains(s,"MYM") or str.contains(s,"DJ") or str.contains(s,"US30") ? "YM" : str.contains(s,"RTY") or str.contains(s,"RUT") or str.contains(s,"US2000") ? "RTY" : str.contains(s,"XAU") or str.contains(s,"GOLD") or str.contains(s,"GC") ? "AU" : str.contains(s,"XAG") or str.contains(s,"SILVER") or str.contains(s,"SI") ? "AG" : str.contains(s,"BTC") ? "BTC" : (str.contains(s,"ETH") and not str.contains(s,"TETH")) ? "ETH" : str.contains(s,"SOL") ? "SOL" : str.contains(s,"ADA") ? "ADA" : str.contains(s,"EURUSD") ? "EU" : str.contains(s,"GBPUSD") ? "GU" : str.contains(s,"USDJPY") ? "UJ" : str.contains(s,"EURJPY") ? "EJ" : str.contains(s,"GBPJPY") ? "GJ" : str.contains(s,"AUDUSD") ? "AUD" : str.contains(s,"DXY") or str.contains(s,"USDX") ? "DXY" : "X"
+
+// Auto-inversion: DXY moves opposite to the anti-USD instruments.
+f_is_usd_index(string s) => str.contains(s, "DXY") or str.contains(s, "USDX") or str.contains(s, ":DX1")
+f_is_anti_usd(string s) => str.contains(s, "XAU") or str.contains(s, "GOLD") or str.contains(s, ":GC") or str.contains(s, ":MGC") or str.contains(s, "XAG") or str.contains(s, "SILVER") or str.contains(s, ":SI") or str.contains(s, "EURUSD") or str.contains(s, "GBPUSD") or str.contains(s, "AUDUSD") or str.contains(s, "NZDUSD")
+var bool anti_usd  = is_gold or is_silver or is_eur or is_gbp or is_aud or is_nzd
+var string sym1    = i_smt_mode == "Manual" ? i_smt_t1 : f_auto(1)
+var string sym2    = i_smt_mode == "Manual" ? i_smt_t2 : f_auto(2)
+var string chart_grp = f_grp(syminfo.tickerid)
+var bool skip1     = not i_smt_use1 or sym1 == "" or (chart_grp != "X" and f_grp(sym1) == chart_grp)
+var bool skip2     = not i_smt_use2 or sym2 == "" or (chart_grp != "X" and f_grp(sym2) == chart_grp)
+var bool inv1      = (anti_usd and f_is_usd_index(sym1)) or (is_dxy and f_is_anti_usd(sym1))
+var bool inv2      = (anti_usd and f_is_usd_index(sym2)) or (is_dxy and f_is_anti_usd(sym2))
+var string sn1     = f_sn(sym1)
+var string sn2     = f_sn(sym2)
+var string sn0     = f_sn(syminfo.tickerid)
+var bool any_cmp   = not skip1 or not skip2
+// A skipped slot requests the chart itself (already loaded, never read). A symbol that does
+//  not exist on the exchange returns na (ignore_invalid_symbol) → "no data" in the info note.
+var string rq1     = skip1 ? syminfo.tickerid : sym1
+var string rq2     = skip2 ? syminfo.tickerid : sym2
+//  calc_bars_count: only the correlates' last i_rq_bars bars are requested (May 2024 param;
+//  "might improve calculation speed") — the chart itself only calculates its last 2000.
+[s1h, s1l] = request.security(rq1, timeframe.period, [high, low], ignore_invalid_symbol = true, calc_bars_count = i_rq_bars)
+[s2h, s2l] = request.security(rq2, timeframe.period, [high, low], ignore_invalid_symbol = true, calc_bars_count = i_rq_bars)
+var float tol = i_smt_tol / 100.0
+
+// ══════════════════════════ SMT CYCLE ENGINE ══════════════════════════
+//  Per cycle: the CURRENT window (chart high / low + the bar and session that made them, and
+//  each correlate's high / low) and the PREVIOUS window (the reference). Bearish SMT: the
+//  chart makes a higher high than the reference while a correlate does not (or a lower high
+//  while a correlate makes a higher one); bullish mirrors on the lows. An inverted correlate
+//  is read on its opposite extreme. When the window rolls over, a standing SMT becomes
+//  PROTECTED: its line stays until a bar CLOSES beyond its high / low, or every diverging
+//  correlate has taken its own level (catch-up).
+//@type One SMT cycle: its current window, the previous (reference) window and its drawings.
+type Cyc
+    int    k
+    int    wid  = -1
+    int    sday = -1
+    int    mst  = 0
+    int    mend = 0
+    bool   full = false
+    float  hi
+    float  lo
+    int    hib  = 0
+    int    lob  = 0
+    string his
+    string los
+    float  s1h
+    float  s1l
+    float  s2h
+    float  s2l
+    float  phi
+    float  plo
+    int    phib = 0
+    int    plob = 0
+    string phis
+    string plos
+    float  ps1h
+    float  ps1l
+    float  ps2h
+    float  ps2l
+    bool   hasp = false
+    bool   bon  = false
+    float  by2
+    line   bln
+    label  blb
+    string bwho = ""
+    string btxt = ""
+    bool   bhid = false
+    float  pbh
+    float  pb1
+    float  pb2
+    bool   uon  = false
+    float  uy2
+    line   uln
+    label  ulb
+    string uwho = ""
+    string utxt = ""
+    bool   uhid = false
+    float  pbl
+    float  pu1
+    float  pu2
+
+// Active cycles only, built once: enabled AND the window spans ≥ 2 chart bars.
+var bool[] cyc_en = array.from(i_smt_3m, i_smt_10m, i_smt_30m, i_smt_90m, i_smt_ampm, i_smt_sess, i_smt_day, i_smt_week, i_smt_mon, i_smt_qtr, i_smt_year)
+var int[]  cyc_tf = array.from(2, 5, 15, 30, 60, 60, 1440, 10080, 43200, 131040, 525600)
+var array<Cyc> cyc = array.new<Cyc>()
+if barstate.isfirst and any_cmp
+    chart_mins = timeframe.in_seconds() / 60
+    for ci = 0 to 10
+        if array.get(cyc_en, ci) and chart_mins <= array.get(cyc_tf, ci)
+            array.push(cyc, Cyc.new(k = ci))
+
+bool smt_new_bear = false
+bool smt_new_bull = false
+bool smt_drawn    = false
+// Correlate slots tracked on this bar (a skipped slot or a symbol without data is not).
+use1 = not skip1 and not na(s1h)
+use2 = not skip2 and not na(s2h)
+// A correlate can set a new window extreme only on a bar that beats its own previous bar -
+//  that bar is already inside every window that did not roll on this bar. So 4 global compares
+//  per bar gate the 4 per-cycle compares (on most bars at least one side is skipped outright).
+up1 = use1 and (na(s1h[1]) or s1h > s1h[1])
+dn1 = use1 and (na(s1l[1]) or s1l < s1l[1])
+up2 = use2 and (na(s2h[1]) or s2h > s2h[1])
+dn2 = use2 and (na(s2l[1]) or s2l < s2l[1])
+for c in cyc
+    // New window? Intraday: the trading day changed or mfo left the window's span.
+    //  Week / Month / Quarter / Year: only on a new NY date, when the calendar key moved.
+    bool roll = c.k <= 6 ? (sess_day != c.sday or mfo >= c.mend or mfo < c.mst) : (ny_new_date and f_htf_key(c.k) != c.wid)
+    bool dB = roll
+    bool dU = roll
+    if roll
+        // ── Rollover ──────────────────────────────────────────────────
+        // 1) A standing SMT becomes PROTECTED. Its label is placed now (its line is final).
+        //    pb* = the level each DIVERGING correlate failed to take (na if it confirmed).
+        //    smt_drawn: if it was a merged duplicate (bhid), the host's label must revert to
+        //    its own text on this bar (the merge pass runs only on bars with a drawing change).
+        if c.bon
+            if not na(c.bln)
+                line.set_xy2(c.bln, f_clamp(c.hib), c.hi)
+            if not na(c.blb)
+                f_place(c.blb, c.phib, c.hib, c.phi, c.hi, high)
+            c.pbh := c.hi, c.hasp := true
+            smt_drawn := smt_drawn or c.bhid
+            //    A REVERSE SMT (the chart's high short of the previous one) stores no levels: the
+            //    correlate that would get one AGREED with the chart, so its catch-up means nothing.
+            bool _rev_b = c.hi < c.phi
+            bool cf1 = skip1 ? true : inv1 ? (not na(c.ps1h) and not na(c.ps1l) ? c.s1l < c.ps1l : true) : (not na(c.ps1h) and c.s1h > c.ps1h)
+            bool cf2 = skip2 ? true : inv2 ? (not na(c.ps2h) and not na(c.ps2l) ? c.s2l < c.ps2l : true) : (not na(c.ps2h) and c.s2h > c.ps2h)
+            c.pb1 := (cf1 or _rev_b) ? na : inv1 ? c.ps1l : c.ps1h
+            c.pb2 := (cf2 or _rev_b) ? na : inv2 ? c.ps2l : c.ps2h
+        else if na(c.pbh) and not na(c.bln)
+            line.delete(c.bln), label.delete(c.blb), c.bln := na, c.blb := na
+        if c.uon
+            if not na(c.uln)
+                line.set_xy2(c.uln, f_clamp(c.lob), c.lo)
+            if not na(c.ulb)
+                f_place(c.ulb, c.plob, c.lob, c.plo, c.lo, low)
+            c.pbl := c.lo, c.hasp := true
+            smt_drawn := smt_drawn or c.uhid
+            bool _rev_u = c.lo > c.plo
+            bool cu1 = skip1 ? true : inv1 ? (not na(c.ps1h) and c.s1h > c.ps1h) : (not na(c.ps1l) and c.s1l < c.ps1l)
+            bool cu2 = skip2 ? true : inv2 ? (not na(c.ps2h) and c.s2h > c.ps2h) : (not na(c.ps2l) and c.s2l < c.ps2l)
+            c.pu1 := (cu1 or _rev_u) ? na : inv1 ? c.ps1h : c.ps1l
+            c.pu2 := (cu2 or _rev_u) ? na : inv2 ? c.ps2h : c.ps2l
+        else if na(c.pbl) and not na(c.uln)
+            line.delete(c.uln), label.delete(c.ulb), c.uln := na, c.ulb := na
+        // 2) The closing window becomes the reference — unless it was the partial first one.
+        if not c.full
+            c.phi := na, c.plo := na, c.ps1h := na, c.ps1l := na, c.ps2h := na, c.ps2l := na, c.phis := na, c.plos := na
+        else if c.k == 5 and mfo >= 720 and mfo < 1260
+            // London → NY: NY takes the most significant un-swept level of Asia + London —
+            //  the higher high and the lower low, each with its own session's correlate levels.
+            //  (phi / plo still hold Asia; hi / lo the just-closed London.)
+            if na(c.phi) or c.hi >= c.phi
+                c.phi := c.hi, c.phib := c.hib, c.ps1h := c.s1h, c.ps2h := c.s2h, c.phis := c.his
+            if na(c.plo) or c.lo <= c.plo
+                c.plo := c.lo, c.plob := c.lob, c.ps1l := c.s1l, c.ps2l := c.s2l, c.plos := c.los
+        else
+            c.phi := c.hi, c.plo := c.lo, c.phib := c.hib, c.plob := c.lob
+            c.ps1h := c.s1h, c.ps1l := c.s1l, c.ps2h := c.s2h, c.ps2l := c.s2l
+            c.phis := c.his, c.plos := c.los
+        // 3) The new window starts on this bar.
+        c.hi := high, c.lo := low, c.hib := bar_index, c.lob := bar_index
+        c.s1h := s1h, c.s1l := s1l, c.s2h := s2h, c.s2l := s2l
+        if c.k == 4 or c.k == 5
+            _snm = f_sess_name(mfo)
+            c.his := _snm, c.los := _snm
+        if c.k <= 6
+            c.sday := sess_day, c.mst := f_win_start(c.k, mfo), c.mend := f_win_end(c.k, mfo)
+        else
+            c.wid := f_htf_key(c.k)
+        // The first window began before the first calculated bar → partial, never a reference.
+        c.full := not barstate.isfirst
+        c.bon := false, c.uon := false
+    else
+        // ── Same window: every tick feeds the extremes (live). Each side is flagged
+        //    only when one of ITS inputs moved (inverted correlates read the opposite side).
+        if high > c.hi
+            c.hi := high, c.hib := bar_index, dB := true
+            if c.k == 4 or c.k == 5
+                c.his := f_sess_name(mfo)
+        if low < c.lo
+            c.lo := low, c.lob := bar_index, dU := true
+            if c.k == 4 or c.k == 5
+                c.los := f_sess_name(mfo)
+        if up1 and (na(c.s1h) or s1h > c.s1h)
+            c.s1h := s1h, dB := dB or not inv1, dU := dU or inv1
+        if dn1 and (na(c.s1l) or s1l < c.s1l)
+            c.s1l := s1l, dB := dB or inv1, dU := dU or not inv1
+        if up2 and (na(c.s2h) or s2h > c.s2h)
+            c.s2h := s2h, dB := dB or not inv2, dU := dU or inv2
+        if dn2 and (na(c.s2l) or s2l < c.s2l)
+            c.s2l := s2l, dB := dB or inv2, dU := dU or not inv2
+
+    // ── Protected levels: a bar-CLOSE beyond the level (no intrabar repaint), or every
+    //    diverging correlate catching up, ends the protected SMT.
+    if c.hasp
+        if not na(c.pbh)
+            bool catchB = not (na(c.pb1) and na(c.pb2)) and (na(c.pb1) or (inv1 ? c.s1l < c.pb1 : c.s1h > c.pb1)) and (na(c.pb2) or (inv2 ? c.s2l < c.pb2 : c.s2h > c.pb2))
+            if (barstate.isconfirmed and close >= c.pbh) or catchB
+                line.delete(c.bln), label.delete(c.blb), c.bln := na, c.blb := na
+                c.pbh := na, c.pb1 := na, c.pb2 := na
+        if not na(c.pbl)
+            bool catchU = not (na(c.pu1) and na(c.pu2)) and (na(c.pu1) or (inv1 ? c.s1h > c.pu1 : c.s1l < c.pu1)) and (na(c.pu2) or (inv2 ? c.s2h > c.pu2 : c.s2l < c.pu2))
+            if (barstate.isconfirmed and close <= c.pbl) or catchU
+                line.delete(c.uln), label.delete(c.ulb), c.uln := na, c.ulb := na
+                c.pbl := na, c.pu1 := na, c.pu2 := na
+        c.hasp := not na(c.pbh) or not na(c.pbl)
+
+    // ── Bearish side (only when its inputs moved) ─────────────────────
+    if dB
+        bool ok = false
+        string who = ""
+        if not na(c.phi) and any_cmp
+            if c.hi > c.phi
+                // Chart HIGHER high, correlate failed to make one (inverted: failed lower low).
+                f1 = not skip1 and (inv1 ? (not na(c.ps1l) and f_gt(c.s1l, c.ps1l, tol)) : (not na(c.ps1h) and f_lt(c.s1h, c.ps1h, tol)))
+                f2 = not skip2 and (inv2 ? (not na(c.ps2l) and f_gt(c.s2l, c.ps2l, tol)) : (not na(c.ps2h) and f_lt(c.s2h, c.ps2h, tol)))
+                ok := f1 or f2
+                who := f1 and f2 ? sn1 + "+" + sn2 : f1 ? sn1 : f2 ? sn2 : ""
+            else if c.hi < c.phi
+                // Chart LOWER high, correlate made a higher high (inverted: a lower low).
+                r1 = not skip1 and (inv1 ? (not na(c.ps1l) and f_lt(c.s1l, c.ps1l, tol)) : (not na(c.ps1h) and f_gt(c.s1h, c.ps1h, tol)))
+                r2 = not skip2 and (inv2 ? (not na(c.ps2l) and f_lt(c.s2l, c.ps2l, tol)) : (not na(c.ps2h) and f_gt(c.s2h, c.ps2h, tol)))
+                ok := r1 or r2
+                who := r1 and r2 ? sn1 + "+" + sn2 : r1 ? sn1 : r2 ? sn2 : ""
+        if ok
+            if not na(c.pbh)
+                // A new SMT replaces the protected one of the previous window.
+                if not c.bon and not na(c.bln)
+                    line.delete(c.bln), label.delete(c.blb), c.bln := na, c.blb := na
+                c.pbh := na, c.pb1 := na, c.pb2 := na
+            if not c.bon
+                c.bwho := who
+                c.btxt := f_disp(c.k, c.phis) + " SMT " + who
+                x2 = f_clamp(c.hib)
+                c.bln := line.new(f_clamp(c.phib), c.phi, x2, c.hi, color=color.new(BEAR_COL, 20), width=1)
+                c.by2 := c.hi
+                c.blb := label.new(x2, c.hi, c.btxt, style=label.style_none, color=color.new(BEAR_COL, 80), textcolor=BEAR_COL, size=size.small, textalign=text.align_center)
+                c.bon := true, smt_new_bear := true, smt_drawn := true
+            else
+                // Standing SMT: touch drawings only for what actually changed — the line end when
+                //  the window high moved (the label is re-centred by the placement pass), the text when
+                //  the list of diverging correlates changed. A correlate-only move costs nothing.
+                if c.hi != c.by2
+                    if not na(c.bln)
+                        line.set_xy2(c.bln, f_clamp(c.hib), c.hi)
+                    c.by2 := c.hi, smt_drawn := true
+                if who != c.bwho
+                    c.bwho := who
+                    c.btxt := f_disp(c.k, c.phis) + " SMT " + who
+                    if not na(c.blb)
+                        label.set_text(c.blb, c.btxt)
+                    smt_drawn := true
+        else
+            c.bwho := ""
+            if c.bon
+                line.delete(c.bln), label.delete(c.blb), c.bln := na, c.blb := na, c.bon := false
+                smt_drawn := true
+
+    // ── Bullish side (mirror on the lows) ─────────────────────────────
+    if dU
+        bool ok = false
+        string who = ""
+        if not na(c.plo) and any_cmp
+            if c.lo < c.plo
+                // Chart LOWER low, correlate failed to make one (inverted: failed higher high).
+                g1 = not skip1 and (inv1 ? (not na(c.ps1h) and f_lt(c.s1h, c.ps1h, tol)) : (not na(c.ps1l) and f_gt(c.s1l, c.ps1l, tol)))
+                g2 = not skip2 and (inv2 ? (not na(c.ps2h) and f_lt(c.s2h, c.ps2h, tol)) : (not na(c.ps2l) and f_gt(c.s2l, c.ps2l, tol)))
+                ok := g1 or g2
+                who := g1 and g2 ? sn1 + "+" + sn2 : g1 ? sn1 : g2 ? sn2 : ""
+            else if c.lo > c.plo
+                // Chart HIGHER low, correlate made a lower low (inverted: a higher high).
+                h1 = not skip1 and (inv1 ? (not na(c.ps1h) and f_gt(c.s1h, c.ps1h, tol)) : (not na(c.ps1l) and f_lt(c.s1l, c.ps1l, tol)))
+                h2 = not skip2 and (inv2 ? (not na(c.ps2h) and f_gt(c.s2h, c.ps2h, tol)) : (not na(c.ps2l) and f_lt(c.s2l, c.ps2l, tol)))
+                ok := h1 or h2
+                who := h1 and h2 ? sn1 + "+" + sn2 : h1 ? sn1 : h2 ? sn2 : ""
+        if ok
+            if not na(c.pbl)
+                if not c.uon and not na(c.uln)
+                    line.delete(c.uln), label.delete(c.ulb), c.uln := na, c.ulb := na
+                c.pbl := na, c.pu1 := na, c.pu2 := na
+            if not c.uon
+                c.uwho := who
+                c.utxt := f_disp(c.k, c.plos) + " SMT " + who
+                x2 = f_clamp(c.lob)
+                c.uln := line.new(f_clamp(c.plob), c.plo, x2, c.lo, color=color.new(BULL_COL, 20), width=1)
+                c.uy2 := c.lo
+                c.ulb := label.new(x2, c.lo, c.utxt, style=label.style_none, color=color.new(BULL_COL, 80), textcolor=BULL_COL, size=size.small, textalign=text.align_center)
+                c.uon := true, smt_new_bull := true, smt_drawn := true
+            else
+                if c.lo != c.uy2
+                    if not na(c.uln)
+                        line.set_xy2(c.uln, f_clamp(c.lob), c.lo)
+                    c.uy2 := c.lo, smt_drawn := true
+                if who != c.uwho
+                    c.uwho := who
+                    c.utxt := f_disp(c.k, c.plos) + " SMT " + who
+                    if not na(c.ulb)
+                        label.set_text(c.ulb, c.utxt)
+                    smt_drawn := true
+        else
+            c.uwho := ""
+            if c.uon
+                line.delete(c.uln), label.delete(c.ulb), c.uln := na, c.ulb := na, c.uon := false
+                smt_drawn := true
+
+// ══════════════════════════ MERGE + LABEL PLACEMENT ═══════════════════
+//  Only on a bar where some SMT appeared / moved / ended, and on the last bar.
+//  Cycles whose lines share BOTH endpoints are colinear with coinciding midpoints: the
+//  longest-TF cycle hosts one label "a+b SMT who∪who" and the others' line + label go.
+if smt_drawn or barstate.islast
+    for c in cyc
+        c.bhid := false, c.uhid := false
+        if c.bon and not na(c.blb)
+            label.set_text(c.blb, c.btxt)
+        if c.uon and not na(c.ulb)
+            label.set_text(c.ulb, c.utxt)
+    n_cyc = array.size(cyc)
+    if n_cyc > 1
+        for a = 0 to n_cyc - 2
+            A = array.get(cyc, a)
+            if A.bon and not A.bhid
+                int hb = a
+                for b = a + 1 to n_cyc - 1
+                    B = array.get(cyc, b)
+                    if B.bon and not B.bhid and B.phib == A.phib and B.hib == A.hib
+                        hb := b
+                if hb != a
+                    line.delete(A.bln), label.delete(A.blb), A.bln := na, A.blb := na, A.bhid := true
+                    H = array.get(cyc, hb)
+                    if not na(H.blb)
+                        _nA = f_disp(A.k, A.phis)
+                        _nH = f_disp(H.k, H.phis)
+                        label.set_text(H.blb, (_nA == _nH ? _nH : _nA + "+" + _nH) + " SMT " + f_union_who(A.bwho, H.bwho))
+            if A.uon and not A.uhid
+                int hu = a
+                for b = a + 1 to n_cyc - 1
+                    B = array.get(cyc, b)
+                    if B.uon and not B.uhid and B.plob == A.plob and B.lob == A.lob
+                        hu := b
+                if hu != a
+                    line.delete(A.uln), label.delete(A.ulb), A.uln := na, A.ulb := na, A.uhid := true
+                    H = array.get(cyc, hu)
+                    if not na(H.ulb)
+                        _nA = f_disp(A.k, A.plos)
+                        _nH = f_disp(H.k, H.plos)
+                        label.set_text(H.ulb, (_nA == _nH ? _nH : _nA + "+" + _nH) + " SMT " + f_union_who(A.uwho, H.uwho))
+    // Right end re-clamped too (a window extreme > 5000 bars back slides to the limit), so the
+    //  label stays on its line's midpoint.
+    for c in cyc
+        if c.bon and not c.bhid and not na(c.blb)
+            if not na(c.bln)
+                line.set_xy2(c.bln, f_clamp(c.hib), c.hi)
+            f_place(c.blb, c.phib, c.hib, c.phi, c.hi, high)
+        if c.uon and not c.uhid and not na(c.ulb)
+            if not na(c.uln)
+                line.set_xy2(c.uln, f_clamp(c.lob), c.lo)
+            f_place(c.ulb, c.plob, c.lob, c.plo, c.lo, low)
+
+// ══════════════════════════ HTF LEVEL SMT (Y / Q / M) ═════════════════
+//  The cycles compare a window only with the one right before it, built from chart bars — a
+//  previous quarter / year needs that whole period inside Calculated bars, and an older one
+//  (e.g. Q3 of last year) is never a reference. This section compares the highs / lows of the
+//  last N COMPLETED months / quarters / years of the chart and of both correlates. A level is
+//  TAKEN when price went beyond it after its period closed. SMT = the chart took the level and
+//  a correlate did not take its own level of the same period, or the reverse. It is drawn like
+//  a cycle SMT: chart period extreme → chart extreme of the period where the level was taken,
+//  label "Q3-25 SMT AG" at the midpoint.
+//  Data, all requested on the LAST bar only (dynamic requests in a local scope):
+//  • chart: DAILY bars (one request) give each period's high / low AND the day it printed, so
+//    the line starts on the swing — period candles do not carry that time;
+//  • correlates: the period candles themselves (cheap; only taken / not taken is needed).
+//  calc_bars_count keeps every requested context to the bars it needs.
+//@function Requested context: highs, lows and open times of periods 0 (to date) … n back.
+f_hl_req(int n) =>
+    _h = array.new_float(n + 1, na)
+    _l = array.new_float(n + 1, na)
+    _t = array.new_int(n + 1, na)
+    for i = 0 to n
+        array.set(_h, i, high[i])
+        array.set(_l, i, low[i])
+        array.set(_t, i, time[i])
+    [_h, _l, _t]
+//@function DAILY context: one period type — arrays [0] = period to date, [1…n] = completed
+//  periods: high, low, the day each printed, the period's first day (na = the partial first one).
+f_ptrack(bool newp, int n) =>
+    var float[] _h  = array.new_float(0)
+    var float[] _l  = array.new_float(0)
+    var int[]   _ht = array.new_int(0)
+    var int[]   _lt = array.new_int(0)
+    var int[]   _t0 = array.new_int(0)
+    if array.size(_h) == 0 or newp
+        array.unshift(_t0, array.size(_h) == 0 ? na : time)
+        array.unshift(_h, high), array.unshift(_l, low), array.unshift(_ht, time), array.unshift(_lt, time)
+        if array.size(_h) > n + 1
+            array.pop(_h), array.pop(_l), array.pop(_ht), array.pop(_lt), array.pop(_t0)
+    else
+        if high > array.get(_h, 0)
+            array.set(_h, 0, high), array.set(_ht, 0, time)
+        if low < array.get(_l, 0)
+            array.set(_l, 0, low), array.set(_lt, 0, time)
+    [_h, _l, _ht, _lt, _t0]
+//@function DAILY context: Month, Quarter and Year trackers in one request (15 arrays).
+f_htf_chart(int nm, int nq, int ny) =>
+    [mh, ml, mht, mlt, mt] = f_ptrack(timeframe.change("M"), nm)
+    [qh, ql, qht, qlt, qt] = f_ptrack(timeframe.change("3M"), nq)
+    [yh, yl, yht, ylt, yt] = f_ptrack(timeframe.change("12M"), ny)
+    [mh, ml, mht, mlt, mt, qh, ql, qht, qlt, qt, yh, yl, yht, ylt, yt]
+//@function Per completed period k (1…n): index of the FIRST later period (k-1 … 0, 0 = to date)
+//  whose high (hi) / low went beyond period k's level — WHEN it was taken; -1 = never taken.
+f_take_at(float[] x, bool hi) =>
+    _n = array.size(x) - 1
+    _r = array.new_int(_n + 1, -1)
+    for k = 1 to _n
+        _v = array.get(x, k)
+        if not na(_v)
+            for j = k - 1 to 0
+                _w = array.get(x, j)
+                if not na(_w) and (hi ? _w > _v : _w < _v)
+                    array.set(_r, k, j)
+                    break
+    _r
+f_pad2(int v) => (v < 10 ? "0" : "") + str.tostring(v)
+//@function Period tag from its open time: "Sep 25", "Q3-25", "2025". +2 days: a period bar of a
+//  futures / CFD session can open on the evening before the 1st.
+f_hl_tag(int kind, int t) =>
+    _tt = t + 172800000
+    _yy = f_pad2(year(_tt) % 100)
+    kind == 0 ? str.substring("JanFebMarAprMayJunJulAugSepOctNovDec", (month(_tt) - 1) * 3, month(_tt) * 3) + " " + _yy : kind == 1 ? "Q" + str.tostring(math.ceil(month(_tt) / 3.0)) + "-" + _yy : str.tostring(year(_tt))
+//@function One level from the take indices (ci chart, ai / bi correlates; -1 = not taken):
+//  [diverging correlates ("" = no SMT), period index of the most recent take among the takers].
+f_hl_div(int ci, bool a_ok, int ai, bool b_ok, int bi) =>
+    ct = ci >= 0
+    da = a_ok and (ai >= 0) != ct
+    db = b_ok and (bi >= 0) != ct
+    int last = ct ? ci : 9999
+    if da and ai >= 0
+        last := math.min(last, ai)
+    if db and bi >= 0
+        last := math.min(last, bi)
+    [da and db ? sn1 + "+" + sn2 : da ? sn1 : db ? sn2 : "", last]
+var line[]  hl_ln = array.new_line(0)
+var label[] hl_lb = array.new_label(0)
+//@function Collect one period type's SMTs. c* = chart daily-tracked arrays (high, low, their days,
+//  first day); a* / b* = correlate 1 / 2 period candles (high, low).
+f_hl_collect(int kind, float[] ch, float[] cl, int[] cht, int[] clt, int[] ct0, float[] ah, float[] al, float[] bh, float[] bl, float[] lv, int[] xa, int[] xb, float[] yb, string[] tags, string[] whos, bool[] his) =>
+    int added = 0
+    if not na(ch) and array.size(ch) > 1
+        ok_a = not skip1 and not na(ah)
+        ok_b = not skip2 and not na(bh)
+        cTH = f_take_at(ch, true)
+        cTL = f_take_at(cl, false)
+        int[] aTH = array.new_int(0)
+        int[] aTL = array.new_int(0)
+        int[] bTH = array.new_int(0)
+        int[] bTL = array.new_int(0)
+        if ok_a
+            aTH := f_take_at(ah, true)
+            aTL := f_take_at(al, false)
+        if ok_b
+            bTH := f_take_at(bh, true)
+            bTL := f_take_at(bl, false)
+        _n = array.size(ch) - 1
+        for k = 1 to _n
+            _t = array.get(ct0, k)
+            if not na(_t)
+                for side = 0 to 1
+                    _up = side == 0
+                    _lv = array.get(_up ? ch : cl, k)
+                    // The correlate level matching the chart's HIGH is its own high — its LOW when
+                    //  inverted (DXY); the mirror for the chart's LOW.
+                    _aok = ok_a and k < array.size(ah) and not na(array.get(_up != inv1 ? ah : al, k))
+                    _bok = ok_b and k < array.size(bh) and not na(array.get(_up != inv2 ? bh : bl, k))
+                    _ai = _aok ? array.get(_up != inv1 ? aTH : aTL, k) : -1
+                    _bi = _bok ? array.get(_up != inv2 ? bTH : bTL, k) : -1
+                    [_who, _last] = f_hl_div(array.get(_up ? cTH : cTL, k), _aok, _ai, _bok, _bi)
+                    // Recent: the take happened in this or the previous period of this type.
+                    if not na(_lv) and _who != "" and (i_hl_show == "All" or _last <= 1)
+                        // Line: chart period extreme → chart extreme of the period where it was taken.
+                        array.push(lv, _lv), array.push(xa, array.get(_up ? cht : clt, k))
+                        array.push(xb, array.get(_up ? cht : clt, _last)), array.push(yb, array.get(_up ? ch : cl, _last))
+                        array.push(tags, f_hl_tag(kind, _t)), array.push(whos, _who), array.push(his, _up)
+                        added += 1
+    added
+if barstate.islast
+    while array.size(hl_ln) > 0
+        line.delete(array.pop(hl_ln))
+    while array.size(hl_lb) > 0
+        label.delete(array.pop(hl_lb))
+    if any_cmp and (i_hy_on or i_hq_on or i_hm_on)
+        // Daily bars the chart request needs: (periods back + 2) periods of the deepest enabled type.
+        _crypto = syminfo.type == "crypto"
+        _dbars = math.max(i_hy_on ? (i_hy_n + 2) * (_crypto ? 366 : 262) : 0, i_hq_on ? (i_hq_n + 2) * (_crypto ? 92 : 66) : 0, i_hm_on ? (i_hm_n + 2) * (_crypto ? 31 : 23) : 0)
+        [cmh, cml, cmht, cmlt, cmt, cqh, cql, cqht, cqlt, cqt, cyh, cyl, cyht, cylt, cyt] = request.security(syminfo.tickerid, "D", f_htf_chart(i_hm_n, i_hq_n, i_hy_n), lookahead = timeframe.in_seconds() > 86400 ? barmerge.lookahead_off : barmerge.lookahead_on, calc_bars_count = _dbars)
+        hlv  = array.new_float(0)
+        hxa  = array.new_int(0)
+        hxb  = array.new_int(0)
+        hyb  = array.new_float(0)
+        htag = array.new_string(0)
+        hwho = array.new_string(0)
+        hhi  = array.new_bool(0)
+        // Year → Quarter → Month, so a merged label reads "2025+Q3-25+Sep 25".
+        if i_hy_on
+            [yah, yal, yat] = request.security(rq1, "12M", f_hl_req(i_hy_n), lookahead = barmerge.lookahead_on, ignore_invalid_symbol = true, calc_bars_count = i_hy_n + 2)
+            [ybh, ybl, ybt] = request.security(rq2, "12M", f_hl_req(i_hy_n), lookahead = barmerge.lookahead_on, ignore_invalid_symbol = true, calc_bars_count = i_hy_n + 2)
+            f_hl_collect(2, cyh, cyl, cyht, cylt, cyt, yah, yal, ybh, ybl, hlv, hxa, hxb, hyb, htag, hwho, hhi)
+        if i_hq_on
+            [qah, qal, qat] = request.security(rq1, "3M", f_hl_req(i_hq_n), lookahead = barmerge.lookahead_on, ignore_invalid_symbol = true, calc_bars_count = i_hq_n + 2)
+            [qbh, qbl, qbt] = request.security(rq2, "3M", f_hl_req(i_hq_n), lookahead = barmerge.lookahead_on, ignore_invalid_symbol = true, calc_bars_count = i_hq_n + 2)
+            f_hl_collect(1, cqh, cql, cqht, cqlt, cqt, qah, qal, qbh, qbl, hlv, hxa, hxb, hyb, htag, hwho, hhi)
+        if i_hm_on
+            [mah, mal, mat] = request.security(rq1, "M", f_hl_req(i_hm_n), lookahead = barmerge.lookahead_on, ignore_invalid_symbol = true, calc_bars_count = i_hm_n + 2)
+            [mbh, mbl, mbt] = request.security(rq2, "M", f_hl_req(i_hm_n), lookahead = barmerge.lookahead_on, ignore_invalid_symbol = true, calc_bars_count = i_hm_n + 2)
+            f_hl_collect(0, cmh, cml, cmht, cmlt, cmt, mah, mal, mbh, mbl, hlv, hxa, hxb, hyb, htag, hwho, hhi)
+        // Same rule as the cycle merge: SMTs whose lines share BOTH endpoints (same level, same
+        //  taking extreme) and the same correlates are one line with one label "a+b SMT who".
+        _hn = array.size(hlv)
+        if _hn > 0
+            for i = 0 to _hn - 1
+                _p = array.get(hlv, i)
+                if not na(_p)
+                    string _tg = array.get(htag, i)
+                    if i < _hn - 1
+                        for j = i + 1 to _hn - 1
+                            _q = array.get(hlv, j)
+                            if not na(_q) and array.get(hhi, j) == array.get(hhi, i) and math.abs(_q - _p) <= syminfo.mintick * 0.5 and array.get(hxb, j) == array.get(hxb, i) and array.get(hwho, j) == array.get(hwho, i)
+                                _tg := _tg + "+" + array.get(htag, j)
+                                array.set(hlv, j, na)
+                    _col = array.get(hhi, i) ? BEAR_COL : BULL_COL
+                    _xa = array.get(hxa, i), _xb = array.get(hxb, i), _yb = array.get(hyb, i)
+                    // Same look as a cycle SMT: solid line, label centred on its midpoint.
+                    array.push(hl_ln, line.new(_xa, _p, _xb, _yb, xloc=xloc.bar_time, color=color.new(_col, 20), width=1))
+                    array.push(hl_lb, label.new(math.round((_xa + _xb) / 2), (_p + _yb) / 2, _tg + " SMT " + array.get(hwho, i), xloc=xloc.bar_time, style=label.style_none, color=color.new(_col, 80), textcolor=_col, size=size.small, textalign=text.align_center))
+
+// ══════════════════════════ INFO NOTE ═════════════════════════════════
+f_row(string sn, string sym, bool inv, float v) => sn + "  " + sym + (inv ? "  (inverted)" : "") + (na(v) ? "  ⚠ no data" : "")
+var table smt_tb = table.new(position.bottom_right, 1, 1)
+if i_smt_info and barstate.islast
+    _r1 = skip1 ? "" : f_row(sn1, sym1, inv1, s1h)
+    _r2 = skip2 ? "" : f_row(sn2, sym2, inv2, s2h)
+    _rows = _r1 == "" ? _r2 : _r2 == "" ? _r1 : _r1 + "\n" + _r2
+    table.cell(smt_tb, 0, 0, _rows == "" ? "SMT: no correlate in use" : "SMT vs\n" + _rows, text_color=color.new(color.gray, 0), text_size=size.small, text_halign=text.align_left, bgcolor=color.new(color.black, 100))
+
+// ══════════════════════════ PARITY EXPORT ═════════════════════════════
+//  Hidden data-window plots for the Python port's parity test (po3bt.parity), written as CSV
+//  columns by "Export chart data". Each packs one bit per cycle (3M = 1, 10M = 2, 30M = 4 …
+//  Y = 1024): "form" = an SMT stands in the current window, "chart" = one is on the chart,
+//  forming or protected. na while "Parity export" is off (no per-bar cost then).
+float px_fb = na, float px_fu = na, float px_cb = na, float px_cu = na
+if i_parity
+    px_fb := 0.0, px_fu := 0.0, px_cb := 0.0, px_cu := 0.0
+    for c in cyc
+        _bit = math.pow(2, c.k)
+        if c.bon
+            px_fb += _bit
+        if c.uon
+            px_fu += _bit
+        if c.bon or not na(c.pbh)
+            px_cb += _bit
+        if c.uon or not na(c.pbl)
+            px_cu += _bit
+plot(px_fb, "PX smt_form_bear",  display=display.data_window, editable=false)
+plot(px_fu, "PX smt_form_bull",  display=display.data_window, editable=false)
+plot(px_cb, "PX smt_chart_bear", display=display.data_window, editable=false)
+plot(px_cu, "PX smt_chart_bull", display=display.data_window, editable=false)
+
+// ══════════════════════════ ALERTS ════════════════════════════════════
+//  SMT is live → an SMT alert can fire intrabar for an SMT that vanishes before the close;
+//  pick "Once Per Bar Close" in the alert dialog for confirmed-only.
+alertcondition(smt_new_bull,  "SMT Bull (new)",          "New bullish SMT on {{ticker}} {{interval}}")
+alertcondition(smt_new_bear,  "SMT Bear (new)",          "New bearish SMT on {{ticker}} {{interval}}")
+// ═══════════════════════════════════════════════════════════════════════

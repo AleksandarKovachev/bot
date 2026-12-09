@@ -25,7 +25,8 @@ SESS = 32, D = 64, W = 128, M = 256, Q = 512, Y = 1024. For example, 66 means 10
 ## Export a chart
 
 1. Compile both indicators in the Pine Editor and add them to one chart: ICT PO3 Streamlined
-   (v28.1 or later) and ICT SMT Cycles (v29.7 or later).
+   (v28.1 or later) and ICT SMT Cycles (v29.7 or later). Copies of both are in
+   [reference/](../reference/README.md).
 2. Open `BINANCE:BTCUSDT`. Use one chart per timeframe: 1m, 3m, 5m, 15m and 1h.
 3. In the settings of EACH indicator, open the "🧪 Parity" group and turn on "Parity export
    (data window)". Leave the other inputs at their defaults, except as listed, because the
