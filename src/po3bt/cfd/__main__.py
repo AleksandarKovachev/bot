@@ -3,8 +3,10 @@
 Loads OANDA 1m candles of one instrument and its correlates (cached under cache_dir), runs the
 config's strategy grid through po3bt.cfd.research and prints the honest numbers first: the
 walk-forward out-of-sample result next to the random-direction baseline, then the locked
-holdout, then the candidates with their multiple-testing adjusted p-values. OANDA_TOKEN holds
-the API token (a free practice account works).
+holdout, then the candidates with their multiple-testing adjusted p-values. With
+"mode": "checklist" it runs the 90-minute Purge -> SMT -> MSS setup (po3bt.cfd.setup) instead
+and prints its funnel, its trades in R and their breakdowns. OANDA_TOKEN holds the API token
+(a free practice account works).
 """
 
 import argparse
@@ -19,6 +21,9 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from po3bt.cfd.data import load_oanda_1m
+from po3bt.cfd.metrics import breakdown
+from po3bt.cfd.metrics import summary as r_summary
+from po3bt.cfd.setup import SetupCfg, SetupResult, build_inputs, find_setups
 from po3bt.cfd.research import ResearchReport, Strategy, research, tf_frames
 from po3bt.cfd.sim import TradeCfg
 from po3bt.data.bars import ALL_TF_SECONDS
@@ -85,11 +90,45 @@ def print_report(report: ResearchReport) -> None:
     print(f"\n{tried} candidates tried; a p below 0.05 means little before Holm / BH.")
 
 
+def print_checklist(result: SetupResult) -> None:
+    print("== 90-minute setup funnel ==")
+    print("  ".join(f"{k}={v}" for k, v in result.funnel.items()))
+    setups = result.setups
+    for (status, reason), n in setups.groupby(["status", "reason"]).size().items():
+        print(f"  {status:9} {reason or '-':12} {n}")
+    filled = setups[setups["status"] == "filled"]
+    print()
+    print(_row("filled setups", r_summary(filled)))
+    for column in ("label", "smt_cycles", "confirm", "entry_kind", "exit_reason"):
+        print(f"\n-- by {column} --")
+        print(breakdown(filled, column).to_string(index=False))
+    print(f"\n{len(filled)} trades; trust the numbers only after about 100.")
+
+
+def run_checklist(cfg: dict, chart, corr, out: Path | None) -> int:
+    inverted = [bool(c.get("inverted", False)) for c in cfg["correlates"]]
+    options = dict(cfg.get("checklist", {}))
+    tf = options.pop("tf", "5m")
+    for key in ("labels", "confirm"):
+        if key in options:
+            options[key] = tuple(options[key])
+    setup_cfg = SetupCfg(cost=float(cfg.get("cost", 0.0)), **options)
+    inputs, gaps = build_inputs(chart, corr, tf, cfg.get("kind", "other"), float(cfg["mintick"]),
+                                float(cfg.get("tolerance_pct", 0.0)), inverted,
+                                setup_cfg.swing_n)  # fmt: skip
+    result = find_setups(inputs, gaps, chart, setup_cfg)
+    print_checklist(result)
+    if out:
+        out.mkdir(parents=True, exist_ok=True)
+        result.setups.to_csv(out / "setups.csv", index=False)
+    return 0
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="python -m po3bt.cfd")
     parser.add_argument("--config", type=Path, required=True)
     parser.add_argument(
-        "--out", type=Path, help="write candidates.csv, oos_trades.csv, report.json"
+        "--out", type=Path, help="write candidates.csv, oos_trades.csv, report.json (setups.csv)"
     )
     args = parser.parse_args(argv)
     cfg = json.loads(args.config.read_text(encoding="utf-8"))
@@ -107,6 +146,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     except FeedError as exc:
         print(f"feed: {exc}", file=sys.stderr)
         return 2
+    if cfg.get("mode", "smt") == "checklist":
+        return run_checklist(cfg, chart, corr, args.out)
     strategies = strategies_of(cfg)
     tfs = sorted({tf for s in strategies for tf in (*s.tfs, *([s.bias_tf] if s.bias_tf else []))},
                  key=ALL_TF_SECONDS.__getitem__)  # fmt: skip

@@ -405,6 +405,22 @@ holdout's too, once revealed) as a background job, and Re-run with real trades t
 the recommendation priced by them. If the edge does not survive its real fills, it was a
 quote artifact.
 
+## CFDs and FX: live alerts, trade research, the indicator ports
+
+The same indicator code also runs on OANDA (CFDs, FX, metals) and Binance data:
+
+- [docs/live.md](docs/live.md): `python -m po3bt.live` polls the feeds, runs PO3 and the SMT
+  engine per instrument and timeframe, and sends new / gone / protected / broken SMTs to
+  Telegram; a systemd unit and a setup script deploy it to a small Linux VM.
+- [docs/cfd.md](docs/cfd.md): `python -m po3bt.cfd` trades the SMT on several timeframes in R
+  (walk-forward, locked holdout, random-direction baseline, Holm / BH), or runs the 90-minute
+  Purge -> SMT -> MSS setup checklist with `"mode": "checklist"`.
+- `po3bt.indicator` ports the rest of the TradingView scripts, each with its Pine line numbers
+  in the docstrings: `htf_levels` (Year / Quarter / Month level SMT), `csd` (CSD and the PO3
+  zones, Goldbach levels), `fvg` (FVG, iFVG, SMR), `liquidity` (projected and engineered
+  liquidity, taken or standing), `opens` (true opens, OH / OL, NWOG / NDOG) and `tmu` (the TMU
+  cycles, sessions, previous day / week / month, PCH / PCL and the higher-timeframe AMD).
+
 ## Where files go
 
 - `PO3BT_CACHE`: the data cache. Default `./data`. The sync CLI also takes `--cache-dir`.

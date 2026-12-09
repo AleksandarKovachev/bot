@@ -4,3 +4,5 @@
 __pycache__/
 .pytest_cache/
 /config/live.json
+/config/cfd*.json
+!/config/cfd*.example.json

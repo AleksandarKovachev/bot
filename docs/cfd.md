@@ -48,3 +48,30 @@ uv run python -m po3bt.cfd --config config/cfd.json --out runs/cfd/gold
 
 The 1m candles are cached per day under `data/oanda/`; the first run of six months downloads
 about 180 days per symbol. Timeframes 30m and 4h are UTC-aligned buckets of the 1m data.
+
+## The 90-minute setup checklist
+
+`"mode": "checklist"` (see `config/cfd.checklist.example.json`) runs the Purge -> SMT -> MSS
+setup of `po3bt.cfd.setup` instead of the SMT grid. On the `tf` bars (5m by default):
+
+1. **Time**: only the TMU 90-minute cycles LO M, LO D, AM M and AM D (`labels`).
+2. **Purge**: the cycle takes the previous cycle's high (a short) or low (a long). The purge
+   bar's close must be in premium for a short, above the PO3 EQ and the 00:00 NY open
+   (`premium`), and the last two completed 90m cycles must have made lower highs and lower
+   lows (`order_flow`). Then the setup is armed.
+3. **SMT**: a new 30M or 90M cycle SMT of the setup's side from the purge on. Required.
+4. **Confirmation** (`confirm`), from the SMT bar on: a CSD of the side, or an MSS (a close
+   through the last swing confirmed before the purge, `swing_n` bars each side). It must come
+   before the cycle ends.
+5. **Entry** (`entry`): a limit at the CE of the newest open FVG of the leg from the purge to
+   the confirmation (waits `entry_window_s`; T1 trading first is a miss), else at market.
+6. **Stop** beyond the purge extreme (+`stop_buffer`); **T1** the previous cycle's opposite
+   extreme; **T2** the nearest untaken session or previous-day level beyond T1. At T1,
+   `t1_share` exits and the stop of the rest moves to the entry.
+7. Every purge is logged in `setups.csv` with its status (filtered / dropped / missed /
+   skipped / filled), the reason and the R. The report prints the funnel and breakdowns by
+   cycle, SMT cycle, confirmation, entry kind and exit.
+
+The checklist has no parameters fitted to the data, so there is no walk-forward: the numbers
+are in-sample counts. Trust them only after about 100 filled setups, and compare instruments
+and periods before changing a rule.

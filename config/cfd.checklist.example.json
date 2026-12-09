@@ -1,0 +1,26 @@
+{
+  "mode": "checklist",
+  "symbol": "XAU_USD",
+  "kind": "metal",
+  "mintick": 0.001,
+  "correlates": [{"symbol": "XAG_USD"}],
+  "start": "2026-06-01",
+  "end": "2026-12-01",
+  "oanda_env": "practice",
+  "cache_dir": "data",
+  "cost": 0.35,
+  "checklist": {
+    "tf": "5m",
+    "labels": ["LO M", "LO D", "AM M", "AM D"],
+    "premium": true,
+    "order_flow": true,
+    "confirm": ["csd", "mss"],
+    "entry": "ce",
+    "swing_n": 2,
+    "stop_buffer": 0.0,
+    "t1_share": 0.5,
+    "entry_window_s": 5400,
+    "max_hold_s": 14400,
+    "max_cost_r": 0.25
+  }
+}

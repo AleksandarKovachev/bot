@@ -65,3 +65,23 @@ def test_main_reports_a_feed_error(tmp_path, monkeypatch, capsys):
     code = cli.main(["--config", str(path)])
 
     assert code == 2 and "feed: OANDA 401" in capsys.readouterr().err
+
+
+def test_checklist_mode_prints_the_funnel_and_writes_the_setups(
+    tmp_path, monkeypatch, capsys, market_1m
+):
+    chart, corr = market_1m
+    by_symbol = {"XAU_USD": chart, "XAG_USD": corr}
+    monkeypatch.setenv("OANDA_TOKEN", "t")
+    monkeypatch.setattr(cli, "load_oanda_1m", lambda feed, symbol, *rest: by_symbol[symbol])
+    loose = {"tf": "5m", "premium": False, "order_flow": False, "confirm": ["csd", "mss"]}
+    path = tmp_path / "cfd.json"
+    path.write_text(json.dumps(config(mode="checklist", checklist=loose)), encoding="utf-8")
+    out = tmp_path / "out"
+
+    code = cli.main(["--config", str(path), "--out", str(out)])
+
+    assert code == 0
+    printed = capsys.readouterr().out
+    assert "90-minute setup funnel" in printed and "-- by label --" in printed
+    assert (out / "setups.csv").is_file()
