@@ -1,6 +1,9 @@
 import pandas as pd
 
 TF_SECONDS = {"1m": 60, "3m": 180, "5m": 300, "15m": 900, "1h": 3600}
+# Every timeframe resample and the multi-timeframe combine accept. TF_SECONDS stays the Polymarket
+# set (its markets and the search space); the CFD research also reads 30m and 4h (UTC buckets).
+ALL_TF_SECONDS = {**TF_SECONDS, "30m": 1800, "4h": 14400}
 
 BAR_COLUMNS = ["ts", "close_ts", "open", "high", "low", "close", "volume", "n_minutes"]
 
@@ -13,9 +16,9 @@ def resample(df_1m: pd.DataFrame, tf: str) -> pd.DataFrame:
     only if at least one minute falls in its bucket (n_minutes says how many), so gaps in
     the input stay gaps and nothing is forward-filled.
     """
-    if tf not in TF_SECONDS:
-        raise ValueError(f"unsupported timeframe {tf!r}, expected one of {list(TF_SECONDS)}")
-    tf_secs = TF_SECONDS[tf]
+    if tf not in ALL_TF_SECONDS:
+        raise ValueError(f"unsupported timeframe {tf!r}, expected one of {list(ALL_TF_SECONDS)}")
+    tf_secs = ALL_TF_SECONDS[tf]
 
     bars = (
         df_1m.assign(bar_ts=df_1m["ts"] // tf_secs * tf_secs)

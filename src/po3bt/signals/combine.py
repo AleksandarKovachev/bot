@@ -5,7 +5,7 @@ from collections.abc import Mapping
 import numpy as np
 import pandas as pd
 
-from po3bt.data.bars import TF_SECONDS
+from po3bt.data.bars import ALL_TF_SECONDS
 
 RULES = frozenset({"any", "all", "atleast"})
 # The dir a timeframe has on a bar that fired both ways (its frame's reason "conflict"). It
@@ -131,9 +131,9 @@ def _check_rule(rule: str, n: int) -> None:
 
 
 def _tf_secs(tf: str) -> int:
-    tf_secs = TF_SECONDS.get(tf)
+    tf_secs = ALL_TF_SECONDS.get(tf)
     if tf_secs is None:
-        raise ValueError(f"unsupported timeframe {tf!r}, expected one of {list(TF_SECONDS)}")
+        raise ValueError(f"unsupported timeframe {tf!r}, expected one of {list(ALL_TF_SECONDS)}")
     return tf_secs
 
 

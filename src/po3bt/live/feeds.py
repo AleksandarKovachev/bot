@@ -106,7 +106,10 @@ class OandaFeed:
         if to_ts is not None:
             params["to"] = str(to_ts)
         url = f"{self._base}/v3/instruments/{symbol}/candles"
-        data = _get_json(self._session, url, params, self._headers, self._sleep)
+        return self._parse(url, _get_json(self._session, url, params, self._headers, self._sleep))
+
+    @staticmethod
+    def _parse(url: str, data) -> list[Candle]:
         out = []
         try:
             for row in data.get("candles", []):
@@ -125,6 +128,27 @@ class OandaFeed:
                 )
         except (AttributeError, KeyError, TypeError, ValueError):
             raise FeedError(f"{url} returned an unexpected candle payload") from None
+        return out
+
+    def between(self, symbol: str, tf_secs: int, start_ts: int, end_ts: int) -> list[Candle]:
+        """The candles opening in [start_ts, end_ts), paged forwards MAX_COUNT at a time."""
+        url = f"{self._base}/v3/instruments/{symbol}/candles"
+        out: list[Candle] = []
+        cursor = start_ts
+        while cursor < end_ts:
+            params = {
+                "granularity": self._granularity(tf_secs),
+                "price": "M",
+                "from": str(cursor),
+                "count": self.MAX_COUNT,
+            }
+            data = _get_json(self._session, url, params, self._headers, self._sleep)
+            page = self._parse(url, data)
+            page = [c for c in page if cursor <= c.ts < end_ts]
+            if not page:
+                break
+            out.extend(page)
+            cursor = page[-1].ts + tf_secs
         return out
 
     def history(self, symbol: str, tf_secs: int, bars: int) -> list[Candle]:

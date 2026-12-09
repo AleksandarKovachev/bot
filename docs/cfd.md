@@ -1,0 +1,50 @@
+# CFD research: SMT trades scored honestly
+
+`python -m po3bt.cfd` tests SMT strategies on one CFD (gold, silver, an index, an FX pair) as
+real trades: entry, stop, target, exit, in R multiples (1R = the distance from entry to stop).
+It uses the same protocol as the Polymarket backtests, so a good-looking result has to survive
+out-of-sample data, a locked holdout, a baseline and the number of strategies tried.
+
+## What a strategy is
+
+- **Signal timeframes** (`tf_sets`): the SMT is read on each of them, e.g. 1m + 5m, the way you
+  read several charts at once. `rules`: `any` one fires, or `all` agree; a conflict (one bullish,
+  one bearish) is no trade.
+- **Bias timeframe** (`bias_tfs`, optional): trade only in the direction of an SMT standing on a
+  higher timeframe's chart (top-down), e.g. 5m signals only with a 1h SMT of the same side.
+- **State** (`states`): `new` (the bar the SMT appears), `forming`, `carried` or `on_chart`.
+- **Trade**: enter at the open of the next 1m candle; the stop sits beyond the SMT extreme (the
+  high of a bearish SMT) plus `stop_buffer`; the target is `target_r` x risk (`rr`), the dealing
+  range's EQ (`eq`) or its far edge (`dr`); exit after `max_hold_hours` at the latest. A 1m
+  candle that reaches both the stop and the target counts as a loss. `cost` is the round-trip
+  spread plus commission, in price units (e.g. 0.35 for gold at a 35-cent spread).
+  A stop so tight that the cost is over `max_cost_r` (default 0.25) of the risk is skipped, and
+  so is one closer than `min_risk`: such a trade cannot be taken, and its R would swamp the mean.
+
+The grid is every combination; the report says how many were tried.
+
+## How to read the report
+
+1. **walk-forward out-of-sample**: each week (or month, for long spans) is traded by the strategy
+   that scored best on everything before it. This is the number to believe.
+2. **random-direction baseline**: the same entries and stop distances with a coin-flip direction.
+   If the strategy does not beat it clearly, the "edge" is timing or volatility, not the SMT.
+3. **locked holdout**: the last `holdout_weeks` are never looked at while choosing; the final
+   pick is scored there once. Re-running after you looked at the holdout makes it useless.
+4. **candidates**: each strategy's training-span numbers, with `p_value` (one-sided t-test of
+   mean R > 0) and its Holm and Benjamini-Hochberg adjustments for the number tried. A raw
+   p = 0.03 out of 90 strategies is expected by chance.
+
+`p_boot` resamples whole days of trades (same-day trades are not independent). Breakdowns by
+timeframe, session, hour and weekday come from `po3bt.cfd.metrics.breakdown` on the saved trades.
+
+## Run it
+
+```
+export OANDA_TOKEN=...   # a free OANDA practice token
+cp config/cfd.example.json config/cfd.json
+uv run python -m po3bt.cfd --config config/cfd.json --out runs/cfd/gold
+```
+
+The 1m candles are cached per day under `data/oanda/`; the first run of six months downloads
+about 180 days per symbol. Timeframes 30m and 4h are UTC-aligned buckets of the 1m data.

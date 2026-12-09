@@ -72,6 +72,34 @@ def test_oanda_history_pages_backwards_without_repeating_a_bar():
     assert session.calls[1]["params"]["to"] == str(1800000000 + 180)
 
 
+def test_oanda_between_pages_forwards_and_cuts_at_the_end():
+    start = 1800000000
+    pages = [
+        [oanda_candle(start + 60 * m, 100.0 + m) for m in range(0, 3)],
+        [oanda_candle(start + 60 * m, 100.0 + m) for m in range(3, 6)],  # 5 is past the end
+    ]
+    session = FakeSession(*(FakeResponse(payload={"candles": page}) for page in pages))
+    feed = OandaFeed("t", session=session, sleep=lambda s: None)
+    feed.MAX_COUNT = 3
+
+    candles = feed.between("XAU_USD", 60, start, start + 300)
+
+    assert [c.ts for c in candles] == [start + 60 * m for m in range(5)]
+    assert [call["params"]["from"] for call in session.calls] == [str(start), str(start + 180)]
+    assert session.calls[0]["params"]["count"] == 3
+
+
+def test_oanda_between_stops_when_a_page_has_nothing_in_range():
+    start = 1800000000
+    later = {"candles": [oanda_candle(start + 3600, 100.0)]}
+    session = FakeSession(FakeResponse(payload=later))
+    feed = OandaFeed("t", session=session, sleep=lambda s: None)
+
+    candles = feed.between("XAU_USD", 60, start, start + 600)
+
+    assert candles == [] and len(session.calls) == 1
+
+
 def test_oanda_retries_throttling_then_raises_without_the_token():
     sleeps = []
     session = FakeSession(FakeResponse(429), FakeResponse(503), FakeResponse(401, text="bad token"))
