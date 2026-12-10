@@ -117,8 +117,15 @@
 //     or the previous Day / Week, that neither side has taken, where ONE side came within the
 //     distance in the current period / window and the other did not — it becomes an SMT if the
 //     near side takes it and the other stays away. 0 = off.
+//
+// v29.9 — no doubled labels (user report: "Q3-26 SMT DJ" over "Q SMT DJ" on 1D NAS100):
+//   • An HTF level SMT on the SAME line as a cycle SMT (same side, same level, same end — e.g.
+//     the Month cycle against October and the "Oct 26" level, or the Quarter cycle and the
+//     previous quarter's level) is one SMT: no second line, and the cycle's label gets the
+//     tag in front, "Oct 26+M SMT DJ" (like merged labels). Carried (protected) cycle SMTs
+//     count too.
 // ═══════════════════════════════════════════════════════════════════════
-indicator("ICT SMT Cycles v29.8", overlay=true,
+indicator("ICT SMT Cycles v29.9", overlay=true,
      max_lines_count=500, max_labels_count=500, calc_bars_count=2000)
 
 // ══════════════════════════ INPUTS ════════════════════════════════════
@@ -906,8 +913,25 @@ if barstate.islast
                     // Same look as a cycle SMT: solid line, label centred on its midpoint; an
                     //  almost-SMT is dotted with "SMT?".
                     _dot = array.get(hdot, i)
-                    array.push(hl_ln, line.new(_xa, _p, _xb, _yb, xloc=xloc.bar_time, color=color.new(_col, 20), width=1, style=_dot ? line.style_dotted : line.style_solid))
-                    array.push(hl_lb, label.new(math.round((_xa + _xb) / 2), (_p + _yb) / 2, _tg + (_dot ? " SMT? " : " SMT ") + array.get(hwho, i), xloc=xloc.bar_time, style=label.style_none, color=color.new(_col, 80), textcolor=_col, size=size.small, textalign=text.align_center))
+                    // v29.9: the same line as a cycle SMT (side, level and end price) is one SMT —
+                    //  the cycle's visible label gets the tag in front, no second line or label.
+                    bool _same = false
+                    if not _dot
+                        _hs = array.get(hhi, i)
+                        for c in cyc
+                            line  _cl = _hs ? c.bln : c.uln
+                            label _cb = _hs ? c.blb : c.ulb
+                            if not na(_cl) and not na(_cb)
+                                if math.abs(line.get_y1(_cl) - _p) <= syminfo.mintick * 0.5 and math.abs(line.get_y2(_cl) - _yb) <= syminfo.mintick * 0.5
+                                    _ct = label.get_text(_cb)
+                                    if _ct != ""
+                                        if not str.startswith(_ct, _tg + "+")
+                                            label.set_text(_cb, _tg + "+" + _ct)
+                                        _same := true
+                                        break
+                    if not _same
+                        array.push(hl_ln, line.new(_xa, _p, _xb, _yb, xloc=xloc.bar_time, color=color.new(_col, 20), width=1, style=_dot ? line.style_dotted : line.style_solid))
+                        array.push(hl_lb, label.new(math.round((_xa + _xb) / 2), (_p + _yb) / 2, _tg + (_dot ? " SMT? " : " SMT ") + array.get(hwho, i), xloc=xloc.bar_time, style=label.style_none, color=color.new(_col, 80), textcolor=_col, size=size.small, textalign=text.align_center))
 
 // ── Almost SMT on the Day / Week cycles (v29.8): the previous window's high / low that neither
 //  side has gone beyond in the current window, where exactly one of chart / correlate came
