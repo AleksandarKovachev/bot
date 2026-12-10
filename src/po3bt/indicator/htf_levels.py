@@ -8,8 +8,13 @@ opposite side. The oldest period in the data began before it, so it is partial a
 
 Periods follow the instrument's daily bars: UTC days for crypto, and for CFDs / FX the trading
 day that opens at 17:00 New York (it belongs to the next calendar date). "recent" keeps only the
-SMTs whose most recent take happened in the current or the previous period of the type, like the
-indicator's default "Show: Recent".
+SMTs taken in the current or the previous period of the type (the latest take when several sides
+took it), like the indicator's default "Show: Recent". A level is taken once, by the FIRST later period beyond it,
+so a level gold swept long ago stays an old SMT however often price trades there again.
+
+near_levels gives the almost-SMTs of v29.8 (dotted "SMT?"): a level nobody has taken, where
+exactly one of the chart and a correlate came within near_pct % of its own level in the current
+(to-date) period. It becomes an SMT if the near side takes it and the other stays away.
 """
 
 import math
@@ -35,6 +40,19 @@ class PeriodHL:
     low: float
     high_ts: int
     low_ts: int
+
+
+@dataclass(frozen=True)
+class NearLevel:
+    period: str
+    tag: str
+    side: str  # high | low
+    level: float
+    level_ts: int
+    who: tuple[str, ...]  # the correlates with exactly one side near
+    chart_near: tuple[bool, ...]  # per correlate in who: the chart (True) or it is the near side
+    end_ts: int  # the chart's extreme in the current period: the dotted line's end
+    end_price: float
 
 
 @dataclass(frozen=True)
@@ -105,6 +123,38 @@ def _take_at(values: Sequence[float], up: bool) -> list[int]:
     return out
 
 
+def _tables(chart, correlates, asof_ts, period, n_back, crypto, inverted):
+    # The chart's periods newest first, the oldest (partial) key and, per side (up first), the
+    # chart's takes and each correlate's levels on the chart's periods (NaN = no data) and takes.
+    seen = periods(chart, period, crypto, asof_ts)
+    chart_p = seen[::-1][: n_back + 1]
+    if len(chart_p) < 2:
+        return chart_p, None, []
+    inv = [bool(x) for x in inverted] + [False] * (len(correlates) - len(inverted))
+    corr_by_key = [
+        {p.key: p for p in periods(frame, period, crypto, asof_ts)} for frame in correlates
+    ]
+    sides = []
+    for up in (True, False):
+        chart_take = _take_at([p.high if up else p.low for p in chart_p], up)
+        corr = []
+        for by_key, inverted_k in zip(corr_by_key, inv):
+            own_up = up != inverted_k
+            values = [math.nan if (c := by_key.get(p.key)) is None else c.high if own_up else c.low
+                      for p in chart_p]  # fmt: skip
+            corr.append((values, _take_at(values, own_up), own_up))
+        sides.append((up, chart_take, corr))
+    return chart_p, seen[0].key, sides
+
+
+def _gap(values: Sequence[float], k: int, up: bool) -> float:
+    # The fraction of level values[k] still between it and the current period's values[0].
+    level, now = values[k], values[0]
+    if math.isnan(level) or math.isnan(now) or level == 0:
+        return math.nan
+    return (level - now) / level if up else (now - level) / level
+
+
 def level_smts(
     chart: pd.DataFrame,
     correlates: Sequence[pd.DataFrame],
@@ -122,31 +172,18 @@ def level_smts(
     exact bar instead of the day. correlates: bars of any timeframe up to a day, in the order of
     shorts. A correlate without data for a period is left out of that period's SMT.
     """
-    seen = periods(chart, period, crypto, asof_ts)
-    chart_p = seen[::-1][: n_back + 1]  # newest first
-    if len(chart_p) < 2:
-        return []
-    oldest_seen = seen[0].key  # partial: it began before the data
-    inv = [bool(x) for x in inverted] + [False] * (len(correlates) - len(inverted))
-    corr_by_key = [
-        {p.key: p for p in periods(frame, period, crypto, asof_ts)} for frame in correlates
-    ]
+    chart_p, oldest_seen, sides = _tables(
+        chart, correlates, asof_ts, period, n_back, crypto, inverted
+    )
     out = []
-    for up in (True, False):
-        chart_take = _take_at([p.high if up else p.low for p in chart_p], up)
-        corr = []  # per correlate: its level per chart period (NaN = no data) and their takes
-        for by_key, inverted_k in zip(corr_by_key, inv):
-            own_up = up != inverted_k
-            values = [math.nan if (c := by_key.get(p.key)) is None else c.high if own_up else c.low
-                      for p in chart_p]  # fmt: skip
-            corr.append((values, _take_at(values, own_up)))
+    for up, chart_take, corr in sides:
         for k in range(1, len(chart_p)):
-            if chart_p[k].key == oldest_seen:
+            if chart_p[k].key == oldest_seen:  # partial: it began before the data
                 continue
             took = chart_take[k] >= 0
             last = chart_take[k] if took else math.inf
             who = []
-            for short, (values, takes) in zip(shorts, corr):
+            for short, (values, takes, _) in zip(shorts, corr):
                 if not math.isnan(values[k]) and (takes[k] >= 0) != took:
                     who.append(short)
                     if takes[k] >= 0:
@@ -159,6 +196,55 @@ def level_smts(
                 period, period_tag(p.key, period), "high" if up else "low",
                 p.high if up else p.low, p.high_ts if up else p.low_ts, took, tuple(who),
                 end.high_ts if up else end.low_ts, end.high if up else end.low,
+            ))  # fmt: skip
+    return out
+
+
+def near_levels(
+    chart: pd.DataFrame,
+    correlates: Sequence[pd.DataFrame],
+    shorts: Sequence[str],
+    asof_ts: int,
+    period: str,
+    n_back: int,
+    near_pct: float,
+    crypto: bool = False,
+    inverted: Sequence[bool] = (),
+) -> list[NearLevel]:
+    """The almost-SMTs of one period type as of asof_ts (see the module notes); none when
+    near_pct is 0. Like Pine, a level with an SMT, or one the chart took, is never near."""
+    if near_pct < 0:
+        raise ValueError(f"near_pct must be >= 0, got {near_pct}")
+    if near_pct == 0:
+        return []
+    chart_p, oldest_seen, sides = _tables(
+        chart, correlates, asof_ts, period, n_back, crypto, inverted
+    )
+    limit = near_pct / 100
+    out = []
+    for up, chart_take, corr in sides:
+        chart_values = [p.high if up else p.low for p in chart_p]
+        for k in range(1, len(chart_p)):
+            listed = [(short, values, own_up) for short, (values, takes, own_up)
+                      in zip(shorts, corr) if not math.isnan(values[k])]  # fmt: skip
+            taken = [takes[k] >= 0 for values, takes, _ in corr if not math.isnan(values[k])]
+            if chart_p[k].key == oldest_seen or chart_take[k] >= 0 or any(taken):
+                continue
+            chart_gap = _gap(chart_values, k, up)
+            who, chart_near = [], []
+            for short, values, own_up in listed:
+                gap = _gap(values, k, own_up)
+                if not math.isnan(chart_gap) and not math.isnan(gap):
+                    if (chart_gap <= limit) != (gap <= limit):
+                        who.append(short)
+                        chart_near.append(chart_gap <= limit)
+            if not who:
+                continue
+            p, now = chart_p[k], chart_p[0]
+            out.append(NearLevel(
+                period, period_tag(p.key, period), "high" if up else "low",
+                p.high if up else p.low, p.high_ts if up else p.low_ts, tuple(who),
+                tuple(chart_near), now.high_ts if up else now.low_ts, now.high if up else now.low,
             ))  # fmt: skip
     return out
 

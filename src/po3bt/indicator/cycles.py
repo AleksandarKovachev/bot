@@ -1,10 +1,17 @@
-"""NY cycle clock and cycle ids: a port of the SMT setup of the ICT SMT Cycles indicator (v29.6).
+"""NY cycle clock and cycle ids: a port of the SMT setup of the ICT SMT Cycles indicator (v29.8).
 
 Every id is computed from the bar's OPEN time in America/New_York, so the clock follows DST. An id
 only has to change exactly at its cycle's boundary, because the engine compares it with the
-previous bar's. sess_day is an absolute day number, so the 3M ... D ids carry no year term (v27.11
-added the calendar year, which split every intraday window and the Day window at 00:00 NY on
-Jan 1); the Week id uses the ISO week-year, so a week that starts in December keeps its id on Jan 1.
+previous bar's. sess_day is the bar's trading day as an absolute day number, so the 3M ... D ids
+carry no year term (v27.11 added the calendar year, which split every intraday window and the Day
+window at 00:00 NY on Jan 1). The Week, Month, Quarter and Year ids are those of the trading day,
+not of the open's calendar date (v29.8), and the Week uses the ISO week-year, so a week that
+starts in December keeps its id on Jan 1.
+
+The trading day: crypto rolls at 19:00 NY (Asia opens the next day). Other markets (crypto=False)
+follow OANDA's day, which opens at 17:00 NY, so the Monday session that opens on Sunday is
+Monday's; a weekend trading day joins the Monday. Pine reads time_tradingday for them, the
+chart's own daily candles, which is OANDA's 17:00 NY day on OANDA symbols.
 """
 
 import math
@@ -40,6 +47,7 @@ CYCLE_SPAN_S: dict[str, int] = {
 
 _EPOCH_ORDINAL = date(1970, 1, 1).toordinal()
 _SESSION_ROLL_MINS = 1140  # 19:00 NY
+_CFD_DAY_SHIFT_S = 7 * 3600  # 17:00 NY + 7 h = 00:00 of the trading day's date
 
 
 def runs_on(cycle: str, tf_secs: int) -> bool:
@@ -54,17 +62,32 @@ def mfo_of(ts: int) -> int:
     return ny_mins - _SESSION_ROLL_MINS if ny_mins >= _SESSION_ROLL_MINS else ny_mins + 300
 
 
-def cycle_ids(ts: int) -> tuple[int, ...]:
+def _weekend_to_monday(day: int) -> int:
+    # Pine (v29.8): a non-crypto trading day on a Sunday / Saturday joins the next Monday.
+    weekday = (day + 4) % 7  # 0 = Sunday; 1970-01-01 was a Thursday
+    return day + 1 if weekday == 0 else day + 2 if weekday == 6 else day
+
+
+def trading_day(ts: int, crypto: bool = True) -> int:
+    """Days from 1970-01-01 to the trading day of the bar opening at ts (see the module notes)."""
+    if crypto:
+        local = datetime.fromtimestamp(ts, tz=NY)
+        day_key = local.date().toordinal() - _EPOCH_ORDINAL
+        return day_key + 1 if local.hour * 60 + local.minute >= _SESSION_ROLL_MINS else day_key
+    shifted = datetime.fromtimestamp(ts + _CFD_DAY_SHIFT_S, tz=NY)
+    return _weekend_to_monday(shifted.date().toordinal() - _EPOCH_ORDINAL)
+
+
+def cycle_ids(ts: int, crypto: bool = True) -> tuple[int, ...]:
     local = datetime.fromtimestamp(ts, tz=NY)
-    yr = local.year
-    mo = local.month
-    iso = local.isocalendar()
     ny_mins = local.hour * 60 + local.minute
     # Minutes from 19:00 NY.
     mfo = ny_mins - _SESSION_ROLL_MINS if ny_mins >= _SESSION_ROLL_MINS else ny_mins + 300
-    # Days from 1970-01-01 to the NY calendar date; equals Pine's floor(timestamp(NY, ...) / 86400000).
-    day_key = local.date().toordinal() - _EPOCH_ORDINAL
-    sess_day = day_key + 1 if ny_mins >= _SESSION_ROLL_MINS else day_key
+    sess_day = trading_day(ts, crypto)
+    day = date.fromordinal(sess_day + _EPOCH_ORDINAL)
+    yr = day.year
+    mo = day.month
+    iso = day.isocalendar()
     am_pm = 0 if 720 <= mfo < 990 else 1 if 990 <= mfo < 1260 else -1
     sess = 0 if mfo < 450 else 1 if mfo < 720 else 2 if mfo < 1260 else -1
     # The slot multipliers stay above the slot count per day: 480, 144, 48, 16, 3, 4.
@@ -83,21 +106,30 @@ def cycle_ids(ts: int) -> tuple[int, ...]:
     )
 
 
-def cycle_id_matrix(ts: np.ndarray) -> np.ndarray:
-    # Vectorised cycle_ids: row i equals cycle_ids(ts[i]).
-    seconds = np.asarray(ts, dtype=np.int64)
+def _wall_secs(seconds: np.ndarray) -> np.ndarray:
     local = pd.to_datetime(seconds, unit="s", utc=True).tz_convert(NY)
-    wall_secs = local.tz_localize(None).values.astype("datetime64[s]").astype(np.int64)
-    day_key = wall_secs // 86400
+    return local.tz_localize(None).values.astype("datetime64[s]").astype(np.int64)
+
+
+def cycle_id_matrix(ts: np.ndarray, crypto: bool = True) -> np.ndarray:
+    # Vectorised cycle_ids: row i equals cycle_ids(ts[i], crypto).
+    seconds = np.asarray(ts, dtype=np.int64)
+    wall_secs = _wall_secs(seconds)
     ny_mins = wall_secs % 86400 // 60
-    yr = local.year.to_numpy(dtype=np.int64)
-    mo = local.month.to_numpy(dtype=np.int64)
-    iso = local.isocalendar()
-    wk = iso["week"].to_numpy(dtype=np.int64)
-    wk_yr = iso["year"].to_numpy(dtype=np.int64)
     after_roll = ny_mins >= _SESSION_ROLL_MINS
     mfo = np.where(after_roll, ny_mins - _SESSION_ROLL_MINS, ny_mins + 300)
-    sess_day = np.where(after_roll, day_key + 1, day_key)
+    if crypto:
+        sess_day = np.where(after_roll, wall_secs // 86400 + 1, wall_secs // 86400)
+    else:
+        day = _wall_secs(seconds + _CFD_DAY_SHIFT_S) // 86400
+        weekday = (day + 4) % 7
+        sess_day = day + np.where(weekday == 0, 1, np.where(weekday == 6, 2, 0))
+    days = pd.DatetimeIndex(sess_day.astype("datetime64[D]"))
+    yr = days.year.to_numpy(dtype=np.int64)
+    mo = days.month.to_numpy(dtype=np.int64)
+    iso = days.isocalendar()
+    wk = iso["week"].to_numpy(dtype=np.int64)
+    wk_yr = iso["year"].to_numpy(dtype=np.int64)
     am_pm = np.where((mfo >= 720) & (mfo < 990), 0, np.where((mfo >= 990) & (mfo < 1260), 1, -1))
     sess = np.where(mfo < 450, 0, np.where(mfo < 720, 1, np.where(mfo < 1260, 2, -1)))
     ids = np.empty((len(seconds), NC), dtype=np.int64)

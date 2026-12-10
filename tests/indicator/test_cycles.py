@@ -1,4 +1,4 @@
-from datetime import date, datetime
+from datetime import date, datetime, timezone
 
 import numpy as np
 import pytest
@@ -13,6 +13,7 @@ from po3bt.indicator.cycles import (
     cycle_ids,
     mfo_of,
     runs_on,
+    trading_day,
 )
 from po3bt.timeutil import NY
 
@@ -160,15 +161,57 @@ def test_clock_follows_dst(month, day, utc_hour):
     assert window_parts(ts) == (0, 0, 0, 0, -1, 0)
 
 
-def test_week_id_rolls_at_monday_00_ny():
-    sunday_evening_roll = cycle_ids(ny_ts(2026, 10, 25, 19, 0))[7]
-    sunday_late = cycle_ids(ny_ts(2026, 10, 25, 23, 59))[7]
-    monday_open = cycle_ids(ny_ts(2026, 10, 26, 0, 0))[7]
-    monday_late = cycle_ids(ny_ts(2026, 10, 26, 23, 59))[7]
+W, D, M, Q, Y = (CYCLES.index(name) for name in ("W", "D", "M", "Q", "Y"))
 
-    assert sunday_late == sunday_evening_roll
-    assert monday_open - sunday_late == 1
-    assert monday_late == monday_open
+
+def test_a_crypto_week_rolls_with_the_session_day_at_19_ny_on_sunday():
+    sunday_before = cycle_ids(ny_ts(2026, 10, 25, 18, 59))
+    sunday_roll = cycle_ids(ny_ts(2026, 10, 25, 19, 0))
+    monday = cycle_ids(ny_ts(2026, 10, 26, 12, 0))
+
+    assert sunday_roll[W] - sunday_before[W] == 1
+    assert sunday_roll[W] == monday[W] and sunday_roll[D] == monday[D]
+
+
+def test_an_oanda_monday_daily_bar_that_opens_on_sunday_is_in_mondays_week():
+    # The user's chart: OANDA daily bars open at 17:00 NY the evening before their date.
+    friday = cycle_ids(ny_ts(2026, 12, 3, 17, 0), crypto=False)
+    monday = cycle_ids(ny_ts(2026, 12, 6, 17, 0), crypto=False)
+    wednesday = cycle_ids(ny_ts(2026, 12, 8, 17, 0), crypto=False)
+
+    assert monday[W] - friday[W] == 1
+    assert monday[W] == wednesday[W]
+    assert trading_day(ny_ts(2026, 12, 6, 17, 0), crypto=False) == (
+        date(2026, 12, 7) - date(1970, 1, 1)).days  # fmt: skip
+
+
+def test_the_cfd_sunday_open_is_part_of_mondays_day_not_a_day_of_its_own():
+    sunday_open = cycle_ids(ny_ts(2026, 12, 6, 17, 0), crypto=False)
+    sunday_18 = cycle_ids(ny_ts(2026, 12, 6, 18, 0), crypto=False)
+    monday_10 = cycle_ids(ny_ts(2026, 12, 7, 10, 0), crypto=False)
+    friday_16 = cycle_ids(ny_ts(2026, 12, 4, 16, 0), crypto=False)
+
+    assert sunday_open[D] == sunday_18[D] == monday_10[D]
+    assert monday_10[D] - friday_16[D] == 3  # the previous Day window is Friday's
+    assert sunday_open[W] == monday_10[W] != friday_16[W]
+
+
+def test_the_first_daily_bar_of_a_month_quarter_and_year_belongs_to_it():
+    december_1 = cycle_ids(ny_ts(2026, 11, 30, 17, 0), crypto=False)
+    january_1 = cycle_ids(ny_ts(2026, 12, 31, 17, 0), crypto=False)
+    binance_jan_1 = cycle_ids(int(datetime(2027, 1, 1, tzinfo=timezone.utc).timestamp()))
+
+    assert (december_1[M], december_1[Q]) == (12 + 2026 * 20, 4 + 2026 * 10)
+    assert (january_1[M], january_1[Q], january_1[Y]) == (1 + 2027 * 20, 1 + 2027 * 10, 2027)
+    assert binance_jan_1[Y] == 2027  # 00:00 UTC, 19:00 NY on Dec 31: the session of Jan 1
+
+
+def test_a_cfd_trading_day_on_a_weekend_joins_the_monday():
+    saturday = trading_day(ny_ts(2026, 12, 5, 10, 0), crypto=False)
+    friday_evening = trading_day(ny_ts(2026, 12, 4, 18, 0), crypto=False)
+
+    monday = (date(2026, 12, 7) - date(1970, 1, 1)).days
+    assert saturday == friday_evening == monday
 
 
 def test_month_quarter_and_year_ids():
@@ -215,21 +258,23 @@ def test_runs_on_rejects_unknown_cycle():
         runs_on("2M", 60)
 
 
-def test_cycle_id_matrix_matches_cycle_ids():
+@pytest.mark.parametrize("crypto", [True, False])
+def test_cycle_id_matrix_matches_cycle_ids(crypto):
     rng = np.random.default_rng(7)
     first = ny_ts(2026, 1, 1) // 60
     last = ny_ts(2027, 1, 1) // 60
     ts = rng.integers(first, last, 500) * 60
 
-    matrix = cycle_id_matrix(ts)
+    matrix = cycle_id_matrix(ts, crypto)
 
     assert matrix.shape == (500, NC)
     assert matrix.dtype == np.int64
     for i, value in enumerate(ts.tolist()):
-        assert tuple(matrix[i].tolist()) == cycle_ids(value)
+        assert tuple(matrix[i].tolist()) == cycle_ids(value, crypto)
 
 
-def test_cycle_id_matrix_matches_cycle_ids_at_calendar_edges():
+@pytest.mark.parametrize("crypto", [True, False])
+def test_cycle_id_matrix_matches_cycle_ids_at_calendar_edges(crypto):
     edges = [
         ny_ts(2026, 3, 8, 1, 59),
         ny_ts(2026, 3, 8, 3, 0),
@@ -245,12 +290,16 @@ def test_cycle_id_matrix_matches_cycle_ids_at_calendar_edges():
         ny_ts(2027, 1, 4, 0, 0),
         ny_ts(2026, 2, 28, 19, 0),
         ny_ts(2026, 3, 1, 0, 0),
+        ny_ts(2026, 12, 6, 16, 59),
+        ny_ts(2026, 12, 6, 17, 0),
+        ny_ts(2026, 12, 31, 17, 0),
+        ny_ts(2026, 12, 5, 10, 0),
     ]
 
-    matrix = cycle_id_matrix(np.array(edges, dtype=np.int64))
+    matrix = cycle_id_matrix(np.array(edges, dtype=np.int64), crypto)
 
     for i, value in enumerate(edges):
-        assert tuple(matrix[i].tolist()) == cycle_ids(value)
+        assert tuple(matrix[i].tolist()) == cycle_ids(value, crypto)
 
 
 def test_cycle_id_matrix_of_empty_input_has_no_rows():

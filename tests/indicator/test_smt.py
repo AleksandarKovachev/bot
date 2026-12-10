@@ -616,3 +616,35 @@ def test_diverging_names_the_one_failing_correlate():
 
     assert engine.diverging("bear", CI_3M) == (0,)
     assert engine.diverging("bull", CI_3M) == ()
+
+
+def oanda_daily(month, day):
+    # An OANDA daily bar opens at 17:00 NY on the evening before its date.
+    return int(datetime(2026, month, day, 17, 0, tzinfo=NY).timestamp()) - 86400
+
+
+def silver_vs_gold_days():
+    # (bar date, silver high, gold high); the lows stay flat so only the highs can diverge.
+    return [
+        ((11, 23), 45.0, 4200.0), ((11, 24), 45.0, 4200.0), ((11, 25), 45.0, 4200.0),
+        ((11, 26), 45.0, 4200.0), ((11, 27), 45.0, 4200.0),
+        ((11, 30), 46.0, 4220.0), ((12, 1), 46.3, 4230.0), ((12, 2), 46.85, 4250.0),
+        ((12, 3), 46.5, 4240.0), ((12, 4), 46.4, 4235.0),
+        ((12, 7), 47.2, 4300.0), ((12, 8), 46.1, 4260.0), ((12, 9), 47.3, 4290.0),
+        ((12, 10), 47.11, 4280.0),
+    ]  # fmt: skip
+
+
+@pytest.mark.parametrize("crypto, fake_smt", [(True, True), (False, False)])
+def test_an_oanda_monday_bar_is_not_compared_with_its_own_week(crypto, fake_smt):
+    # The user's 1D silver chart: Monday Dec 7 opens on Sunday 17:00 NY. On the 19:00 NY crypto
+    # clock it falls in the previous week, so Wednesday's higher high against gold's lower high
+    # looked like a W SMT inside one week. On the trading-day clock both took last week's high.
+    engine = SmtEngine(86400, 1, frozenset({"W"}), crypto=crypto)
+    w = CYCLES.index("W")
+
+    steps = [engine.step(oanda_daily(*day), silver, 40.0, silver - 0.1, (gold,), (4000.0,))
+             for day, silver, gold in silver_vs_gold_days()]  # fmt: skip
+
+    assert any(step.new_bear[w] for step in steps) is fake_smt
+    assert not any(step.new_bull[w] for step in steps)

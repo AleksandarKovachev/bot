@@ -66,8 +66,9 @@ class Pipeline:
         self.tf_secs = tf_secs
         self._po3 = Po3Tracker(tf_secs, mintick=inst.mintick, kind=inst.kind)
         n_corr = len(inst.correlates)
+        inverted = [c.inverted for c in inst.correlates]
         self.smt = (
-            SmtEngine(tf_secs, n_corr, cycles, tol_pct, [c.inverted for c in inst.correlates])
+            SmtEngine(tf_secs, n_corr, cycles, tol_pct, inverted, inst.kind == "crypto")
             if n_corr
             else None
         )

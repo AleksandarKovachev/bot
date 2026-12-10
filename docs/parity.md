@@ -5,7 +5,7 @@ Streamlined" and the SMT cycles of "ICT SMT Cycles". This check proves the port 
 TradingView bar for bar: the PO3 size and the dealing range exact to the tick, and the SMT state
 of every cycle exact, both while it forms and while it stands on the chart.
 
-Both indicators (ICT PO3 v28.1+, ICT SMT v29.7+) have a "Parity export" input. When it is on,
+Both indicators (ICT PO3 v28.1+, ICT SMT v29.8+) have a "Parity export" input. When it is on,
 hidden plots appear in the Data Window: three from ICT PO3, four from ICT SMT. With both
 indicators on one chart, TradingView's "Export chart data" writes all seven as CSV columns:
 
@@ -25,7 +25,9 @@ SESS = 32, D = 64, W = 128, M = 256, Q = 512, Y = 1024. For example, 66 means 10
 ## Export a chart
 
 1. Compile both indicators in the Pine Editor and add them to one chart: ICT PO3 Streamlined
-   (v28.1 or later) and ICT SMT Cycles (v29.7 or later). Copies of both are in
+   (v28.1 or later) and ICT SMT Cycles (v29.8 or later; v29.8 moved the crypto Week / Month /
+   Quarter / Year windows to the 19:00 NY session day, so a v29.7 export differs on Sunday and
+   month-end evenings). Copies of both are in
    [reference/](../reference/README.md).
 2. Open `BINANCE:BTCUSDT`. Use one chart per timeframe: 1m, 3m, 5m, 15m and 1h.
 3. In the settings of EACH indicator, open the "🧪 Parity" group and turn on "Parity export

@@ -2,7 +2,7 @@
 
 Two indicators on one chart export the seven data-window plots, each with its "Parity export"
 input on: ICT PO3 Streamlined (v28.1+) the PO3 size and the dealing range's low and size, ICT SMT
-Cycles (v29.7+) the SMT state of every cycle packed into bits (bit ci is CYCLES[ci]): forming is
+Cycles (v29.8+) the SMT state of every cycle packed into bits (bit ci is CYCLES[ci]): forming is
 Pine's c.bon / c.uon, chart is that or a protected level. TradingView's "Export chart data" writes
 them as CSV columns. read_tv_export reads that file, port_frame computes the same columns from
 Binance 1m candles and compare counts the bars where they differ. docs/parity.md says how to

@@ -366,9 +366,12 @@ class SmtEngine:
         cycles: frozenset[str] = DEFAULT_CYCLES,
         tol_pct: float = 0.0,
         inverted: Sequence[bool] = (),
+        crypto: bool = True,
     ):
         """inverted[k] marks correlate slot k as moving opposite to the chart (Pine's auto-inverted
-        dollar index against gold / silver / EUR / GBP / AUD / NZD); missing slots are normal."""
+        dollar index against gold / silver / EUR / GBP / AUD / NZD); missing slots are normal.
+        crypto picks the trading day of the cycle windows (po3bt.indicator.cycles): False for
+        CFDs and FX, whose day opens at 17:00 NY."""
         unknown = set(cycles) - set(CYCLES)
         if unknown:
             raise ValueError(f"unknown cycles {sorted(unknown)}, expected some of {list(CYCLES)}")
@@ -381,6 +384,7 @@ class SmtEngine:
         self.tf_secs = tf_secs
         self.n_corr = n_corr
         self.inverted = tuple(bool(x) for x in inverted)
+        self.crypto = crypto
         # L2804: a disabled cycle, or one the chart TF is too long for, is reset on every bar. Both
         # are fixed for the engine's life, so such a cycle keeps its empty state and is skipped.
         self._active = tuple(
@@ -435,7 +439,7 @@ class SmtEngine:
                 f"expected {self.n_corr} correlate highs and lows, "
                 f"got {len(corr_high)} and {len(corr_low)}"
             )
-        ids = cycle_ids(ts)
+        ids = cycle_ids(ts, self.crypto)
         bear = [_NO_RESULT] * NC
         bull = [_NO_RESULT] * NC
         for ci in self._active:
@@ -472,16 +476,17 @@ def smt_series(
     cycles: frozenset[str] = DEFAULT_CYCLES,
     tol_pct: float = 0.0,
     inverted: Sequence[bool] = (),
+    crypto: bool = True,
 ) -> SmtSeries:
     """SmtEngine.step over every closed chart bar, as arrays: row i equals the step of bar i.
 
     corr holds the correlates in slot order (CORRELATES), on the chart's timeframe.
     """
-    engine = SmtEngine(tf_secs, len(corr), cycles, tol_pct, inverted)
+    engine = SmtEngine(tf_secs, len(corr), cycles, tol_pct, inverted, crypto)
     ts = chart["ts"].to_numpy(dtype=np.int64)
     n = len(ts)
     corr_high, corr_low = align_correlates(chart, corr)
-    ids = cycle_id_matrix(ts)
+    ids = cycle_id_matrix(ts, crypto)
     # Per side: forming, n, new, chart, chart_n, line id, line (x1_ts, y1, x2_ts, y2).
     sides = tuple(
         (

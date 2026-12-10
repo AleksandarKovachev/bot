@@ -44,11 +44,19 @@ OANDA symbols use an underscore: `XAU_USD`, `XAG_USD`, `NAS100_USD`, `SPX500_USD
 export OANDA_TOKEN=...            # never commit it
 uv run python -m po3bt.live check  --config config/live.json
 uv run python -m po3bt.live replay --config config/live.json --last 30
+uv run python -m po3bt.live levels --config config/live.json --near 0.5
 ```
 
 `check` asks every symbol on every timeframe for its last candle and prints OK or the error.
 `replay` warms up on history and prints the last events it found (to `data/live/replay.csv`):
-compare a few with TradingView before you trust the alerts.
+compare a few with TradingView before you trust the alerts. `levels` prints every Year /
+Quarter / Month level SMT on the daily candles (marked `[Recent]` when the indicator's default
+"Show: Recent" draws it; the rest it draws with "All") and the almost-SMTs it draws dotted
+("SMT?"): a level nobody took that one side came within `--near` % of this period.
+
+The cycle windows follow each market's trading day: CFDs and FX open at 17:00 NY, so the Monday
+session that opens on Sunday is Monday's (Day, Week) and the first session of a month is that
+month's; crypto keeps the 19:00 NY day. ICT SMT Cycles v29.8 uses the same clock.
 
 ## Run it 24/7 on a free server
 

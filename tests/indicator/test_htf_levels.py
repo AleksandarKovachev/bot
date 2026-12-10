@@ -5,8 +5,10 @@ import pytest
 
 from po3bt.indicator.htf_levels import (
     LevelSmt,
+    NearLevel,
     level_smts,
     merge_levels,
+    near_levels,
     period_key,
     period_tag,
     periods,
@@ -169,3 +171,84 @@ def test_merge_joins_the_same_line_in_year_quarter_month_order():
 
     assert [m.tag for m in merged] == ["2025+Q4-25+Dec 25", "Nov 25", "Oct 25"]
     assert merged[0].period == "Y" and merged[0].level == 110.0
+
+
+def quarterly(highs, lows, first_year=2025):
+    # One bar in the middle month of each quarter from Q1 of first_year on.
+    rows = [(utc(2 + 3 * (i % 4), year=first_year + i // 4), hi, lo)
+            for i, (hi, lo) in enumerate(zip(highs, lows))]  # fmt: skip
+    return pd.DataFrame(rows, columns=["ts", "high", "low"])
+
+
+Q_RISING_LOWS = [10.0, 11.0, 12.0, 13.0, 14.0, 15.0, 16.0, 17.0]  # Q1-25 ... Q4-26, never taken
+ASOF_DEC_26 = utc(12, 10, year=2026)
+SILVER_Q = [40.0, 42.0, 50.0, 48.0, 44.0, 45.0, 46.0, 49.0]  # Q3-25 stands; Q4-25 taken now
+
+
+def quarters(chart, corr, recent=True, short="AU"):
+    return level_smts(chart, [corr], [short], ASOF_DEC_26, "Q", 8, crypto=True, recent=recent)
+
+
+def test_gold_taking_q3_25_now_while_silver_only_took_q4_25_is_a_quarter_smt():
+    silver = quarterly(SILVER_Q, Q_RISING_LOWS)
+    gold = quarterly([3000.0, 3200.0, 3800.0, 3700.0, 3600.0, 3650.0, 3750.0, 3900.0],
+                     [x * 100 for x in Q_RISING_LOWS])  # fmt: skip
+
+    found = quarters(silver, gold)
+
+    # On the silver chart: gold took its Q3-25 high this quarter, silver did not (49 < 50);
+    # Q4-25 was taken by both, so it is no SMT.
+    assert found == [LevelSmt("Q", "Q3-25", "high", 50.0, utc(8, year=2025), False, ("AU",),
+                              utc(11, year=2026), 49.0)]  # fmt: skip
+
+
+def test_a_q3_25_level_gold_swept_in_q1_26_is_an_old_smt_shown_only_with_all():
+    silver = quarterly(SILVER_Q, Q_RISING_LOWS)
+    gold = quarterly([3000.0, 3200.0, 3800.0, 3700.0, 3850.0, 3650.0, 3750.0, 3900.0],
+                     [x * 100 for x in Q_RISING_LOWS])  # fmt: skip
+
+    recent = quarters(silver, gold)
+    every = quarters(silver, gold, recent=False)
+
+    assert recent == []  # gold's first take was three quarters ago; trading there again is no take
+    assert [(s.tag, s.end_ts, s.end_price) for s in every] == [
+        ("Q3-25", utc(2, year=2026), 44.0)]
+
+
+SILVER_NEAR = [30.0, 31.0, 50.0, 32.0, 33.0, 34.0, 35.0]  # Q3-25's 50 stands, the rest is below
+
+
+def near_quarters(silver_now, gold_now, near_pct=0.5):
+    silver = quarterly([*SILVER_NEAR, silver_now], Q_RISING_LOWS)
+    gold = quarterly([3000.0, 3010.0, 3800.0, 3020.0, 3030.0, 3040.0, 3050.0, gold_now],
+                     [x * 100 for x in Q_RISING_LOWS])  # fmt: skip
+    return near_levels(silver, [gold], ["AU"], ASOF_DEC_26, "Q", 8, near_pct, crypto=True)
+
+
+def test_gold_close_to_its_q3_25_high_while_silver_is_far_is_an_almost_smt():
+    found = near_quarters(silver_now=46.0, gold_now=3790.0)  # 8 % and 0.26 % below
+
+    assert found == [NearLevel("Q", "Q3-25", "high", 50.0, utc(8, year=2025), ("AU",), (False,),
+                               utc(11, year=2026), 46.0)]  # fmt: skip
+
+
+def test_the_chart_can_be_the_near_side():
+    found = near_quarters(silver_now=49.9, gold_now=3700.0)
+
+    assert [(n.tag, n.who, n.chart_near) for n in found] == [("Q3-25", ("AU",), (True,))]
+
+
+@pytest.mark.parametrize("silver_now, gold_now, near_pct", [
+    (49.9, 3790.0, 0.5),  # both near: nothing between them
+    (46.0, 3700.0, 0.5),  # both far
+    (46.0, 3790.0, 0.0),  # off
+    (46.0, 3810.0, 0.5),  # gold took it: a real SMT, not an almost one
+])  # fmt: skip
+def test_no_almost_smt_when_both_or_neither_are_near_or_a_side_took_it(silver_now, gold_now,
+                                                                       near_pct):
+    assert near_quarters(silver_now, gold_now, near_pct) == []
+
+
+def test_near_pct_must_not_be_negative():
+    with pytest.raises(ValueError, match="near_pct"):
+        near_quarters(46.0, 3790.0, near_pct=-1.0)

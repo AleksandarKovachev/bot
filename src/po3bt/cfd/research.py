@@ -84,7 +84,7 @@ def tf_frames(
         close = bars["close"].to_numpy(dtype=float)
         mult = np.array([auto_mult(c, kind) for c in close])
         dr_low = np.array([dr_low_for(c, p, m) for c, p, m in zip(close, po3, mult)])
-        smt = smt_series(bars, corr, tf_secs, cycles, tol_pct, inverted)
+        smt = smt_series(bars, corr, tf_secs, cycles, tol_pct, inverted, kind == "crypto")
         out[tf] = TfFrame(bars, smt, dr_low, po3 / mult)
     return out
 

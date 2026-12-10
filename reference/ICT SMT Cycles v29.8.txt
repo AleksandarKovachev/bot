@@ -103,8 +103,22 @@
 //   • New "🧪 Parity" input (off by default): hidden data-window plots of every cycle's SMT
 //     state for the Python backtester's parity test (po3bt.parity, "Export chart data"). The
 //     PO3 / dealing-range columns come from "ICT PO3 Streamlined" v28.1 on the same chart.
+//
+// v29.8 — trading-day clock + almost-SMTs (user report: a W SMT inside one week on 1D silver):
+//   • FIX: Day / Week / Month / Quarter / Year follow the TRADING day, not the calendar date of
+//     the bar's open. OANDA's Monday session opens on Sunday 17:00 NY, so the Monday daily bar
+//     was in the PREVIOUS week (a "W SMT" from Monday to Wednesday), the first daily bar of a
+//     month in the previous month, and intraday the Sunday 17:00–19:00 bars a 2-hour "day" of
+//     their own (Monday's D SMT compared with it, not Friday). Non-crypto symbols now use
+//     time_tradingday (the chart's own daily candles; a broker's weekend candle joins Monday);
+//     crypto keeps the 19:00 NY day and its W / M / Q / Y follow that day too (Binance's daily
+//     bar opens 19:00 / 20:00 NY the evening before). W / M / Q / Y roll on a new trading day.
+//   • New "Almost SMT" distance (dotted, label "Q3-25 SMT? AU"): a Year / Quarter / Month level,
+//     or the previous Day / Week, that neither side has taken, where ONE side came within the
+//     distance in the current period / window and the other did not — it becomes an SMT if the
+//     near side takes it and the other stays away. 0 = off.
 // ═══════════════════════════════════════════════════════════════════════
-indicator("ICT SMT Cycles v29.7", overlay=true,
+indicator("ICT SMT Cycles v29.8", overlay=true,
      max_lines_count=500, max_labels_count=500, calc_bars_count=2000)
 
 // ══════════════════════════ INPUTS ════════════════════════════════════
@@ -149,6 +163,9 @@ i_hm_on = input.bool(true, "Month",   group=grpHL, inline="hm")
 i_hm_n  = input.int(12, "", minval=1, maxval=24, group=grpHL, inline="hm", active=i_hm_on,
      tooltip="Number = how many COMPLETED periods back are checked: 1 year, 8 quarters (this year and last year, e.g. Q3-25) and 12 months by default. For each period the high and the low of the chart and of each correlate are compared. A level is TAKEN when price went beyond it after that period closed. SMT = the chart took the level and a correlate did not take its own level of the same period, or the other way round. Drawn like the cycle SMTs: a line from the chart's period high / low to the chart's high / low in the period where the level was taken (a higher high when the chart took it, a lower high when only the correlate did), label at the midpoint: 'Q3-25 SMT AG'. DXY is compared on its opposite side. Evaluated on the last bar only — any chart TF, no chart history, no cost on history; it shows the CURRENT state and updates live.")
 
+i_near = input.float(0.5, "Almost SMT within %", minval=0.0, step=0.1, group=grpHL,
+     tooltip="Dotted line + 'SMT?' label: a Year / Quarter / Month level above, or the previous Day / Week high / low, that NEITHER side has taken yet, where one side's current period (window) came within this % of its level and the other side's did not. If the near side takes it and the other stays away, it becomes an SMT. 0 = off.")
+
 grpPX = "🧪 Parity"
 i_parity = input.bool(false, "Parity export (data window)", group=grpPX,
      tooltip="Adds hidden data-window plots (PX smt_*) for the Python backtester's parity test. Leave off for trading.")
@@ -170,20 +187,29 @@ ny_mins = ny_h * 60 + ny_m
 // Minutes from 19:00 NY — the session clock: Asia 0–450, London 450–720, NY 720–1260,
 //  1260+ = 16:00–19:00 dead zone.
 mfo     = ny_mins >= 1140 ? ny_mins - 1140 : ny_mins + 300
-var int ny_mo = na, var int yr = na, var int wk = na, var int wk_yr = na, var int ny_day_key = na
+var bool is_crypto = syminfo.type == "crypto"
+var int ny_day_key = na
 ny_new_date = na(ny_mins[1]) or ny_mins < ny_mins[1] or time - time[1] >= 82800000
-if ny_new_date
-    _dm   = dayofmonth(time, "America/New_York")
-    ny_mo := month(time, "America/New_York")
-    yr    := year(time, "America/New_York")
-    wk    := weekofyear(time, "America/New_York")
+if ny_new_date and is_crypto
+    // Absolute day number (days since epoch) of the NY date — survives month / year boundaries.
+    ny_day_key := math.floor(timestamp("America/New_York", year(time, "America/New_York"), month(time, "America/New_York"), dayofmonth(time, "America/New_York"), 0, 0) / 86400000)
+// Trading day (days since epoch), v29.8. Crypto: bumps at 19:00 NY (Asia opens the next day).
+//  Other markets: the symbol's own trading day (OANDA: from 17:00 NY, so the Monday session that
+//  opens on Sunday is Monday's); a weekend trading day (a broker's Sunday candle) joins Monday.
+int _tday = math.floor(time_tradingday / 86400000)
+int _tdow = (_tday + 4) % 7  // 0 = Sunday … 6 = Saturday (1970-01-01 was a Thursday)
+sess_day = is_crypto ? (ny_mins >= 1140 ? ny_day_key + 1 : ny_day_key) : _tdow == 0 ? _tday + 1 : _tdow == 6 ? _tday + 2 : _tday
+// Week / Month / Quarter / Year of the trading day, recomputed only when that day changes.
+day_new = na(sess_day[1]) or sess_day != sess_day[1]
+var int ny_mo = na, var int yr = na, var int wk = na, var int wk_yr = na
+if day_new
+    _dms  = sess_day * 86400000
+    ny_mo := month(_dms, "UTC")
+    yr    := year(_dms, "UTC")
+    wk    := weekofyear(_dms, "UTC")
     // ISO week-year: late-December days can be week 1 of the NEXT year, early-January days
     //  week 52/53 of the previous one (else the week would roll again on Jan 1).
     wk_yr := wk == 1 and ny_mo == 12 ? yr + 1 : wk >= 52 and ny_mo == 1 ? yr - 1 : yr
-    // Absolute day number (days since epoch) — survives month / year boundaries.
-    ny_day_key := math.floor(timestamp("America/New_York", yr, ny_mo, _dm, 0, 0) / 86400000)
-// Trading day: bumps by 1 at 19:00 NY (Asia opens the next day).
-sess_day = ny_mins >= 1140 ? ny_day_key + 1 : ny_day_key
 
 f_sess_name(float m) => m < 450 ? "Asia" : m < 720 ? "London" : "NY"
 // Cycle name for labels. AM/PM (4) and Sessions (5) are named by the SWEPT reference session
@@ -209,7 +235,7 @@ f_disp(int k, string ref) => (k == 4 or k == 5) and not na(ref) ? ref : f_cname(
 //  day. A bar rolls the window when the trading day changes or mfo leaves the span — two or
 //  three integer compares per cycle per bar (v29.0 rebuilt and compared a full window key).
 //  Leaving the span backwards (the repeated hour at the autumn DST change) also rolls, as the
-//  key did. Week / Month / Quarter / Year (k 7–10) can only change on a new NY date.
+//  key did. Week / Month / Quarter / Year (k 7–10) can only change on a new trading day.
 //@function Start (minutes from 19:00 NY) of cycle k's window that contains minute m.
 f_win_start(int k, int m) =>
     k == 0 ? m - m % 3 : k == 1 ? m - m % 10 : k == 2 ? m - m % 30 : k == 3 ? m - m % 90 : k == 4 ? (m < 720 ? 0 : m < 990 ? 720 : m < 1260 ? 990 : 1260) : k == 5 ? (m < 450 ? 0 : m < 720 ? 450 : m < 1260 ? 720 : 1260) : 0
@@ -425,8 +451,8 @@ up2 = use2 and (na(s2h[1]) or s2h > s2h[1])
 dn2 = use2 and (na(s2l[1]) or s2l < s2l[1])
 for c in cyc
     // New window? Intraday: the trading day changed or mfo left the window's span.
-    //  Week / Month / Quarter / Year: only on a new NY date, when the calendar key moved.
-    bool roll = c.k <= 6 ? (sess_day != c.sday or mfo >= c.mend or mfo < c.mst) : (ny_new_date and f_htf_key(c.k) != c.wid)
+    //  Week / Month / Quarter / Year: only on a new trading day, when the calendar key moved.
+    bool roll = c.k <= 6 ? (sess_day != c.sday or mfo >= c.mend or mfo < c.mst) : (day_new and f_htf_key(c.k) != c.wid)
     bool dB = roll
     bool dU = roll
     if roll
@@ -763,9 +789,15 @@ f_hl_div(int ci, bool a_ok, int ai, bool b_ok, int bi) =>
     [da and db ? sn1 + "+" + sn2 : da ? sn1 : db ? sn2 : "", last]
 var line[]  hl_ln = array.new_line(0)
 var label[] hl_lb = array.new_label(0)
-//@function Collect one period type's SMTs. c* = chart daily-tracked arrays (high, low, their days,
-//  first day); a* / b* = correlate 1 / 2 period candles (high, low).
-f_hl_collect(int kind, float[] ch, float[] cl, int[] cht, int[] clt, int[] ct0, float[] ah, float[] al, float[] bh, float[] bl, float[] lv, int[] xa, int[] xb, float[] yb, string[] tags, string[] whos, bool[] his) =>
+//@function Gap (fraction of the level) from x[0], the current period's extreme, to level x[k];
+//  ≥ 0 while x[0] has not gone beyond it (hi = a high level).
+f_gap(float[] x, int k, bool hi) =>
+    _v = array.get(x, k)
+    _w = array.get(x, 0)
+    na(_v) or na(_w) or _v == 0 ? na : hi ? (_v - _w) / _v : (_w - _v) / _v
+//@function Collect one period type's SMTs and almost-SMTs (dots). c* = chart daily-tracked arrays
+//  (high, low, their days, first day); a* / b* = correlate 1 / 2 period candles (high, low).
+f_hl_collect(int kind, float[] ch, float[] cl, int[] cht, int[] clt, int[] ct0, float[] ah, float[] al, float[] bh, float[] bl, float[] lv, int[] xa, int[] xb, float[] yb, string[] tags, string[] whos, bool[] his, bool[] dots) =>
     int added = 0
     if not na(ch) and array.size(ch) > 1
         ok_a = not skip1 and not na(ah)
@@ -795,14 +827,34 @@ f_hl_collect(int kind, float[] ch, float[] cl, int[] cht, int[] clt, int[] ct0, 
                     _bok = ok_b and k < array.size(bh) and not na(array.get(_up != inv2 ? bh : bl, k))
                     _ai = _aok ? array.get(_up != inv1 ? aTH : aTL, k) : -1
                     _bi = _bok ? array.get(_up != inv2 ? bTH : bTL, k) : -1
-                    [_who, _last] = f_hl_div(array.get(_up ? cTH : cTL, k), _aok, _ai, _bok, _bi)
+                    _ci = array.get(_up ? cTH : cTL, k)
+                    [_who, _last] = f_hl_div(_ci, _aok, _ai, _bok, _bi)
                     // Recent: the take happened in this or the previous period of this type.
                     if not na(_lv) and _who != "" and (i_hl_show == "All" or _last <= 1)
                         // Line: chart period extreme → chart extreme of the period where it was taken.
                         array.push(lv, _lv), array.push(xa, array.get(_up ? cht : clt, k))
                         array.push(xb, array.get(_up ? cht : clt, _last)), array.push(yb, array.get(_up ? ch : cl, _last))
                         array.push(tags, f_hl_tag(kind, _t)), array.push(whos, _who), array.push(his, _up)
+                        array.push(dots, false)
                         added += 1
+                    else if not na(_lv) and _who == "" and i_near > 0 and _ci < 0
+                        // Almost: nobody took it; exactly one of chart / correlate came near it
+                        //  in the current period. Dotted line to the chart's current extreme.
+                        _nt = i_near / 100
+                        _cg = f_gap(_up ? ch : cl, k, _up)
+                        _ag = _aok and _ai < 0 ? f_gap(_up != inv1 ? ah : al, k, _up != inv1) : na
+                        _bg = _bok and _bi < 0 ? f_gap(_up != inv2 ? bh : bl, k, _up != inv2) : na
+                        string _nw = ""
+                        if not na(_cg) and not na(_ag) and (_cg <= _nt) != (_ag <= _nt)
+                            _nw := sn1
+                        if not na(_cg) and not na(_bg) and (_cg <= _nt) != (_bg <= _nt)
+                            _nw := f_app(_nw, sn2)
+                        if _nw != ""
+                            array.push(lv, _lv), array.push(xa, array.get(_up ? cht : clt, k))
+                            array.push(xb, array.get(_up ? cht : clt, 0)), array.push(yb, array.get(_up ? ch : cl, 0))
+                            array.push(tags, f_hl_tag(kind, _t)), array.push(whos, _nw), array.push(his, _up)
+                            array.push(dots, true)
+                            added += 1
     added
 if barstate.islast
     while array.size(hl_ln) > 0
@@ -821,19 +873,20 @@ if barstate.islast
         htag = array.new_string(0)
         hwho = array.new_string(0)
         hhi  = array.new_bool(0)
+        hdot = array.new_bool(0)
         // Year → Quarter → Month, so a merged label reads "2025+Q3-25+Sep 25".
         if i_hy_on
             [yah, yal, yat] = request.security(rq1, "12M", f_hl_req(i_hy_n), lookahead = barmerge.lookahead_on, ignore_invalid_symbol = true, calc_bars_count = i_hy_n + 2)
             [ybh, ybl, ybt] = request.security(rq2, "12M", f_hl_req(i_hy_n), lookahead = barmerge.lookahead_on, ignore_invalid_symbol = true, calc_bars_count = i_hy_n + 2)
-            f_hl_collect(2, cyh, cyl, cyht, cylt, cyt, yah, yal, ybh, ybl, hlv, hxa, hxb, hyb, htag, hwho, hhi)
+            f_hl_collect(2, cyh, cyl, cyht, cylt, cyt, yah, yal, ybh, ybl, hlv, hxa, hxb, hyb, htag, hwho, hhi, hdot)
         if i_hq_on
             [qah, qal, qat] = request.security(rq1, "3M", f_hl_req(i_hq_n), lookahead = barmerge.lookahead_on, ignore_invalid_symbol = true, calc_bars_count = i_hq_n + 2)
             [qbh, qbl, qbt] = request.security(rq2, "3M", f_hl_req(i_hq_n), lookahead = barmerge.lookahead_on, ignore_invalid_symbol = true, calc_bars_count = i_hq_n + 2)
-            f_hl_collect(1, cqh, cql, cqht, cqlt, cqt, qah, qal, qbh, qbl, hlv, hxa, hxb, hyb, htag, hwho, hhi)
+            f_hl_collect(1, cqh, cql, cqht, cqlt, cqt, qah, qal, qbh, qbl, hlv, hxa, hxb, hyb, htag, hwho, hhi, hdot)
         if i_hm_on
             [mah, mal, mat] = request.security(rq1, "M", f_hl_req(i_hm_n), lookahead = barmerge.lookahead_on, ignore_invalid_symbol = true, calc_bars_count = i_hm_n + 2)
             [mbh, mbl, mbt] = request.security(rq2, "M", f_hl_req(i_hm_n), lookahead = barmerge.lookahead_on, ignore_invalid_symbol = true, calc_bars_count = i_hm_n + 2)
-            f_hl_collect(0, cmh, cml, cmht, cmlt, cmt, mah, mal, mbh, mbl, hlv, hxa, hxb, hyb, htag, hwho, hhi)
+            f_hl_collect(0, cmh, cml, cmht, cmlt, cmt, mah, mal, mbh, mbl, hlv, hxa, hxb, hyb, htag, hwho, hhi, hdot)
         // Same rule as the cycle merge: SMTs whose lines share BOTH endpoints (same level, same
         //  taking extreme) and the same correlates are one line with one label "a+b SMT who".
         _hn = array.size(hlv)
@@ -845,14 +898,54 @@ if barstate.islast
                     if i < _hn - 1
                         for j = i + 1 to _hn - 1
                             _q = array.get(hlv, j)
-                            if not na(_q) and array.get(hhi, j) == array.get(hhi, i) and math.abs(_q - _p) <= syminfo.mintick * 0.5 and array.get(hxb, j) == array.get(hxb, i) and array.get(hwho, j) == array.get(hwho, i)
+                            if not na(_q) and array.get(hhi, j) == array.get(hhi, i) and array.get(hdot, j) == array.get(hdot, i) and math.abs(_q - _p) <= syminfo.mintick * 0.5 and array.get(hxb, j) == array.get(hxb, i) and array.get(hwho, j) == array.get(hwho, i)
                                 _tg := _tg + "+" + array.get(htag, j)
                                 array.set(hlv, j, na)
                     _col = array.get(hhi, i) ? BEAR_COL : BULL_COL
                     _xa = array.get(hxa, i), _xb = array.get(hxb, i), _yb = array.get(hyb, i)
-                    // Same look as a cycle SMT: solid line, label centred on its midpoint.
-                    array.push(hl_ln, line.new(_xa, _p, _xb, _yb, xloc=xloc.bar_time, color=color.new(_col, 20), width=1))
-                    array.push(hl_lb, label.new(math.round((_xa + _xb) / 2), (_p + _yb) / 2, _tg + " SMT " + array.get(hwho, i), xloc=xloc.bar_time, style=label.style_none, color=color.new(_col, 80), textcolor=_col, size=size.small, textalign=text.align_center))
+                    // Same look as a cycle SMT: solid line, label centred on its midpoint; an
+                    //  almost-SMT is dotted with "SMT?".
+                    _dot = array.get(hdot, i)
+                    array.push(hl_ln, line.new(_xa, _p, _xb, _yb, xloc=xloc.bar_time, color=color.new(_col, 20), width=1, style=_dot ? line.style_dotted : line.style_solid))
+                    array.push(hl_lb, label.new(math.round((_xa + _xb) / 2), (_p + _yb) / 2, _tg + (_dot ? " SMT? " : " SMT ") + array.get(hwho, i), xloc=xloc.bar_time, style=label.style_none, color=color.new(_col, 80), textcolor=_col, size=size.small, textalign=text.align_center))
+
+// ── Almost SMT on the Day / Week cycles (v29.8): the previous window's high / low that neither
+//  side has gone beyond in the current window, where exactly one of chart / correlate came
+//  within i_near % of its own. Last bar only; redrawn on every realtime update.
+var line[]  nr_ln = array.new_line(0)
+var label[] nr_lb = array.new_label(0)
+if barstate.islast
+    while array.size(nr_ln) > 0
+        line.delete(array.pop(nr_ln))
+    while array.size(nr_lb) > 0
+        label.delete(array.pop(nr_lb))
+    if i_near > 0 and any_cmp
+        _nt = i_near / 100
+        for c in cyc
+            if (c.k == 6 or c.k == 7) and not na(c.phi) and not na(c.plo)
+                for side = 0 to 1
+                    _up = side == 0
+                    _lv = _up ? c.phi : c.plo
+                    _cx = _up ? c.hi : c.lo
+                    _cg = _lv == 0 ? na : _up ? (_lv - _cx) / _lv : (_cx - _lv) / _lv
+                    if not na(_cg) and _cg >= 0
+                        string _nw = ""
+                        for slot = 1 to 2
+                            _inv = slot == 1 ? inv1 : inv2
+                            _own = _up != _inv
+                            float _pv = slot == 1 ? (_own ? c.ps1h : c.ps1l) : (_own ? c.ps2h : c.ps2l)
+                            float _cv = slot == 1 ? (_own ? c.s1h : c.s1l) : (_own ? c.s2h : c.s2l)
+                            _skp = slot == 1 ? skip1 : skip2
+                            if not _skp and not na(_pv) and not na(_cv) and _pv != 0
+                                _g = _own ? (_pv - _cv) / _pv : (_cv - _pv) / _pv
+                                if _g >= 0 and (_cg <= _nt) != (_g <= _nt)
+                                    _nw := f_app(_nw, slot == 1 ? sn1 : sn2)
+                        if _nw != ""
+                            _col = _up ? BEAR_COL : BULL_COL
+                            _x1 = f_clamp(_up ? c.phib : c.plob)
+                            _x2 = f_clamp(_up ? c.hib : c.lob)
+                            array.push(nr_ln, line.new(_x1, _lv, _x2, _cx, color=color.new(_col, 20), width=1, style=line.style_dotted))
+                            array.push(nr_lb, label.new(math.max(math.round((_x1 + _x2) / 2), bar_index - LABEL_SPAN), (_lv + _cx) / 2, f_cname(c.k) + " SMT? " + _nw, style=label.style_none, color=color.new(_col, 80), textcolor=_col, size=size.small, textalign=text.align_center))
 
 // ══════════════════════════ INFO NOTE ═════════════════════════════════
 f_row(string sn, string sym, bool inv, float v) => sn + "  " + sym + (inv ? "  (inverted)" : "") + (na(v) ? "  ⚠ no data" : "")

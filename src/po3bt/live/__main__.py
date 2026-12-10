@@ -1,7 +1,8 @@
-"""python -m po3bt.live {check|replay|run} --config CONFIG
+"""python -m po3bt.live {check|replay|levels|run} --config CONFIG
 
 check   every configured symbol answers on its feed and timeframes
 replay  warm up on recent history and print the last SMT events (compare with TradingView)
+levels  the Year / Quarter / Month level SMTs and almost-SMTs on daily candles (po3bt.live.levels)
 run     the always-on loop with Telegram alerts (systemd runs this on the server)
 
 OANDA_TOKEN holds the OANDA API token (a free practice account works); TELEGRAM_BOT_TOKEN and
@@ -12,6 +13,7 @@ import argparse
 import logging
 import os
 import sys
+import time
 from collections import Counter
 from collections.abc import Sequence
 from pathlib import Path
@@ -19,6 +21,7 @@ from pathlib import Path
 from po3bt.live.config import TIMEFRAMES, ConfigError, LiveConfig, load_config
 from po3bt.live.engine import Engine
 from po3bt.live.feeds import BinanceFeed, FeedError, OandaFeed
+from po3bt.live.levels import level_report
 from po3bt.live.telegram import Telegram
 
 OANDA_ENV = "OANDA_TOKEN"
@@ -64,6 +67,13 @@ def cmd_replay(cfg: LiveConfig, feeds: dict, args) -> int:
     return 0
 
 
+def cmd_levels(cfg: LiveConfig, feeds: dict, args) -> int:
+    now = int(time.time())
+    for inst in cfg.instruments:
+        print("\n".join(level_report(inst, feeds[inst.feed], now, args.near)))
+    return 0
+
+
 def cmd_run(cfg: LiveConfig, feeds: dict, args) -> int:
     Engine(cfg, feeds, Telegram.from_env()).run_forever()
     return 0
@@ -71,9 +81,10 @@ def cmd_run(cfg: LiveConfig, feeds: dict, args) -> int:
 
 def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="python -m po3bt.live")
-    parser.add_argument("command", choices=["check", "replay", "run"])
+    parser.add_argument("command", choices=["check", "replay", "levels", "run"])
     parser.add_argument("--config", type=Path, default=Path("config/live.json"))
     parser.add_argument("--last", type=int, default=30, help="replay: events to print")
+    parser.add_argument("--near", type=float, default=0.5, help="levels: almost-SMT distance %%")
     args = parser.parse_args(argv)
     logging.basicConfig(
         level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s", stream=sys.stdout
@@ -84,7 +95,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     except (ConfigError, OSError) as exc:
         print(f"config: {exc}", file=sys.stderr)
         return 2
-    commands = {"check": cmd_check, "replay": cmd_replay, "run": cmd_run}
+    commands = {"check": cmd_check, "replay": cmd_replay, "levels": cmd_levels, "run": cmd_run}
     try:
         return commands[args.command](cfg, feeds, args)
     except FeedError as exc:
