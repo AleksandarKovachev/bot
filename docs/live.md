@@ -41,6 +41,41 @@ SMT to Telegram. It runs 24/7 on a free Linux server, so your PC can be off.
 OANDA symbols use an underscore: `XAU_USD`, `XAG_USD`, `NAS100_USD`, `SPX500_USD`, `US30_USD`,
 `WTICO_USD`, `BCO_USD`, `EUR_USD`, `USD_CAD`. Binance symbols do not: `BTCUSDT`.
 
+## Use a MetaTrader 5 broker feed on Windows
+
+The live service can read candles from the logged-in MT5 desktop terminal. This is useful for
+broker-specific symbols such as Vantage's `NAS100FT`; use the exact symbols shown in that account's
+Market Watch for the Nasdaq chart and its S&P 500 / Dow correlates.
+
+Install the optional Windows connector and sign in to the broker's MT5 desktop terminal:
+
+```
+uv sync --extra mt5
+```
+
+Then set the instrument's feed to `mt5` in `config/live.json`. For example, replace the placeholder
+correlate names below with the exact Market Watch names from your Vantage account:
+
+```json
+{
+  "feed": "mt5",
+  "symbol": "NAS100FT",
+  "label": "Nasdaq 100",
+  "short": "NAS",
+  "kind": "index",
+  "mintick": 0.1,
+  "correlates": [
+    {"symbol": "<Vantage S&P 500 symbol>", "short": "SPX"},
+    {"symbol": "<Vantage Dow 30 symbol>", "short": "DJ"}
+  ]
+}
+```
+
+The terminal must be connected and have enough candle history for the selected warm-up periods.
+In MT5, increase **Tools → Options → Charts → Max. bars in chart** if the warm-up fetch returns too
+few bars. Set `mt5_path` in the top-level JSON config only if the terminal is not discovered
+automatically.
+
 ## Try it
 
 ```

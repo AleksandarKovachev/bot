@@ -1,12 +1,12 @@
 """python -m po3bt.cfd --config config/cfd.json [--out DIR]
 
-Loads OANDA 1m candles of one instrument and its correlates (cached under cache_dir), runs the
+Loads OANDA or MT5 1m candles of one instrument and its correlates (cached under cache_dir), runs the
 config's strategy grid through po3bt.cfd.research and prints the honest numbers first: the
 walk-forward out-of-sample result next to the random-direction baseline, then the locked
 holdout, then the candidates with their multiple-testing adjusted p-values. With
 "mode": "checklist" it runs the 90-minute Purge -> SMT -> MSS setup (po3bt.cfd.setup) instead
 and prints its funnel, its trades in R and their breakdowns. OANDA_TOKEN holds the API token
-(a free practice account works).
+for OANDA; MT5 reads the currently logged-in desktop terminal.
 """
 
 import argparse
@@ -20,14 +20,14 @@ from collections.abc import Sequence
 from datetime import datetime, timezone
 from pathlib import Path
 
-from po3bt.cfd.data import load_oanda_1m
+from po3bt.cfd.data import load_mt5_1m, load_oanda_1m
 from po3bt.cfd.metrics import breakdown
 from po3bt.cfd.metrics import summary as r_summary
 from po3bt.cfd.setup import SetupCfg, SetupResult, build_inputs, find_setups
 from po3bt.cfd.research import ResearchReport, Strategy, research, tf_frames
 from po3bt.cfd.sim import TradeCfg
 from po3bt.data.bars import ALL_TF_SECONDS
-from po3bt.live.feeds import FeedError, OandaFeed
+from po3bt.live.feeds import FeedError, MetaTrader5Feed, OandaFeed
 from po3bt.signals.smt_signal import SmtCfg
 
 SHOWN = (
@@ -132,17 +132,30 @@ def main(argv: Sequence[str] | None = None) -> int:
     )
     args = parser.parse_args(argv)
     cfg = json.loads(args.config.read_text(encoding="utf-8"))
-    token = os.environ.get("OANDA_TOKEN")
-    if not token:
-        print("OANDA_TOKEN is not set", file=sys.stderr)
+    feed_name = cfg.get("feed", "oanda")
+    if feed_name == "oanda":
+        token = os.environ.get("OANDA_TOKEN")
+        if not token:
+            print("OANDA_TOKEN is not set", file=sys.stderr)
+            return 2
+        feed = OandaFeed(token, cfg.get("oanda_env", "practice"))
+        load_1m = load_oanda_1m
+    elif feed_name == "mt5":
+        try:
+            feed = MetaTrader5Feed(cfg.get("mt5_path"))
+        except FeedError as exc:
+            print(f"feed: {exc}", file=sys.stderr)
+            return 2
+        load_1m = load_mt5_1m
+    else:
+        print(f"unknown feed {feed_name!r}; expected 'oanda' or 'mt5'", file=sys.stderr)
         return 2
-    feed = OandaFeed(token, cfg.get("oanda_env", "practice"))
     start, end = _ts(cfg["start"]), _ts(cfg["end"])
     cache = Path(cfg.get("cache_dir", "data"))
     now = time.time()
     try:
-        chart = load_oanda_1m(feed, cfg["symbol"], start, end, cache, now)
-        corr = [load_oanda_1m(feed, c["symbol"], start, end, cache, now) for c in cfg["correlates"]]
+        chart = load_1m(feed, cfg["symbol"], start, end, cache, now)
+        corr = [load_1m(feed, c["symbol"], start, end, cache, now) for c in cfg["correlates"]]
     except FeedError as exc:
         print(f"feed: {exc}", file=sys.stderr)
         return 2

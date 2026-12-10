@@ -49,6 +49,31 @@ uv run python -m po3bt.cfd --config config/cfd.json --out runs/cfd/gold
 The 1m candles are cached per day under `data/oanda/`; the first run of six months downloads
 about 180 days per symbol. Timeframes 30m and 4h are UTC-aligned buckets of the 1m data.
 
+For the Vantage NAS100 example, install the connector and run:
+
+```
+uv sync --extra mt5
+uv run python -m po3bt.cfd --config config/cfd.vantage.example.json --out runs/vantage/nas100ft
+```
+
+The example's `cost: 1.7` is a reference spread snapshot, not historical spread data; replace it
+with an appropriate round-trip spread plus commission estimate and rerun at a higher cost too.
+It tests `new` versus `on_chart`, individual and combined 1m/5m/15m signals, `any` versus `all`,
+optional 1h bias, and three target types. Keep the holdout locked until strategy choices are done.
+
+## Use the logged-in Vantage MT5 terminal
+
+Install the optional Windows connector with `uv sync --extra mt5`, then set `"feed": "mt5"`
+and the terminal's optional `mt5_path` in the local config. No broker password is read from the
+config: the connector uses the terminal session that is already logged in. Use the broker's
+exact symbol names, such as `NAS100ft`, `SP500ft` and `DJ30ft`, and `mintick: 0.01` for these
+contracts. Their 1m bars are cached under `data/vantage/<symbol>/` with MT5 tick volume.
+
+The cache follows the terminal's historical-bars setting. On this laptop MT5 currently exposes
+data from 2026-08-31 onward, so requests for older bars will not create older history. Increase
+the terminal's “Max. bars in chart” and load more history in MT5 before expecting a longer
+backtest. The current UTC day is refreshed on each run and cached once it closes.
+
 ## The 90-minute setup checklist
 
 `"mode": "checklist"` (see `config/cfd.checklist.example.json`) runs the Purge -> SMT -> MSS

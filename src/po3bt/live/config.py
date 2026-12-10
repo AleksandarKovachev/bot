@@ -8,7 +8,7 @@ from po3bt.indicator.cycles import CYCLES
 from po3bt.indicator.po3 import KINDS
 from po3bt.indicator.smt import MAX_CORRELATES
 
-FEEDS = ("oanda", "binance")
+FEEDS = ("oanda", "binance", "mt5")
 TIMEFRAMES = {"1m": 60, "5m": 300, "15m": 900, "30m": 1800, "1h": 3600, "4h": 14400, "1d": 86400}
 ALERT_KINDS = ("new", "gone", "protected", "broken", "new_dealing_range")
 DEFAULT_ALERTS = {"new": True, "gone": False, "protected": False, "broken": False,
@@ -52,6 +52,7 @@ class LiveConfig:
     poll_delay_seconds: float = 5.0
     data_dir: Path = Path("data/live")
     oanda_env: str = "practice"
+    mt5_path: str | None = None
     alerts: dict[str, bool] = field(default_factory=lambda: dict(DEFAULT_ALERTS))
 
     def timeframes_of(self, inst: Instrument) -> tuple[str, ...]:
@@ -135,6 +136,7 @@ def parse_config(raw: dict) -> LiveConfig:
         poll_delay_seconds=float(raw.get("poll_delay_seconds", 5.0)),
         data_dir=Path(raw.get("data_dir", "data/live")),
         oanda_env=str(raw.get("oanda_env", "practice")),
+        mt5_path=str(raw["mt5_path"]) if raw.get("mt5_path") else None,
         alerts=alerts,
     )
 

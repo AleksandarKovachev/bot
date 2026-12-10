@@ -36,7 +36,7 @@ def test_timeframes_are_sorted_and_an_instrument_may_override_them():
     "raw, match",
     [
         ({"instruments": []}, "no instruments"),
-        ({"instruments": [instrument(feed="mt5")]}, "feed"),
+        ({"instruments": [instrument(feed="unknown")]}, "feed"),
         ({"instruments": [instrument(kind="stock")]}, "kind"),
         ({"instruments": [instrument(mintick=0)]}, "mintick"),
         ({"instruments": [instrument(correlates=[{"symbol": s} for s in "ABCD"])]}, "at most 3"),

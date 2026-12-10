@@ -1,4 +1,4 @@
-"""Live candle feeds: OANDA v20 (CFDs: metals, indices, FX) and Binance spot (crypto).
+"""Live candle feeds: OANDA v20, Binance spot, and MetaTrader 5.
 
 Both give closed and forming candles of one symbol at one timeframe, oldest first, with the bar
 open in unix seconds. history() pages backwards for the warm-up, recent() polls the last few.
@@ -8,6 +8,7 @@ A feed raises FeedError for anything the engine should survive (network, HTTP, b
 import time
 from collections.abc import Callable
 from dataclasses import dataclass
+from datetime import datetime, timezone
 
 import requests
 
@@ -26,6 +27,7 @@ class Candle:
     low: float
     close: float
     complete: bool
+    volume: float = 1.0
 
 
 class FeedError(RuntimeError):
@@ -168,7 +170,6 @@ class OandaFeed:
     def recent(self, symbol: str, tf_secs: int, count: int = 10) -> list[Candle]:
         return self.candles(symbol, tf_secs, count)
 
-
 class BinanceFeed:
     """Binance spot klines from the public market-data host (no key)."""
 
@@ -240,3 +241,169 @@ class BinanceFeed:
 
     def recent(self, symbol: str, tf_secs: int, count: int = 10) -> list[Candle]:
         return self.candles(symbol, tf_secs, count)
+
+
+class MetaTrader5Feed:
+    """Bars from the currently logged-in MetaTrader 5 desktop terminal (Windows)."""
+
+    name = "mt5"
+    TIMEFRAME_NAMES = {
+        60: "TIMEFRAME_M1",
+        300: "TIMEFRAME_M5",
+        900: "TIMEFRAME_M15",
+        1800: "TIMEFRAME_M30",
+        3600: "TIMEFRAME_H1",
+        14400: "TIMEFRAME_H4",
+        86400: "TIMEFRAME_D1",
+    }
+
+    def __init__(
+        self,
+        terminal_path: str | None = None,
+        mt5_module=None,
+        clock: Callable[[], float] = time.time,
+    ):
+        if mt5_module is None:
+            try:
+                import MetaTrader5 as mt5_module
+            except ImportError:
+                raise FeedError(
+                    "MetaTrader 5 feed needs the optional Windows package; run uv sync --extra mt5"
+                ) from None
+        self._mt5 = mt5_module
+        self._clock = clock
+        self._selected: set[str] = set()
+        self._resolved: dict[str, str] = {}
+        kwargs = {"path": terminal_path} if terminal_path else {}
+        try:
+            initialized = self._mt5.initialize(**kwargs)
+        except Exception as exc:
+            raise FeedError(f"MetaTrader 5 initialize failed: {type(exc).__name__}") from None
+        if not initialized:
+            raise FeedError(f"MetaTrader 5 initialize failed: {self._last_error()}")
+
+    def _last_error(self) -> str:
+        try:
+            code, message = self._mt5.last_error()
+            return f"{code}: {message}"
+        except Exception:
+            return "unknown terminal error"
+
+    def _timeframe(self, tf_secs: int) -> int:
+        name = self.TIMEFRAME_NAMES.get(tf_secs)
+        if name is None:
+            raise ValueError(
+                f"MetaTrader 5 has no {tf_secs} s candles, expected one of "
+                f"{list(self.TIMEFRAME_NAMES)}"
+            )
+        return getattr(self._mt5, name)
+
+    def _select_symbol(self, symbol: str) -> str:
+        actual = self._resolved.get(symbol)
+        if actual is None:
+            try:
+                info = self._mt5.symbol_info(symbol)
+                if info is not None:
+                    actual = info.name
+                else:
+                    available = self._mt5.symbols_get()
+                    matches = [
+                        item.name for item in (available or ())
+                        if item.name.casefold() == symbol.casefold()
+                    ]
+                    actual = matches[0] if len(matches) == 1 else None
+            except Exception as exc:
+                raise FeedError(f"MetaTrader 5 symbol lookup failed: {type(exc).__name__}") from None
+            if actual is None:
+                raise FeedError(
+                    f"MetaTrader 5 cannot find {symbol!r}; check the exact broker symbol and login"
+                )
+            self._resolved[symbol] = actual
+        if actual in self._selected:
+            return actual
+        try:
+            selected = self._mt5.symbol_select(actual, True)
+        except Exception as exc:
+            raise FeedError(f"MetaTrader 5 symbol selection failed: {type(exc).__name__}") from None
+        if not selected:
+            raise FeedError(
+                f"MetaTrader 5 cannot select {actual!r}; check the exact broker symbol and login "
+                f"({self._last_error()})"
+            )
+        self._selected.add(actual)
+        return actual
+
+    def candles(
+        self, symbol: str, tf_secs: int, count: int, to_ts: int | None = None
+    ) -> list[Candle]:
+        actual = self._select_symbol(symbol)
+        timeframe = self._timeframe(tf_secs)
+        try:
+            if to_ts is None:
+                rates = self._mt5.copy_rates_from_pos(actual, timeframe, 0, count)
+            else:
+                # MT5 treats the date as inclusive; subtract one second to keep history pages
+                # strictly before the prior page's first candle.
+                end = datetime.fromtimestamp(to_ts - 1, tz=timezone.utc)
+                rates = self._mt5.copy_rates_from(actual, timeframe, end, count)
+        except Exception as exc:
+            raise FeedError(f"MetaTrader 5 candles failed: {type(exc).__name__}") from None
+        if rates is None:
+            raise FeedError(f"MetaTrader 5 returned no rates for {actual}: {self._last_error()}")
+        now = self._clock()
+        try:
+            ordered = sorted(rates, key=lambda row: int(row["time"]))
+            return [
+                Candle(
+                    int(row["time"]),
+                    float(row["open"]),
+                    float(row["high"]),
+                    float(row["low"]),
+                    float(row["close"]),
+                    int(row["time"]) + tf_secs <= now,
+                    float(row["tick_volume"]),
+                )
+                for row in ordered
+            ]
+        except (IndexError, KeyError, TypeError, ValueError):
+            raise FeedError("MetaTrader 5 returned an unexpected candle payload") from None
+
+    def history(self, symbol: str, tf_secs: int, bars: int) -> list[Candle]:
+        return self.candles(symbol, tf_secs, bars)
+
+    def recent(self, symbol: str, tf_secs: int, count: int = 10) -> list[Candle]:
+        return self.candles(symbol, tf_secs, count)
+
+    def between(self, symbol: str, tf_secs: int, start_ts: int, end_ts: int) -> list[Candle]:
+        """The candles opening in [start_ts, end_ts), using UTC timestamps."""
+        if start_ts >= end_ts:
+            return []
+        actual = self._select_symbol(symbol)
+        timeframe = self._timeframe(tf_secs)
+        start = datetime.fromtimestamp(start_ts, tz=timezone.utc)
+        # MT5's range query includes its end date; filter below to keep it exclusive.
+        end = datetime.fromtimestamp(end_ts, tz=timezone.utc)
+        try:
+            rates = self._mt5.copy_rates_range(actual, timeframe, start, end)
+        except Exception as exc:
+            raise FeedError(f"MetaTrader 5 candles failed: {type(exc).__name__}") from None
+        if rates is None:
+            raise FeedError(f"MetaTrader 5 returned no rates for {actual}: {self._last_error()}")
+        now = self._clock()
+        try:
+            ordered = sorted(rates, key=lambda row: int(row["time"]))
+            return [
+                Candle(
+                    int(row["time"]),
+                    float(row["open"]),
+                    float(row["high"]),
+                    float(row["low"]),
+                    float(row["close"]),
+                    int(row["time"]) + tf_secs <= now,
+                    float(row["tick_volume"]),
+                )
+                for row in ordered
+                if start_ts <= int(row["time"]) < end_ts
+            ]
+        except (IndexError, KeyError, TypeError, ValueError):
+            raise FeedError("MetaTrader 5 returned an unexpected candle payload") from None

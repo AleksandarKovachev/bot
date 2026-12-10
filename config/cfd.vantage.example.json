@@ -1,0 +1,33 @@
+{
+  "feed": "mt5",
+  "mt5_path": "C:\\Program Files\\MetaTrader 5\\terminal64.exe",
+  "symbol": "NAS100ft",
+  "kind": "index",
+  "mintick": 0.01,
+  "correlates": [
+    { "symbol": "SP500ft" },
+    { "symbol": "DJ30ft" }
+  ],
+  "start": "2026-08-31",
+  "end": "2026-12-11",
+  "cache_dir": "data",
+  "holdout_weeks": 4,
+  "cost": 1.7,
+  "cycles": ["30M", "90M", "AM/PM", "SESS", "D", "W"],
+  "grid": {
+    "tf_sets": [["1m"], ["5m"], ["15m"], ["1m", "5m"], ["5m", "15m"]],
+    "rules": ["any", "all"],
+    "states": ["new", "on_chart"],
+    "bias_tfs": [null, "1h"],
+    "targets": [
+      { "target": "rr", "target_r": 1.5 },
+      { "target": "rr", "target_r": 2.0 },
+      { "target": "eq" }
+    ],
+    "max_hold_hours": 4,
+    "stop_buffer": 0.0,
+    "min_risk": 0.0,
+    "max_cost_r": 0.25,
+    "min_corr": 1
+  }
+}

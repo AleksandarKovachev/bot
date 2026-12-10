@@ -20,7 +20,7 @@ from pathlib import Path
 
 from po3bt.live.config import TIMEFRAMES, ConfigError, LiveConfig, load_config
 from po3bt.live.engine import Engine
-from po3bt.live.feeds import BinanceFeed, FeedError, OandaFeed
+from po3bt.live.feeds import BinanceFeed, FeedError, MetaTrader5Feed, OandaFeed
 from po3bt.live.levels import level_report
 from po3bt.live.telegram import Telegram
 
@@ -36,6 +36,8 @@ def make_feeds(cfg: LiveConfig) -> dict:
         if not token:
             raise ConfigError(f"{OANDA_ENV} is not set: the config lists OANDA instruments")
         feeds["oanda"] = OandaFeed(token, cfg.oanda_env)
+    if "mt5" in cfg.feeds():
+        feeds["mt5"] = MetaTrader5Feed(cfg.mt5_path)
     return feeds
 
 
@@ -92,7 +94,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     try:
         cfg = load_config(args.config)
         feeds = make_feeds(cfg)
-    except (ConfigError, OSError) as exc:
+    except (ConfigError, FeedError, OSError) as exc:
         print(f"config: {exc}", file=sys.stderr)
         return 2
     commands = {"check": cmd_check, "replay": cmd_replay, "levels": cmd_levels, "run": cmd_run}
