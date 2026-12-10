@@ -12,6 +12,9 @@ SMT to Telegram. It runs 24/7 on a free Linux server, so your PC can be off.
 - **Closed bars only:** a bar is stepped once it has closed, so an alert is what the indicator
   shows after the close. An SMT that appears and vanishes inside a forming bar is never sent.
 - **DXY:** OANDA has no dollar index. Gold and silver are compared with each other only.
+- **Crude oil:** WTI (`WTICO_USD`) is compared with Brent (`BCO_USD`) and with USD/CAD, read
+  inverted (`"inverted": true`: CAD follows oil), like ICT SMT Cycles v30.0 does on CFDs. The
+  NYMEX futures pairing of the indicator (CL with BZ and RBOB) has no OANDA feed.
 
 ## Set up
 
@@ -36,7 +39,7 @@ SMT to Telegram. It runs 24/7 on a free Linux server, so your PC can be off.
 | `correlates[].inverted` | true for a correlate that moves opposite to the chart |
 
 OANDA symbols use an underscore: `XAU_USD`, `XAG_USD`, `NAS100_USD`, `SPX500_USD`, `US30_USD`,
-`EUR_USD`. Binance symbols do not: `BTCUSDT`.
+`WTICO_USD`, `BCO_USD`, `EUR_USD`, `USD_CAD`. Binance symbols do not: `BTCUSDT`.
 
 ## Try it
 

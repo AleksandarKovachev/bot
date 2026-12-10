@@ -9,10 +9,10 @@ file and the old one stays until no module cites it.
 | `ICT PO3 v27.11.txt` | ICT PO3 Streamlined v27.11, with the SMT engine still inside | `indicator/po3.py`, `indicator/smt.py`, `indicator/cycles.py` |
 | `ICT PO3 v28.1.txt` | ICT PO3 Streamlined v28.1 (SMT split out), "Parity export" | `indicator/csd.py`, `fvg.py`, `liquidity.py`, `opens.py` (their line numbers) |
 | `ICT PO3 v28.2.txt` | ICT PO3 Streamlined v28.2: the opens anchored on the exchange's periods, a cheaper NY clock | `parity.py` (PO3 columns); the one to compile |
-| `ICT SMT Cycles v29.9.txt` | ICT SMT Cycles v29.9: the v29.6 rules, the reverse-SMT fix, "Parity export", the trading-day clock (v29.8), the almost-SMTs and one label per line | `indicator/smt.py`, `cycles.py`, `htf_levels.py` (rules by version); `parity.py` (SMT columns) |
+| `ICT SMT Cycles v30.0.txt` | ICT SMT Cycles v30.0: the v29.6 rules, the reverse-SMT fix, "Parity export", the trading-day clock (v29.8), the almost-SMTs, one label per line (v29.9) and crude oil in Auto | `indicator/smt.py`, `cycles.py`, `htf_levels.py` (rules by version); `parity.py` (SMT columns) |
 | `TMU.txt` | Time Cycles (TMU) — AMD, copied 2026-12-09 (it has no version number) | `indicator/tmu.py`, `indicator/opens.py` (its Opening Lines) |
 
 `smt.py` and `cycles.py` cite the v27.11 line numbers, where the cycle loop was first ported,
-and name the rules added in v29.6 and v29.8 by version. ICT PO3 v28.2 and ICT SMT Cycles v29.9
+and name the rules added in v29.6 and v29.8 by version. ICT PO3 v28.2 and ICT SMT Cycles v30.0
 are the ones to compile in TradingView, also for a parity export
 ([docs/parity.md](../docs/parity.md)); v28.2 changes no value the ports read.

@@ -58,3 +58,12 @@ def test_a_file_that_is_not_json_is_rejected(tmp_path):
 
     with pytest.raises(ConfigError, match="not valid JSON"):
         load_config(path)
+
+
+def test_the_example_pairs_wti_with_brent_and_an_inverted_usd_cad():
+    cfg = load_config(EXAMPLE)
+
+    wti = next(inst for inst in cfg.instruments if inst.symbol == "WTICO_USD")
+
+    assert [(c.symbol, c.short, c.inverted) for c in wti.correlates] == [
+        ("BCO_USD", "BR", False), ("USD_CAD", "UC", True)]

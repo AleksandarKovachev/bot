@@ -124,14 +124,23 @@
 //     previous quarter's level) is one SMT: no second line, and the cycle's label gets the
 //     tag in front, "Oct 26+M SMT DJ" (like merged labels). Carried (protected) cycle SMTs
 //     count too.
+//
+// v30.0 — crude oil in Auto (requested; the user trades NYMEX:CLG2027):
+//   • WTI (NYMEX CL / MCL, any contract month, OANDA WTICOUSD, TVC USOIL, broker XTIUSD) ↔
+//     Brent (NYMEX BZ, ICE BRN, OANDA BCOUSD, TVC UKOIL, broker XBRUSD) on the chart's own
+//     exchange — the same contract month on NYMEX (CLG2027 → BZG2027, the Brent front month
+//     while CLG2027 is traded) — and slot 2 = RBOB gasoline on NYMEX futures (CLG2027 →
+//     RBG2027, same exchange and delay) or USD/CAD on CFDs, read INVERTED (CAD follows oil).
+//   • Short names CL / BR / RB / HO; WTI and Brent are separate groups, so MCL against CL is
+//     skipped as the same instrument.
 // ═══════════════════════════════════════════════════════════════════════
-indicator("ICT SMT Cycles v29.9", overlay=true,
+indicator("ICT SMT Cycles v30.0", overlay=true,
      max_lines_count=500, max_labels_count=500, calc_bars_count=2000)
 
 // ══════════════════════════ INPUTS ════════════════════════════════════
 grpSMT = "🔀 SMT Divergence (Cycles)"
 i_smt_mode = input.string("Auto", "Correlates", options=["Auto","Manual"], group=grpSMT,
-     tooltip="Auto — picked from the chart, realtime-safe without futures data: NQ / ES / YM CFD charts → VANTAGE SP500FT / NAS100FT / DJ30FT (free realtime futures CFDs); a CME futures chart → CME futures (same delay on both); gold ↔ silver on the chart's own exchange (COMEX futures on a COMEX chart) + TVC:DXY; FX → the sister pair on the same exchange + TVC:DXY; crypto → BTC / ETH / SOL on the same exchange. Manual — Ticker 1 / 2 exactly as entered.")
+     tooltip="Auto — picked from the chart, realtime-safe without futures data: NQ / ES / YM CFD charts → VANTAGE SP500FT / NAS100FT / DJ30FT (free realtime futures CFDs); a CME futures chart → CME futures (same delay on both); gold ↔ silver on the chart's own exchange (COMEX futures on a COMEX chart) + TVC:DXY; crude oil → WTI ↔ Brent on the chart's own exchange (NYMEX:CLG2027 → NYMEX:BZG2027) + RBOB gasoline on NYMEX futures or USD/CAD (inverted) on CFDs; FX → the sister pair on the same exchange + TVC:DXY; crypto → BTC / ETH / SOL on the same exchange. Manual — Ticker 1 / 2 exactly as entered.")
 i_smt_use1 = input.bool(true, "Ticker 1", group=grpSMT, inline="t1")
 i_smt_t1   = input.symbol("VANTAGE:SP500FT", "", group=grpSMT, inline="t1", active=i_smt_mode == "Manual" and i_smt_use1)
 i_smt_use2 = input.bool(true, "Ticker 2", group=grpSMT, inline="t2")
@@ -295,6 +304,10 @@ var bool is_dxy    = str.contains(tk,"DXY") or str.contains(tk,"USDX") or str.st
 var bool is_uj     = str.contains(tk,"USDJPY")
 var bool is_ej     = str.contains(tk,"EURJPY")
 var bool is_gj     = str.contains(tk,"GBPJPY")
+// Crude oil (v30.0): WTI and Brent, futures (any contract month) or CFDs.
+var bool is_wti    = (is_fut and (str.startswith(tk,"CL") or str.startswith(tk,"MCL"))) or str.contains(tk,"WTI") or str.contains(tk,"USOIL") or str.contains(tk,"XTI")
+var bool is_brent  = (is_fut and str.startswith(tk,"BZ")) or str.startswith(tk,"BRN") or str.contains(tk,"BCO") or str.contains(tk,"UKOIL") or str.contains(tk,"XBR") or str.contains(tk,"BRENT")
+var bool is_oil    = is_wti or is_brent
 
 // Same exchange, sister symbol: swaps the first `from` in the chart's ticker for `to`
 //  (ETHUSDT → BTCUSDT, XAUUSD → XAGUSD, EURUSD → GBPUSD), so both feeds share timing,
@@ -340,15 +353,30 @@ f_auto(int slot) =>
         s := slot == 1 ? f_swap("EUR", "USD") : f_swap("EUR", "GBP")
     else if is_gj
         s := slot == 1 ? f_swap("GBP", "EUR") : f_swap("GBP", "USD")
+    else if is_oil
+        // Brent ↔ WTI on the chart's own exchange. Slot 2: RBOB gasoline on NYMEX futures (same
+        //  contract month, same delay); USD/CAD on CFDs (inverted below: CAD follows oil).
+        if is_fut or str.startswith(tk, "BRN")
+            _root = str.startswith(tk, "MCL") ? "MCL" : str.startswith(tk, "CL") ? "CL" : str.startswith(tk, "BZ") ? "BZ" : "BRN"
+            if _root == "BRN"
+                s := slot == 1 ? "NYMEX:CL1!" : "NYMEX:RB1!"
+            else
+                s := slot == 1 ? f_swap(_root, is_wti ? "BZ" : "CL") : f_swap(_root, "RB")
+        else if slot == 2
+            s := pfx == "TVC" ? "OANDA:USDCAD" : pfx + ":USDCAD"
+        else
+            s := str.contains(tk, "WTICO") ? f_swap("WTICO", "BCO") : str.contains(tk, "BCO") ? f_swap("BCO", "WTICO") : str.contains(tk, "USOIL") ? f_swap("USOIL", "UKOIL") : str.contains(tk, "UKOIL") ? f_swap("UKOIL", "USOIL") : str.contains(tk, "XTI") ? f_swap("XTI", "XBR") : str.contains(tk, "XBR") ? f_swap("XBR", "XTI") : ""
     else
         s := slot == 1 ? "VANTAGE:SP500FT" : "VANTAGE:NAS100FT"
     s
 
 // Short display names and instrument groups (a correlate in the chart's own group is skipped).
+f_is_wti(string s) => str.contains(s,":CL") or str.contains(s,":MCL") or str.contains(s,"WTI") or str.contains(s,"USOIL") or str.contains(s,"XTI")
+f_is_brent(string s) => str.contains(s,":BZ") or str.contains(s,":BRN") or str.contains(s,"BCO") or str.contains(s,"UKOIL") or str.contains(s,"XBR") or str.contains(s,"BRENT")
 f_sn(string s) =>
-    str.contains(s,"NQ") or str.contains(s,"MNQ") ? "NQ" : str.contains(s,"NAS") or str.contains(s,"US100") or str.contains(s,"USTEC") ? "NAS" : (str.contains(s,"ES") and not str.contains(s,"TEST") and not str.contains(s,"SESS")) or str.contains(s,"MES") ? "ES" : str.contains(s,"SP500") or str.contains(s,"SPX") or str.contains(s,"US500") ? "SP5" : str.contains(s,"YM") or str.contains(s,"MYM") ? "YM" : str.contains(s,"DJ") or str.contains(s,"US30") or str.contains(s,"DJI") ? "DJ" : str.contains(s,"RTY") ? "RTY" : str.contains(s,"XAU") or str.contains(s,"GOLD") or str.contains(s,"GC") ? "AU" : str.contains(s,"XAG") or str.contains(s,"SILVER") or str.contains(s,"SI") ? "AG" : str.contains(s,"BTC") ? "BTC" : (str.contains(s,"ETH") and not str.contains(s,"TETH")) ? "ETH" : str.contains(s,"SOL") ? "SOL" : str.contains(s,"ADA") ? "ADA" : str.contains(s,"EURUSD") ? "EU" : str.contains(s,"GBPUSD") ? "GU" : str.contains(s,"USDJPY") ? "UJ" : str.contains(s,"EURJPY") ? "EJ" : str.contains(s,"GBPJPY") ? "GJ" : str.contains(s,"AUDUSD") ? "AU$" : str.contains(s,"NZDUSD") ? "NZ$" : str.contains(s,"USDCAD") ? "UC" : str.contains(s,"USDCHF") ? "UCH" : str.contains(s,"DXY") or str.contains(s,"USDX") ? "DXY" : "CMP"
+    f_is_wti(s) ? "CL" : f_is_brent(s) ? "BR" : str.contains(s,":RB") ? "RB" : str.contains(s,":HO") ? "HO" : str.contains(s,"NQ") or str.contains(s,"MNQ") ? "NQ" : str.contains(s,"NAS") or str.contains(s,"US100") or str.contains(s,"USTEC") ? "NAS" : (str.contains(s,"ES") and not str.contains(s,"TEST") and not str.contains(s,"SESS")) or str.contains(s,"MES") ? "ES" : str.contains(s,"SP500") or str.contains(s,"SPX") or str.contains(s,"US500") ? "SP5" : str.contains(s,"YM") or str.contains(s,"MYM") ? "YM" : str.contains(s,"DJ") or str.contains(s,"US30") or str.contains(s,"DJI") ? "DJ" : str.contains(s,"RTY") ? "RTY" : str.contains(s,"XAU") or str.contains(s,"GOLD") or str.contains(s,"GC") ? "AU" : str.contains(s,"XAG") or str.contains(s,"SILVER") or str.contains(s,"SI") ? "AG" : str.contains(s,"BTC") ? "BTC" : (str.contains(s,"ETH") and not str.contains(s,"TETH")) ? "ETH" : str.contains(s,"SOL") ? "SOL" : str.contains(s,"ADA") ? "ADA" : str.contains(s,"EURUSD") ? "EU" : str.contains(s,"GBPUSD") ? "GU" : str.contains(s,"USDJPY") ? "UJ" : str.contains(s,"EURJPY") ? "EJ" : str.contains(s,"GBPJPY") ? "GJ" : str.contains(s,"AUDUSD") ? "AU$" : str.contains(s,"NZDUSD") ? "NZ$" : str.contains(s,"USDCAD") ? "UC" : str.contains(s,"USDCHF") ? "UCH" : str.contains(s,"DXY") or str.contains(s,"USDX") ? "DXY" : "CMP"
 f_grp(string s) =>
-    str.contains(s,"NQ") or str.contains(s,"MNQ") or str.contains(s,"NAS") or str.contains(s,"US100") or str.contains(s,"USTEC") ? "NQ" : (str.contains(s,"ES") and not str.contains(s,"TEST") and not str.contains(s,"SESS")) or str.contains(s,"MES") or str.contains(s,"SP500") or str.contains(s,"SPX") or str.contains(s,"US500") ? "ES" : str.contains(s,"YM") or str.contains(s,"MYM") or str.contains(s,"DJ") or str.contains(s,"US30") ? "YM" : str.contains(s,"RTY") or str.contains(s,"RUT") or str.contains(s,"US2000") ? "RTY" : str.contains(s,"XAU") or str.contains(s,"GOLD") or str.contains(s,"GC") ? "AU" : str.contains(s,"XAG") or str.contains(s,"SILVER") or str.contains(s,"SI") ? "AG" : str.contains(s,"BTC") ? "BTC" : (str.contains(s,"ETH") and not str.contains(s,"TETH")) ? "ETH" : str.contains(s,"SOL") ? "SOL" : str.contains(s,"ADA") ? "ADA" : str.contains(s,"EURUSD") ? "EU" : str.contains(s,"GBPUSD") ? "GU" : str.contains(s,"USDJPY") ? "UJ" : str.contains(s,"EURJPY") ? "EJ" : str.contains(s,"GBPJPY") ? "GJ" : str.contains(s,"AUDUSD") ? "AUD" : str.contains(s,"DXY") or str.contains(s,"USDX") ? "DXY" : "X"
+    f_is_wti(s) ? "CL" : f_is_brent(s) ? "BR" : str.contains(s,":RB") ? "RB" : str.contains(s,":HO") ? "HO" : str.contains(s,"NQ") or str.contains(s,"MNQ") or str.contains(s,"NAS") or str.contains(s,"US100") or str.contains(s,"USTEC") ? "NQ" : (str.contains(s,"ES") and not str.contains(s,"TEST") and not str.contains(s,"SESS")) or str.contains(s,"MES") or str.contains(s,"SP500") or str.contains(s,"SPX") or str.contains(s,"US500") ? "ES" : str.contains(s,"YM") or str.contains(s,"MYM") or str.contains(s,"DJ") or str.contains(s,"US30") ? "YM" : str.contains(s,"RTY") or str.contains(s,"RUT") or str.contains(s,"US2000") ? "RTY" : str.contains(s,"XAU") or str.contains(s,"GOLD") or str.contains(s,"GC") ? "AU" : str.contains(s,"XAG") or str.contains(s,"SILVER") or str.contains(s,"SI") ? "AG" : str.contains(s,"BTC") ? "BTC" : (str.contains(s,"ETH") and not str.contains(s,"TETH")) ? "ETH" : str.contains(s,"SOL") ? "SOL" : str.contains(s,"ADA") ? "ADA" : str.contains(s,"EURUSD") ? "EU" : str.contains(s,"GBPUSD") ? "GU" : str.contains(s,"USDJPY") ? "UJ" : str.contains(s,"EURJPY") ? "EJ" : str.contains(s,"GBPJPY") ? "GJ" : str.contains(s,"AUDUSD") ? "AUD" : str.contains(s,"DXY") or str.contains(s,"USDX") ? "DXY" : "X"
 
 // Auto-inversion: DXY moves opposite to the anti-USD instruments.
 f_is_usd_index(string s) => str.contains(s, "DXY") or str.contains(s, "USDX") or str.contains(s, ":DX1")
@@ -359,8 +387,9 @@ var string sym2    = i_smt_mode == "Manual" ? i_smt_t2 : f_auto(2)
 var string chart_grp = f_grp(syminfo.tickerid)
 var bool skip1     = not i_smt_use1 or sym1 == "" or (chart_grp != "X" and f_grp(sym1) == chart_grp)
 var bool skip2     = not i_smt_use2 or sym2 == "" or (chart_grp != "X" and f_grp(sym2) == chart_grp)
-var bool inv1      = (anti_usd and f_is_usd_index(sym1)) or (is_dxy and f_is_anti_usd(sym1))
-var bool inv2      = (anti_usd and f_is_usd_index(sym2)) or (is_dxy and f_is_anti_usd(sym2))
+// Oil (v30.0): USD/CAD moves opposite to it (CAD follows oil), on either side.
+var bool inv1      = (anti_usd and f_is_usd_index(sym1)) or (is_dxy and f_is_anti_usd(sym1)) or (is_oil and str.contains(sym1, "USDCAD")) or (is_ucad and (f_is_wti(sym1) or f_is_brent(sym1)))
+var bool inv2      = (anti_usd and f_is_usd_index(sym2)) or (is_dxy and f_is_anti_usd(sym2)) or (is_oil and str.contains(sym2, "USDCAD")) or (is_ucad and (f_is_wti(sym2) or f_is_brent(sym2)))
 var string sn1     = f_sn(sym1)
 var string sn2     = f_sn(sym2)
 var string sn0     = f_sn(syminfo.tickerid)

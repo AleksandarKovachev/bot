@@ -16,6 +16,8 @@
      "correlates": [{"symbol": "SPX500_USD", "short": "SP5"}, {"symbol": "US30_USD", "short": "DJ"}]},
     {"feed": "oanda", "symbol": "SPX500_USD", "label": "S&P 500", "short": "SP5", "kind": "index", "mintick": 0.1,
      "correlates": [{"symbol": "NAS100_USD", "short": "NAS"}, {"symbol": "US30_USD", "short": "DJ"}]},
+    {"feed": "oanda", "symbol": "WTICO_USD", "label": "WTI crude", "short": "CL", "kind": "other", "mintick": 0.001,
+     "correlates": [{"symbol": "BCO_USD", "short": "BR"}, {"symbol": "USD_CAD", "short": "UC", "inverted": true}]},
     {"feed": "oanda", "symbol": "EUR_USD", "label": "EUR/USD", "short": "EU", "kind": "forex", "mintick": 0.00001,
      "correlates": [{"symbol": "GBP_USD", "short": "GU"}]},
     {"feed": "binance", "symbol": "BTCUSDT", "label": "Bitcoin", "short": "BTC", "kind": "crypto", "mintick": 0.01,
