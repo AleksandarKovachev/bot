@@ -125,3 +125,14 @@ def test_breakdown_by_a_column():
 
     assert table.loc["5m", "n"] == 2 and table.loc["5m", "avg_r"] == pytest.approx(0.5)
     assert table.loc["15m", "win_rate"] == 1.0
+
+
+def test_a_level_target_is_read_from_the_signal():
+    candles = minutes([FLAT, (100.0, 104.5, 99.5, 104.0)])
+    sig = signal(BASE, 1, 98.0).assign(target=104.0)
+
+    trade = simulate(sig, candles, TradeCfg(target="level")).trades.iloc[0]
+    missing = simulate(signal(BASE, 1, 98.0), candles, TradeCfg(target="level"))
+
+    assert (trade.target, trade.exit, trade.exit_reason) == (104.0, 104.0, "target")
+    assert missing.skipped["bad_target"] == 1  # no target column: nothing to trade toward

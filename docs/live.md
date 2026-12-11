@@ -74,7 +74,8 @@ correlate names below with the exact Market Watch names from your Vantage accoun
 The terminal must be connected and have enough candle history for the selected warm-up periods.
 In MT5, increase **Tools → Options → Charts → Max. bars in chart** if the warm-up fetch returns too
 few bars. Set `mt5_path` in the top-level JSON config only if the terminal is not discovered
-automatically.
+automatically. The feed converts the server's bar times to UTC: `"mt5_server_clock": "ny+7"`
+(the default, Vantage: New York + 7 h) or `"utc"` for a server that already runs on UTC.
 
 ## Try it
 

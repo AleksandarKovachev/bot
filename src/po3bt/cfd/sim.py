@@ -19,7 +19,7 @@ from dataclasses import dataclass
 import numpy as np
 import pandas as pd
 
-TARGETS = ("rr", "eq", "dr")
+TARGETS = ("rr", "eq", "dr", "level")
 TRADE_COLUMNS = (
     "start_ts", "exit_ts", "dir", "entry", "stop", "target", "exit", "risk", "r", "won",
     "exit_reason", "tfs", "cycles",
@@ -30,7 +30,8 @@ MAX_ENTRY_GAP_S = 300  # the first candle at or after the decision must open wit
 
 @dataclass(frozen=True)
 class TradeCfg:
-    target: str = "rr"  # rr: target_r x risk; eq: the range's EQ; dr: its far edge
+    target: str = "rr"  # rr: target_r x risk; eq: the range's EQ; dr: its far edge; level:
+    # the signal's own target column (a liquidity level, the previous cycle's extreme ...)
     target_r: float = 2.0
     stop_buffer: float = 0.0  # price units beyond the SMT extreme
     max_hold_s: int = 4 * 3600
@@ -60,6 +61,8 @@ class SimResult:
 def _target(cfg: TradeCfg, direction: int, entry: float, risk: float, row) -> float:
     if cfg.target == "rr":
         return entry + direction * cfg.target_r * risk
+    if cfg.target == "level":
+        return float(getattr(row, "target", float("nan")))
     if cfg.target == "eq":
         return row.dr_low + row.dr_range / 2
     return row.dr_low if direction < 0 else row.dr_low + row.dr_range

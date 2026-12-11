@@ -86,3 +86,15 @@ def test_benjamini_hochberg():
     # Sorted 0.01, 0.03, 0.04, 0.5 of m = 4: 0.04, then min(0.06, 0.0533), 0.0533, 0.5.
     assert adjusted[:3] == pytest.approx([0.04, 0.04 * 4 / 3, 0.04 * 4 / 3])
     assert math.isnan(adjusted[3]) and adjusted[4] == pytest.approx(0.5)
+
+
+def test_baseline_mirrors_a_level_target_at_the_same_distance(market):
+    chart, frames = market
+    sig = signals(strategy(), frames)
+    i = np.searchsorted(chart["ts"].to_numpy(), sig["decision_ts"].to_numpy())
+    entry = chart["open"].to_numpy()[i]
+    sig = sig.assign(target=entry + 3.0 * sig["dir"])
+
+    base = baseline_signals(sig, chart)
+
+    np.testing.assert_allclose(base["target"] - entry, 3.0 * base["dir"])

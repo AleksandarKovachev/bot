@@ -61,6 +61,19 @@ with an appropriate round-trip spread plus commission estimate and rerun at a hi
 It tests `new` versus `on_chart`, individual and combined 1m/5m/15m signals, `any` versus `all`,
 optional 1h bias, and three target types. Keep the holdout locked until strategy choices are done.
 
+## Pattern research on the cached indices
+
+`uv run python -m po3bt.cfd.pattern_report --out runs/vantage/patterns/cost1x` runs the pattern
+families of `po3bt.cfd.patterns` on the cached NAS100ft, SP500ft and DJ30ft (each against the
+other two; no feed needed): the London / Asia / previous-day sweep in NY AM (with and without an
+SMT on the sweep), CSDs at the PO3 range edges (all day or in the killzones), the 90-minute
+checklist at market (strict, without filters, without the SMT, MSS only), the opening-range break
+(a control), the midnight-open fade and the SMT on 15m / 30m / 1h. Each signal set is traded with
+two targets fixed before the run. The report pools the three indices (the same rules on all of
+them), picks one candidate per week by walk-forward, scores the final pick once on the locked
+last 4 weeks, compares a random-direction baseline and adjusts the p-values (Holm / BH);
+`--cost-mult 2` reruns it at double cost. `runs/vantage/research-notes.md` keeps the findings.
+
 ## Use the logged-in Vantage MT5 terminal
 
 Install the optional Windows connector with `uv sync --extra mt5`, then set `"feed": "mt5"`
@@ -68,6 +81,13 @@ and the terminal's optional `mt5_path` in the local config. No broker password i
 config: the connector uses the terminal session that is already logged in. Use the broker's
 exact symbol names, such as `NAS100ft`, `SP500ft` and `DJ30ft`, and `mintick: 0.01` for these
 contracts. Their 1m bars are cached under `data/vantage/<symbol>/` with MT5 tick volume.
+
+MT5 gives bar times on the broker's server clock, not in UTC. Vantage's runs at New York + 7 h
+all year (UTC+2 in winter, UTC+3 in summer, switching with US daylight saving; the daily candle
+opens at 17:00 NY = 00:00 server), and the feed converts it to UTC (`"mt5_server_clock": "ny+7"`,
+the default; `"utc"` for a server on UTC). A cache written before that conversion is rewritten
+into UTC days once on the next load (the file `CLOCK-UTC` marks it); every session, cycle and
+killzone of the research depends on it.
 
 The cache follows the terminal's historical-bars setting. On this laptop MT5 currently exposes
 data from 2026-08-31 onward, so requests for older bars will not create older history. Increase

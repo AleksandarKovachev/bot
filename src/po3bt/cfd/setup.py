@@ -48,8 +48,8 @@ ENTRIES = ("ce", "market")
 MAX_ENTRY_GAP_S = 300
 INPUT_COLUMNS = (
     "ts", "close_ts", "high", "low", "close", "label", "cycle_ts", "pch", "pcl", "pch_taken_ts",
-    "pcl_taken_ts", "eq", "midnight_open", "flow", "smt_dir", "smt_cycles", "csd_long",
-    "csd_short", "swing_high", "swing_low", "untaken_highs", "untaken_lows",
+    "pcl_taken_ts", "eq", "dr_low", "dr_range", "midnight_open", "flow", "smt_dir", "smt_cycles",
+    "csd_long", "csd_short", "swing_high", "swing_low", "untaken_highs", "untaken_lows",
 )  # fmt: skip
 SETUP_COLUMNS = (
     "cycle_ts", "label", "dir", "purge_ts", "level", "status", "reason", "smt_ts", "smt_cycles",
@@ -63,6 +63,7 @@ class SetupCfg:
     labels: tuple[str, ...] = SETUP_LABELS
     premium: bool = True  # rule 2's premium / discount filter
     order_flow: bool = True  # rule 2's 90m order-flow filter
+    require_smt: bool = True  # rule 3; False confirms without an SMT (to measure what it adds)
     confirm: tuple[str, ...] = CONFIRMS
     entry: str = "ce"  # ce: the FVG's CE when there is one, else market | market
     swing_n: int = 2  # bars on each side of an MSS swing
@@ -172,7 +173,8 @@ def build_inputs(
         "cycle_ts": cycle_ts, "pch": pch, "pcl": pcl,
         "pch_taken_ts": cycle["pch_taken_ts"].to_numpy(),
         "pcl_taken_ts": cycle["pcl_taken_ts"].to_numpy(),
-        "eq": frame.dr_low + frame.dr_range / 2,
+        "eq": frame.dr_low + frame.dr_range / 2, "dr_low": frame.dr_low,
+        "dr_range": frame.dr_range,
         "midnight_open": true_opens(bars, crypto)["midnight_open"].to_numpy(dtype=float),
         "flow": order_flow(cycle_ts, pch, pcl), "smt_dir": sig["dir"].to_numpy(),
         "smt_cycles": sig["cycles"].to_numpy(), "csd_long": [t in long_ts for t in ts],
@@ -330,7 +332,7 @@ def find_setups(
             s.extreme = max(s.extreme, r.high) if d < 0 else min(s.extreme, r.low)
             if s.row["smt_ts"] < 0 and r.smt_dir == d:
                 s.row.update(smt_ts=r.ts, smt_cycles=r.smt_cycles)
-            if s.row["smt_ts"] < 0:
+            if cfg.require_smt and s.row["smt_ts"] < 0:
                 continue
             csd = r.csd_short if d < 0 else r.csd_long
             mss = not math.isnan(s.swing) and (r.close < s.swing if d < 0 else r.close > s.swing)

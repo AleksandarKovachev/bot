@@ -146,7 +146,8 @@ def with_context(trades: pd.DataFrame) -> pd.DataFrame:
 def baseline_signals(
     sig: pd.DataFrame, candles_1m: pd.DataFrame, seed: int = BASELINE_SEED
 ) -> pd.DataFrame:
-    """The same decisions with a random direction and the same stop distance from the entry."""
+    """The same decisions with a random direction and the same stop (and level target, when
+    the signals carry one) distance from the entry."""
     if len(sig) == 0:
         return sig
     ts = candles_1m["ts"].to_numpy(dtype=np.int64)
@@ -155,7 +156,11 @@ def baseline_signals(
     entry = opens[i]
     risk = np.abs(entry - sig["extreme"].to_numpy(dtype=float))
     direction = np.random.default_rng(seed).choice([-1, 1], size=len(sig))
-    return sig.assign(dir=direction, extreme=entry - direction * risk, tfs="baseline")
+    out = sig.assign(dir=direction, extreme=entry - direction * risk, tfs="baseline")
+    if "target" in sig.columns:
+        reward = np.abs(sig["target"].to_numpy(dtype=float) - entry)
+        out = out.assign(target=entry + direction * reward)
+    return out
 
 
 def benjamini_hochberg(pvalues: Sequence[float]) -> list[float]:
@@ -183,6 +188,66 @@ def _between(trades: pd.DataFrame, lo: int, hi: int) -> pd.DataFrame:
 
 
 @dataclass(frozen=True)
+class TradeEvaluation:
+    candidates: pd.DataFrame  # one row per key: its training summary, p_holm, p_bh
+    walk_forward: pd.DataFrame  # one row per fold: lo, hi, pick
+    oos: dict
+    oos_trades: pd.DataFrame
+    final_pick: str | None
+    holdout: dict
+    holdout_span: tuple[int, int]
+
+
+def evaluate_trades(
+    trades: Mapping[str, pd.DataFrame], start: int, stop: int, holdout_weeks: int = 4
+) -> TradeEvaluation:
+    """The honest numbers of candidates already traded on [start, stop) (start_ts and r).
+
+    The last holdout_weeks are locked: nothing below looks at them except the final pick, once.
+    Before them, weekly (or monthly) folds: from the third on, each fold is traded by the
+    candidate that scored best (mean R minus one standard error, at least MIN_TRADES_TO_PICK
+    trades) on everything before it. p_holm / p_bh adjust each candidate's one-sided p-value
+    for the number of candidates.
+    """
+    holdout_start = stop - holdout_weeks * WEEK_S
+    if holdout_start <= start:
+        raise ValueError("the data is shorter than the holdout")
+    folds = make_folds(start, holdout_start)
+    if len(folds) < 3:
+        raise ValueError(f"need at least 3 folds before the holdout, got {len(folds)}")
+    keys = list(trades)
+    train = {key: _between(t, start, holdout_start) for key, t in trades.items()}
+    table = pd.DataFrame([{"strategy": key, **summary(train[key])} for key in keys])
+    table["p_holm"] = holm(table["p_value"].tolist())
+    table["p_bh"] = benjamini_hochberg(table["p_value"].tolist())
+
+    picks, parts = [], []
+    for i in range(2, len(folds)):
+        lo, hi = folds[i]
+        scores = {key: _score(_between(train[key], start, lo)) for key in keys}
+        best = max(scores, key=scores.get)
+        pick = best if scores[best] > -math.inf else None
+        picks.append((lo, hi, pick))
+        if pick is not None:
+            parts.append(_between(train[pick], lo, hi))
+    oos_trades = pd.concat(parts, ignore_index=True) if parts else train[keys[0]].iloc[0:0]
+
+    final_scores = {key: _score(train[key]) for key in keys}
+    final = max(final_scores, key=final_scores.get)
+    final_pick = final if final_scores[final] > -math.inf else None
+    held = _between(trades[final_pick], holdout_start, stop) if final_pick else oos_trades.iloc[0:0]
+    return TradeEvaluation(
+        candidates=table,
+        walk_forward=pd.DataFrame(picks, columns=["lo", "hi", "pick"]),
+        oos=summary(oos_trades),
+        oos_trades=oos_trades,
+        final_pick=final_pick,
+        holdout=summary(held),
+        holdout_span=(holdout_start, stop),
+    )
+
+
+@dataclass(frozen=True)
 class ResearchReport:
     candidates: pd.DataFrame  # one row per strategy: its training summary, p_holm, p_bh
     walk_forward: pd.DataFrame  # one row per fold: lo, hi, pick
@@ -202,54 +267,25 @@ def research(
 ) -> ResearchReport:
     start = int(candles_1m["ts"].iloc[0])
     stop = int(candles_1m["ts"].iloc[-1]) + 60
-    holdout_start = stop - holdout_weeks * WEEK_S
-    if holdout_start <= start:
-        raise ValueError("the data is shorter than the holdout")
-    folds = make_folds(start, holdout_start)
-    if len(folds) < 3:
-        raise ValueError(f"need at least 3 folds before the holdout, got {len(folds)}")
-
     keys = [s.key() for s in strategies]
     trades = {}
     sigs = {}
     for strategy, key in zip(strategies, keys):
         sigs[key] = signals(strategy, frames)
         trades[key] = with_context(simulate(sigs[key], candles_1m, strategy.trade).trades)
-    train = {key: _between(t, start, holdout_start) for key, t in trades.items()}
+    ev = evaluate_trades(trades, start, stop, holdout_weeks)
 
-    rows = [{"strategy": key, **summary(train[key])} for key in keys]
-    table = pd.DataFrame(rows)
-    table["p_holm"] = holm(table["p_value"].tolist())
-    table["p_bh"] = benjamini_hochberg(table["p_value"].tolist())
-
-    picks, parts = [], []
-    for i in range(2, len(folds)):
-        lo, hi = folds[i]
-        scores = {key: _score(_between(train[key], start, lo)) for key in keys}
-        best = max(scores, key=scores.get)
-        pick = best if scores[best] > -math.inf else None
-        picks.append((lo, hi, pick))
-        if pick is not None:
-            parts.append(_between(train[pick], lo, hi))
-    oos_trades = pd.concat(parts, ignore_index=True) if parts else train[keys[0]].iloc[0:0]
-
-    final_scores = {key: _score(train[key]) for key in keys}
-    final = max(final_scores, key=final_scores.get)
-    final_pick = final if final_scores[final] > -math.inf else None
-    held = _between(trades[final_pick], holdout_start, stop) if final_pick else oos_trades.iloc[0:0]
-    holdout = summary(held)
-
-    base_key = final_pick or keys[0]
+    base_key = ev.final_pick or keys[0]
     base_strategy = strategies[keys.index(base_key)]
     base_sig = baseline_signals(sigs[base_key], candles_1m)
     base_trades = simulate(base_sig, candles_1m, base_strategy.trade).trades
     return ResearchReport(
-        candidates=table,
-        walk_forward=pd.DataFrame(picks, columns=["lo", "hi", "pick"]),
-        oos=summary(oos_trades),
-        oos_trades=oos_trades,
-        baseline=summary(_between(base_trades, start, holdout_start)),
-        final_pick=final_pick,
-        holdout=holdout,
-        holdout_span=(holdout_start, stop),
+        candidates=ev.candidates,
+        walk_forward=ev.walk_forward,
+        oos=ev.oos,
+        oos_trades=ev.oos_trades,
+        baseline=summary(_between(base_trades, start, ev.holdout_span[0])),
+        final_pick=ev.final_pick,
+        holdout=ev.holdout,
+        holdout_span=ev.holdout_span,
     )
