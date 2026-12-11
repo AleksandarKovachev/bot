@@ -53,6 +53,7 @@ class LiveConfig:
     data_dir: Path = Path("data/live")
     oanda_env: str = "practice"
     mt5_path: str | None = None
+    mt5_server_clock: str = "ny+7"  # the MT5 server's clock: New York + 7 h (Vantage) or utc
     alerts: dict[str, bool] = field(default_factory=lambda: dict(DEFAULT_ALERTS))
 
     def timeframes_of(self, inst: Instrument) -> tuple[str, ...]:
@@ -105,6 +106,12 @@ def _instrument(raw: dict, where: str) -> Instrument:
     )
 
 
+def _server_clock(value) -> str:
+    if value not in ("ny+7", "utc"):
+        raise ConfigError(f"mt5_server_clock must be 'ny+7' or 'utc', got {value!r}")
+    return value
+
+
 def parse_config(raw: dict) -> LiveConfig:
     instruments = tuple(
         _instrument(item, f"instruments[{i}]") for i, item in enumerate(raw.get("instruments", []))
@@ -137,6 +144,7 @@ def parse_config(raw: dict) -> LiveConfig:
         data_dir=Path(raw.get("data_dir", "data/live")),
         oanda_env=str(raw.get("oanda_env", "practice")),
         mt5_path=str(raw["mt5_path"]) if raw.get("mt5_path") else None,
+        mt5_server_clock=_server_clock(raw.get("mt5_server_clock", "ny+7")),
         alerts=alerts,
     )
 

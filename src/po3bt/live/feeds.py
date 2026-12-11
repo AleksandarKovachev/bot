@@ -13,6 +13,7 @@ from datetime import datetime, timezone
 import requests
 
 from po3bt.data.binance import REST_URL as BINANCE_REST_URL
+from po3bt.timeutil import NY
 
 REQUEST_TIMEOUT_S = 20
 RETRIES = 3
@@ -32,6 +33,29 @@ class Candle:
 
 class FeedError(RuntimeError):
     """A feed could not deliver candles; the message says why, without any credential."""
+
+
+# MetaTrader 5 gives bar times on the broker's SERVER clock, as if it were UTC. Vantage (and most
+# "New York close" brokers) run it at New York + 7 h all year (UTC+2 in winter, UTC+3 in summer,
+# switching with US daylight saving), so the daily candle opens at 17:00 NY = 00:00 server.
+MT5_SERVER_CLOCKS = ("ny+7", "utc")
+_NY_PLUS_7_S = 7 * 3600
+
+
+def mt5_server_to_utc(ts: int, clock: str = "ny+7") -> int:
+    """A bar time on the MT5 server clock -> unix seconds UTC."""
+    if clock == "utc":
+        return ts
+    wall = datetime.fromtimestamp(ts - _NY_PLUS_7_S, tz=timezone.utc).replace(tzinfo=None)
+    return int(wall.replace(tzinfo=NY).timestamp())
+
+
+def utc_to_mt5_server(ts: int, clock: str = "ny+7") -> int:
+    """Unix seconds UTC -> the same instant on the MT5 server clock."""
+    if clock == "utc":
+        return ts
+    wall = datetime.fromtimestamp(ts, tz=NY).replace(tzinfo=timezone.utc)
+    return int(wall.timestamp()) + _NY_PLUS_7_S
 
 
 def _get_json(
@@ -244,7 +268,11 @@ class BinanceFeed:
 
 
 class MetaTrader5Feed:
-    """Bars from the currently logged-in MetaTrader 5 desktop terminal (Windows)."""
+    """Bars from the currently logged-in MetaTrader 5 desktop terminal (Windows), in UTC.
+
+    server_clock: "ny+7" (the default; Vantage) converts the server's bar times to UTC and the
+    requested ranges back; "utc" for a server that already runs on UTC.
+    """
 
     name = "mt5"
     TIMEFRAME_NAMES = {
@@ -262,7 +290,12 @@ class MetaTrader5Feed:
         terminal_path: str | None = None,
         mt5_module=None,
         clock: Callable[[], float] = time.time,
+        server_clock: str = "ny+7",
     ):
+        if server_clock not in MT5_SERVER_CLOCKS:
+            raise ValueError(f"server_clock must be one of {list(MT5_SERVER_CLOCKS)}, got "
+                             f"{server_clock!r}")  # fmt: skip
+        self._server_clock = server_clock
         if mt5_module is None:
             try:
                 import MetaTrader5 as mt5_module
@@ -344,27 +377,28 @@ class MetaTrader5Feed:
             else:
                 # MT5 treats the date as inclusive; subtract one second to keep history pages
                 # strictly before the prior page's first candle.
-                end = datetime.fromtimestamp(to_ts - 1, tz=timezone.utc)
+                end = datetime.fromtimestamp(self._to_server(to_ts) - 1, tz=timezone.utc)
                 rates = self._mt5.copy_rates_from(actual, timeframe, end, count)
         except Exception as exc:
             raise FeedError(f"MetaTrader 5 candles failed: {type(exc).__name__}") from None
         if rates is None:
             raise FeedError(f"MetaTrader 5 returned no rates for {actual}: {self._last_error()}")
+        return self._parse(rates, tf_secs)
+
+    def _to_server(self, ts: int) -> int:
+        return utc_to_mt5_server(ts, self._server_clock)
+
+    def _parse(self, rates, tf_secs: int) -> list[Candle]:
         now = self._clock()
         try:
             ordered = sorted(rates, key=lambda row: int(row["time"]))
-            return [
-                Candle(
-                    int(row["time"]),
-                    float(row["open"]),
-                    float(row["high"]),
-                    float(row["low"]),
-                    float(row["close"]),
-                    int(row["time"]) + tf_secs <= now,
-                    float(row["tick_volume"]),
-                )
-                for row in ordered
-            ]
+            out = []
+            for row in ordered:
+                ts = mt5_server_to_utc(int(row["time"]), self._server_clock)
+                out.append(Candle(ts, float(row["open"]), float(row["high"]), float(row["low"]),
+                                  float(row["close"]), ts + tf_secs <= now,
+                                  float(row["tick_volume"])))  # fmt: skip
+            return out
         except (IndexError, KeyError, TypeError, ValueError):
             raise FeedError("MetaTrader 5 returned an unexpected candle payload") from None
 
@@ -380,30 +414,13 @@ class MetaTrader5Feed:
             return []
         actual = self._select_symbol(symbol)
         timeframe = self._timeframe(tf_secs)
-        start = datetime.fromtimestamp(start_ts, tz=timezone.utc)
+        start = datetime.fromtimestamp(self._to_server(start_ts), tz=timezone.utc)
         # MT5's range query includes its end date; filter below to keep it exclusive.
-        end = datetime.fromtimestamp(end_ts, tz=timezone.utc)
+        end = datetime.fromtimestamp(self._to_server(end_ts), tz=timezone.utc)
         try:
             rates = self._mt5.copy_rates_range(actual, timeframe, start, end)
         except Exception as exc:
             raise FeedError(f"MetaTrader 5 candles failed: {type(exc).__name__}") from None
         if rates is None:
             raise FeedError(f"MetaTrader 5 returned no rates for {actual}: {self._last_error()}")
-        now = self._clock()
-        try:
-            ordered = sorted(rates, key=lambda row: int(row["time"]))
-            return [
-                Candle(
-                    int(row["time"]),
-                    float(row["open"]),
-                    float(row["high"]),
-                    float(row["low"]),
-                    float(row["close"]),
-                    int(row["time"]) + tf_secs <= now,
-                    float(row["tick_volume"]),
-                )
-                for row in ordered
-                if start_ts <= int(row["time"]) < end_ts
-            ]
-        except (IndexError, KeyError, TypeError, ValueError):
-            raise FeedError("MetaTrader 5 returned an unexpected candle payload") from None
+        return [c for c in self._parse(rates, tf_secs) if start_ts <= c.ts < end_ts]

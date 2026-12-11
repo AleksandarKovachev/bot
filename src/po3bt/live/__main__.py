@@ -37,7 +37,7 @@ def make_feeds(cfg: LiveConfig) -> dict:
             raise ConfigError(f"{OANDA_ENV} is not set: the config lists OANDA instruments")
         feeds["oanda"] = OandaFeed(token, cfg.oanda_env)
     if "mt5" in cfg.feeds():
-        feeds["mt5"] = MetaTrader5Feed(cfg.mt5_path)
+        feeds["mt5"] = MetaTrader5Feed(cfg.mt5_path, server_clock=cfg.mt5_server_clock)
     return feeds
 
 

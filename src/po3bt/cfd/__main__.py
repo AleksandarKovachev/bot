@@ -142,7 +142,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         load_1m = load_oanda_1m
     elif feed_name == "mt5":
         try:
-            feed = MetaTrader5Feed(cfg.get("mt5_path"))
+            feed = MetaTrader5Feed(cfg.get("mt5_path"),
+                                   server_clock=cfg.get("mt5_server_clock", "ny+7"))  # fmt: skip
         except FeedError as exc:
             print(f"feed: {exc}", file=sys.stderr)
             return 2

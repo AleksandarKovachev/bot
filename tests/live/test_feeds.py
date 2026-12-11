@@ -1,7 +1,7 @@
 import pytest
 import requests
 
-from po3bt.live.feeds import BinanceFeed, Candle, FeedError, OandaFeed
+from po3bt.live.feeds import BinanceFeed, Candle, FeedError, MetaTrader5Feed, OandaFeed
 
 
 class FakeResponse:
@@ -163,3 +163,70 @@ def test_binance_bad_payload_becomes_feed_error():
 
     with pytest.raises(FeedError, match="unexpected kline payload"):
         BinanceFeed(session=session).candles("BTCUSDT", 60, 1)
+
+
+class FakeMt5:
+    """The MetaTrader5 module's calls the feed makes, with server-clock bar times."""
+
+    TIMEFRAME_M1 = 1
+
+    def __init__(self, rows):
+        self.rows = rows
+        self.ranges = []
+
+    def initialize(self, **kwargs):
+        return True
+
+    def symbol_info(self, symbol):
+        return type("Info", (), {"name": symbol})()
+
+    def symbol_select(self, symbol, enable):
+        return True
+
+    def copy_rates_from_pos(self, symbol, timeframe, start, count):
+        return self.rows[-count:]
+
+    def copy_rates_range(self, symbol, timeframe, start, end):
+        self.ranges.append((int(start.timestamp()), int(end.timestamp())))
+        return self.rows
+
+
+def server_row(server_ts, price=100.0):
+    return {"time": server_ts, "open": price, "high": price, "low": price, "close": price,
+            "tick_volume": 5}  # fmt: skip
+
+
+# The NY cash open, 09:30 NY, on the Vantage server clock (New York + 7 h) shown as UTC.
+SERVER_1630_WINTER = 1_796_142_600  # 2026-12-01 16:30 "UTC" = 09:30 EST = 14:30 UTC
+UTC_1430_WINTER = SERVER_1630_WINTER - 2 * 3600
+SERVER_1630_SUMMER = 1_788_280_200  # 2026-09-01 16:30 "UTC" = 09:30 EDT = 13:30 UTC
+UTC_1330_SUMMER = SERVER_1630_SUMMER - 3 * 3600
+
+
+def test_mt5_bar_times_on_the_new_york_plus_7_server_clock_become_utc():
+    mt5 = FakeMt5([server_row(SERVER_1630_WINTER), server_row(SERVER_1630_SUMMER)])
+    feed = MetaTrader5Feed(mt5_module=mt5, clock=lambda: 2_000_000_000)
+
+    candles = feed.recent("NAS100ft", 60, 2)
+
+    assert sorted(c.ts for c in candles) == [UTC_1330_SUMMER, UTC_1430_WINTER]
+    assert all(c.complete for c in candles) and candles[0].volume == 5.0
+
+
+def test_mt5_between_asks_the_server_range_and_keeps_utc_bars_inside_it():
+    mt5 = FakeMt5([server_row(SERVER_1630_WINTER), server_row(SERVER_1630_WINTER + 60)])
+    feed = MetaTrader5Feed(mt5_module=mt5, clock=lambda: 2_000_000_000)
+
+    candles = feed.between("NAS100ft", 60, UTC_1430_WINTER, UTC_1430_WINTER + 60)
+
+    assert [c.ts for c in candles] == [UTC_1430_WINTER]
+    assert mt5.ranges == [(SERVER_1630_WINTER, SERVER_1630_WINTER + 60)]
+
+
+def test_mt5_a_utc_server_clock_is_left_alone_and_a_bad_clock_is_refused():
+    mt5 = FakeMt5([server_row(SERVER_1630_WINTER)])
+    utc_feed = MetaTrader5Feed(mt5_module=mt5, clock=lambda: 2_000_000_000, server_clock="utc")
+
+    assert [c.ts for c in utc_feed.recent("NAS100ft", 60, 1)] == [SERVER_1630_WINTER]
+    with pytest.raises(ValueError, match="server_clock"):
+        MetaTrader5Feed(mt5_module=mt5, server_clock="gmt+2")
