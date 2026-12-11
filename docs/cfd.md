@@ -72,7 +72,10 @@ checklist at market (strict, without filters, without the SMT, MSS only), the op
 two targets fixed before the run. The report pools the three indices (the same rules on all of
 them), picks one candidate per week by walk-forward, scores the final pick once on the locked
 last 4 weeks, compares a random-direction baseline and adjusts the p-values (Holm / BH);
-`--cost-mult 2` reruns it at double cost. `runs/vantage/research-notes.md` keeps the findings.
+`--cost-mult 2` reruns it at double cost. `python -m po3bt.cfd.matrix_report` does the same
+for the two setups of the Matrix indicator (Purge & Revert, Sweep Reversal; `po3bt.cfd.matrix`)
+on 1m bars, traded with its T1 / T2 plan or at 2R. `runs/vantage/research-notes.md` keeps the
+findings.
 
 ## Use the logged-in Vantage MT5 terminal
 

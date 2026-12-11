@@ -61,6 +61,42 @@ Per family (its own walk-forward pick; one holdout look per family, so explorato
 - **Opening-range break** (the control) and **midnight fade**: about zero or negative; the fade
   works on DJ30 only.
 
+## The Matrix setups from the screenshots (`python -m po3bt.cfd.matrix_report`)
+
+The two setups of the "Po43 · The Matrix Unlocked" indicator the user shared, rebuilt on 1m bars
+with every part the screenshots show (`po3bt.cfd.matrix`):
+
+- **Purge & Revert**: a London / NY AM 90m cycle takes the previous cycle's high (low), then an
+  MSS (or a close back inside) before the cycle ends; T1 = the previous cycle's other extreme (the
+  DOL), T2 = the next untaken liquidity.
+- **Sweep Reversal**: a bar takes the previous 30m cycle's high (low) and a 1m close comes back
+  inside within 5 bars; T1 / T2 = the two nearest untaken liquidity levels.
+- The SMT at the sweep (within 10 bars of it): any cycle on the 1m chart (3M / 10M fractal too),
+  only 30M and longer, or none; the extreme in an A or M cycle ("High in A / Low in M") or
+  anywhere; the 90m order flow or not. The liquidity book: PD, PW, Asia, London and today's
+  finished LO / AM cycles. Traded the indicator's way (half at T1, the rest's stop to the entry,
+  the rest at T2) or at 2R.
+
+72 candidates (36 variants x 2 ways), pooled over the three indices, reports in
+`runs/vantage/matrix/cost1x/` and `cost2x/`:
+
+| | 1x cost | 2x cost |
+| --- | --- | --- |
+| Walk-forward OOS, pooled | 153 trades, -0.227 R | 85 trades, -0.391 R |
+| Random-direction baseline | 93 trades, -0.188 R | 103 trades, -0.102 R |
+| Final pick | Purge & Revert, no SMT, MSS, A/M, order flow, T1/T2 plan | Sweep Reversal, any SMT, A/M, order flow, plan |
+| Locked holdout | 35 trades, -0.329 R | 74 trades, -0.165 R |
+| Best Holm p | 1.00 | 1.00 |
+
+- Purge & Revert with the order-flow filter is the best family in training (+0.30 R, 84 trades;
+  +0.39 / +0.68 R on NAS100 / SP500, -0.15 R on DJ30) but +0.07 R out of sample and -0.33 R on
+  the holdout.
+- Sweep Reversal flips sign between the periods (training +0.26 R, out of sample -0.26 R,
+  holdout +0.30 R): its wins are rare (15-23 %) and large, so a few trades decide each number.
+- The SMT at the sweep adds nothing measurable: the best variants are "no SMT" or "any SMT",
+  and requiring 30M+ does not lift them. The A/M and order-flow filters lift the training
+  numbers, which is what filters chosen on the same data do.
+
 ## What this says
 
 Nothing here is a validated trading pattern. 14 weeks is a short sample, and the holdout fell
@@ -72,6 +108,8 @@ Worth watching (forward test, paper or alerts, before any money):
 
 1. The 90-minute checklist without the premium / order-flow filters, 2R target.
 2. The London sweep + SMT in NY AM, 2R target.
+
+The Matrix setups as the screenshots draw them show no edge on this data, in any variant.
 
 What would make the next run worth more than this one:
 
