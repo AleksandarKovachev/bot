@@ -71,7 +71,9 @@ def trading_day(ts: np.ndarray) -> np.ndarray:
     return np.array([d.toordinal() for d in local.date], dtype=np.int64)
 
 
-class _Bars:
+class BarIndex:
+    """The bars as arrays, with the 15m closes, to find sweeps and purges."""
+
     def __init__(self, bars: pd.DataFrame):
         self.ts = bars["ts"].to_numpy(dtype=np.int64)
         self.high = bars["high"].to_numpy(dtype=float)
@@ -103,7 +105,7 @@ def _hhmm(ts: int) -> str:
 
 def sweeper_levels(bars: pd.DataFrame, cfg: SweeperCfg = SweeperCfg()) -> list[Level]:
     """Every level of the bars (ts, high, low, close; sorted), sorted by ready_ts."""
-    b = _Bars(bars)
+    b = BarIndex(bars)
     if len(b.ts) == 0:
         return []
     first = int(b.ts[0])
@@ -154,7 +156,7 @@ def sweeper_levels(bars: pd.DataFrame, cfg: SweeperCfg = SweeperCfg()) -> list[L
     return sorted(out, key=lambda lv: lv.ready_ts)
 
 
-def _swings(b: _Bars, open_ts: int, close_ts: int, n: int, day: int, first: int) -> list[tuple]:
+def _swings(b: BarIndex, open_ts: int, close_ts: int, n: int, day: int, first: int) -> list[tuple]:
     starts = np.arange(max(open_ts, first // 900 * 900), close_ts, 900)
     hi = np.full(len(starts), math.nan)
     lo = np.full(len(starts), math.nan)
