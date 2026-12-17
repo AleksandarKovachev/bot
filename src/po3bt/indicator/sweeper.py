@@ -9,12 +9,14 @@ From the "Po43 · The Matrix Unlocked" LIQUIDITY tables and the Matrix Escape Li
 - The previous trading day (18:00-17:00), the one before (PPD) and the previous week, issued
   fresh each trading day: their "taken" check restarts at 18:00 (the tables show PPD L and PW L
   taken at 18:00).
-- The last N finished 30m candles and the 15m swing highs / lows (n bars on each side).
+- The last N finished 30m candles of the session and the 15m swing highs / lows (n bars on
+  each side).
 
 A level is swept by the first 1m bar after it is ready that trades beyond it (the tables' green
 ✓ hh:mm), and purged by the first 15m candle that closes beyond it. In between it is "just
 swept". Session, cycle and day levels expire at the trading day's end (17:00), 30m candles
-after N newer ones. The correlated market's sweeps of the same levels mark a possible SMT.
+after N newer ones or at their session's end. The correlated market's sweeps of the same levels
+mark a possible SMT.
 """
 
 import math
@@ -39,7 +41,7 @@ TARGET_KINDS = frozenset({"session", "cycle", "day"})
 @dataclass(frozen=True)
 class SweeperCfg:
     sessions: tuple[tuple[str, int, int], ...] = SESSIONS  # NY minutes; start > end: evening before
-    candles_30m: int = 6
+    candles_30m: int = 3  # the screenshots sweep the last 1-3 finished candles of the session
     swing_n: int = 1
 
     def __post_init__(self):
@@ -133,6 +135,8 @@ def sweeper_levels(bars: pd.DataFrame, cfg: SweeperCfg = SweeperCfg()) -> list[L
         for name, start, end in cfg.sessions:
             lo = _at(d - timedelta(days=1) if start > end else d, start)
             window(name, "session", lo, _at(d, end), _at(d, end), close_ts, ordinal)
+        bounds = [(_at(d - timedelta(days=1) if s > e else d, s), _at(d, e))
+                  for _, s, e in cfg.sessions]  # fmt: skip
         for c, label in enumerate(CYCLE_LABELS):
             lo = _at(d, CYCLE_START + CYCLE_MIN * c)
             hi = _at(d, CYCLE_START + CYCLE_MIN * (c + 1))
@@ -148,7 +152,8 @@ def sweeper_levels(bars: pd.DataFrame, cfg: SweeperCfg = SweeperCfg()) -> list[L
             lo = _at(date.fromordinal(monday - 8), DAY_OPEN)  # the previous week's Sunday open
             window("PW", "day", lo, spans[-1][1], open_ts, close_ts, ordinal, spans)
         for t in range(open_ts, close_ts, 1800):
-            expires = min(t + 1800 * (cfg.candles_30m + 1), close_ts)
+            end = next((hi for lo, hi in bounds if lo <= t < hi), close_ts)
+            expires = min(t + 1800 * (cfg.candles_30m + 1), end)
             window(f"30m {_hhmm(t)}", "30m", t, t + 1800, t + 1800, expires, ordinal)
         raw.extend(_swings(b, open_ts, close_ts, cfg.swing_n, ordinal, first))
     out = [Level(*r[:7], b.first_beyond(r[2], r[3], r[5], r[6]),

@@ -236,7 +236,7 @@ def test_equal_levels_make_one_setup_with_merged_names():
     assert rows["level"].iat[0].split(" · ")[:2] == ["London L", "LO D L"]
 
 
-def test_an_unfilled_setup_is_never_invalidated():
+def test_an_unfilled_sweep_reversal_is_spent_even_after_a_breach():
     bars = sweep_day()
     put(bars, DAY, "03:00", open=99.0, high=99.0, low=97.8, close=97.9)
     put(bars, DAY, "03:01", open=97.9, high=98.4, low=97.9, close=98.3)  # setup, no gap after it
@@ -248,7 +248,9 @@ def test_an_unfilled_setup_is_never_invalidated():
 
     rows = sweeps(bars, "Asia L")
 
-    assert rows["invalid_ts"].tolist() == [-1]  # never filled: no re-arm, no failed level
+    # Never filled: no invalidation, no re-arm (unlike Purge & Revert), no failed level.
+    assert rows["decision_ts"].tolist() == [ny(DAY, "03:02")]
+    assert rows["invalid_ts"].tolist() == [-1]
     assert sweeps(bars, "Failed L").empty
 
 
@@ -266,3 +268,29 @@ def test_a_deeper_sweep_replaces_the_armed_level():
     assert len(longs) == 1  # no second setup when 04:13 closes back above LO A L's 99
     assert "Asia L" in longs["level"].iat[0].split(" · ")
     assert longs["decision_ts"].iat[0] == ny(DAY, "04:13")
+
+
+def test_a_wick_through_the_purged_level_is_no_reclaim():
+    bars = purge_day()
+    put(bars, DAY, "04:10", open=100.0, high=101.5, low=99.9, close=100.9)  # back inside at once
+    put(bars, DAY, "04:11", open=100.9, high=101.8, low=100.7, close=100.95)  # a wick again
+
+    first = purges(bars).iloc[0]
+    reclaim = purges(bars, confirm="reclaim")
+
+    assert first.decision_ts == ny(DAY, "04:15")  # no close above 101 yet: the MSS decides
+    assert reclaim.empty
+
+
+def test_a_missed_purge_re_arms_when_price_breaks_its_stop():
+    bars = purge_day()
+    put(bars, DAY, "04:13", high=101.1)  # no gap: the 04:12 setup is missed
+    put(bars, DAY, "04:14", high=100.7)
+    put(bars, DAY, "04:20", open=100.0, high=103.0, low=100.0, close=102.5)  # beyond its stop
+    put(bars, DAY, "04:21", open=102.5, high=102.6, low=100.5, close=100.7)
+
+    rows = purges(bars)
+
+    assert rows["decision_ts"].tolist() == [ny(DAY, "04:13"), ny(DAY, "04:22")]
+    assert rows["invalid_ts"].tolist() == [-1, -1]  # never filled: not invalidated
+    assert sweeps(bars, "Failed H").empty  # and no failed level

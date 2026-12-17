@@ -67,7 +67,8 @@ CISD_LOOKBACK = 30  # bars searched back from the extreme for the run into it
 class MatrixCfg:
     confirm: str = "first"  # Purge & Revert: first | mss | reclaim | cisd
     swing_n: int = 1  # bars on each side of an MSS swing
-    stop_atr: float = 0.15  # the stop's buffer beyond the extreme, in ATR(14) of 1m
+    stop_atr: float = 0.2  # the stop's buffer beyond the extreme in ATR(14) of 1m (fitted on
+    # the replays: runs/vantage/research-notes.md)
     smt_lookback: int = 10  # an SMT counts within this many bars around the sweep
     gap_bars: int = 2  # the entry gap may form up to this many bars after the decision
     entry_window_s: int = 1800  # the limit must fill within this; T1 first = ran away (missed)
@@ -186,13 +187,16 @@ class _Engine:
             r -= 1
         return float(self.o[r])
 
-    def confirmed(self, mode: str, d: int, price: float, ref: int, ext: int, j: int) -> bool:
+    def confirmed(self, mode: str, d: int, price: float, ref: int, ext: int, j: int,
+                  closed_beyond: bool = True) -> bool:  # fmt: skip
+        """A close at bar j that confirms the turn; a reclaim needs a close beyond the level
+        first (closed_beyond: a purge bar that closes back inside is a wick, not a reclaim)."""
         c = self.c[j]
 
         def past(level: float) -> bool:
             return not math.isnan(level) and (c < level if d < 0 else c > level)
 
-        if mode in ("reclaim", "first") and past(price):
+        if mode in ("reclaim", "first") and closed_beyond and past(price):
             return True
         if mode in ("mss", "first") and ref > 0:
             if past(self.swing_lo[ref - 1] if d < 0 else self.swing_hi[ref - 1]):
@@ -250,30 +254,33 @@ class _Engine:
 
     # -- arming, confirming, invalidating ---------------------------------------------------
 
-    def step(self, live: "_Live", d: int, j: int) -> bool:
+    def step(self, live: "_Live", d: int, j: int) -> str:
         """Advance a setup over bar j: the limit fills from gap_ts within the entry window
-        unless T1 comes first (missed); once filled, the stop before T1 invalidates it (True)."""
+        unless T1 comes first (missed). Returns "invalid" when a filled setup's stop comes
+        before T1, "breach" when price passes the stop of a setup that never filled (both
+        re-arm the level; only "invalid" leaves a failed level), else ""."""
         r = live.row
         t1 = r["t1"]
         hit_t1 = not math.isnan(t1) and (self.h[j] >= t1 if d > 0 else self.lo[j] <= t1)
-        if not live.filled:
-            if r["gap_ts"] < 0 or self.ts[j] >= r["gap_ts"] + self.cfg.entry_window_s:
-                live.done = True
-                return False
-            if self.ts[j] < r["gap_ts"]:
-                return False
+        stopped = self.lo[j] < r["stop"] if d > 0 else self.h[j] > r["stop"]
+        if live.state == "pending":
+            if r["gap_ts"] < 0 or self.ts[j] >= r["gap_ts"] + self.cfg.entry_window_s or (
+                    self.ts[j] >= r["gap_ts"] and hit_t1):  # fmt: skip
+                live.state = "missed"  # no gap, the window ended or it ran away to T1
+            elif self.ts[j] >= r["gap_ts"] and (
+                    self.lo[j] <= r["limit_edge"] if d > 0 else self.h[j] >= r["limit_edge"]):
+                live.state = "filled"
+        if live.state == "filled":
+            if stopped:
+                r["invalid_ts"] = int(self.ts[j])
+                live.state = "done"
+                return "invalid"
             if hit_t1:
-                live.done = True  # ran away
-                return False
-            if not (self.lo[j] <= r["limit_edge"] if d > 0 else self.h[j] >= r["limit_edge"]):
-                return False
-            live.filled = True
-        if self.lo[j] < r["stop"] if d > 0 else self.h[j] > r["stop"]:
-            r["invalid_ts"] = int(self.ts[j])
-            live.done = True
-            return True
-        live.done = hit_t1
-        return False
+                live.state = "done"
+        elif stopped:
+            live.state = "done"
+            return "breach"
+        return ""
 
     def fail(self, side: int, k: int) -> Level | None:
         price = float(self.h[k] if side > 0 else self.lo[k])
@@ -296,22 +303,26 @@ class _Engine:
         out: list[dict] = []
         ext = ref = p
         live = None
+        beyond = False  # a close beyond the purged level since the (re-)arming
         last = max(e, self.at(int(self.m.block_end[p])) - 1)
         for j in range(p, last + 1):
             if live is not None:
-                if not self.step(live, d, j):
-                    if live.done:
-                        break  # filled to T1, ran away or never filled: this arming is over
+                event = self.step(live, d, j)
+                if not event:
+                    if live.state == "done":
+                        break  # filled and T1 reached: this arming is over
                     continue
-                self.fail(-d, j)
-                live, ext, ref = None, j, j
+                if event == "invalid":
+                    self.fail(-d, j)
+                live, ext, ref, beyond = None, j, j, False
             elif j > e:
                 break
             elif self.h[j] > self.h[ext] if d < 0 else self.lo[j] < self.lo[ext]:
                 ext = j
-            if j <= e and self.confirmed(self.cfg.confirm, d, lv.price, ref, ext, j):
+            if j <= e and self.confirmed(self.cfg.confirm, d, lv.price, ref, ext, j, beyond):
                 live = _Live(self.row("purge", d, lv.name, lv.price, mark, p, ext, j), ())
                 out.append(live.row)
+            beyond = beyond or (self.c[j] > lv.price if d < 0 else self.c[j] < lv.price)
         return out
 
     def purges(self) -> list[dict]:
@@ -365,12 +376,13 @@ class _Engine:
         rearm: dict[int, list[tuple[int, Level]]] = {}
         for j in range(b0, b1 + 1):
             for live in lives:
-                if self.step(live, d, j):
+                event = self.step(live, d, j)
+                if event == "invalid":
                     failed = self.fail(side, j)
                     if failed is not None and failed.swept_ts >= 0:
                         by_bar.setdefault(self.at(failed.swept_ts), []).append((-1, failed))
                     rearm.setdefault(j, []).extend(live.levels)  # price is beyond them again
-            lives = [live for live in lives if not live.done]
+            lives = [live for live in lives if live.state != "done"]
             cands = [kl for kl in by_bar.get(j, []) + rearm.get(j, []) if kl[1].side == side]
             if cands:
                 prices = [lv.price for _, lv in cands]
@@ -400,8 +412,7 @@ class _Engine:
 class _Live:
     row: dict
     levels: tuple[tuple[int, Level], ...]  # the levels a Sweep Reversal re-arms when invalidated
-    filled: bool = False
-    done: bool = False
+    state: str = "pending"  # pending | filled | missed (still watched for a breach) | done
 
 
 @dataclass

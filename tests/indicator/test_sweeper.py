@@ -80,18 +80,18 @@ def test_the_previous_day_and_week_are_issued_fresh_each_day():
     assert (tuesday.price, tuesday.swept_ts) == (95.0, -1)  # Friday's: the weekend is skipped
 
 
-def test_30m_candles_expire_after_six_newer_candles():
+def test_30m_candles_expire_after_three_newer_candles():
     bars = trading_days("2026-12-02", "2026-12-03")
-    put(bars, "2026-12-03", "05:10", high=101.0)
-    put(bars, "2026-12-03", "06:10", high=100.9)
-    put(bars, "2026-12-03", "08:40", high=101.5)
+    put(bars, "2026-12-03", "03:10", high=101.0)
+    put(bars, "2026-12-03", "04:10", high=100.9)
+    put(bars, "2026-12-03", "05:10", high=101.5)
 
     levels = sweeper_levels(bars)
 
-    old = one(levels, "30m 05:00 H", "2026-12-03")
-    assert (old.ready_ts, old.expires_ts) == (ny("2026-12-03", "05:30"), ny("2026-12-03", "08:30"))
-    assert old.swept_ts == -1  # 08:40 is after it expired
-    assert one(levels, "30m 06:00 H", "2026-12-03").swept_ts == ny("2026-12-03", "08:40")
+    old = one(levels, "30m 03:00 H", "2026-12-03")
+    assert (old.ready_ts, old.expires_ts) == (ny("2026-12-03", "03:30"), ny("2026-12-03", "05:00"))
+    assert old.swept_ts == -1  # 05:10 is after it expired
+    assert one(levels, "30m 04:00 H", "2026-12-03").swept_ts == ny("2026-12-03", "05:10")
 
 
 def test_15m_swings_need_one_candle_each_side():
@@ -246,3 +246,14 @@ def test_swings_have_no_counterpart():
 
     swing = one(levels, "Swing 15 09:00 H", "2026-12-03")
     assert marks[levels.index(swing)] == (-1,)
+
+
+def test_30m_candles_expire_at_their_sessions_end():
+    bars = trading_days("2026-12-02", "2026-12-03")
+    put(bars, "2026-12-03", "06:10", high=101.0)  # London's 06:00 candle
+    put(bars, "2026-12-03", "07:05", high=101.5)  # NY AM
+
+    level = one(sweeper_levels(bars), "30m 06:00 H", "2026-12-03")
+
+    assert level.expires_ts == ny("2026-12-03", "07:00")
+    assert level.swept_ts == -1

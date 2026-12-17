@@ -82,3 +82,82 @@ def ny_ts(day: str, hhmm: str) -> int:
 def day_offset(theirs: dict[str, tuple[float, str | None]], ours: dict[str, float]) -> float:
     """Their price minus ours: the median over the cells both have."""
     return statistics.median(theirs[c][0] - ours[c] for c in theirs if c in ours)
+
+
+@dataclass(frozen=True)
+class Seen:
+    """A setup drawn on a screenshot. None: not shown (not asserted)."""
+
+    symbol: str
+    day: str
+    setup: str | None  # purge | sweep
+    dir: int
+    decision: tuple[str, str]  # the label time's window (NY, bar closes)
+    label: str | None = None
+    level: str | None = None
+    t1: float | None = None
+    t1_name: str | None = None
+    t2: float | None = None
+    t2_name: str | None = None
+    phase: str | None = None
+    macro: bool | None = None
+    extreme: float | None = None
+    entry: float | None = None
+    stop: float | None = None
+    smt: bool | None = None
+    unasserted: tuple[tuple[str, str], ...] = ()  # (field, why the data cannot show it)
+
+
+def around(hhmm: str, minutes: int = 2) -> tuple[str, str]:
+    t = datetime.strptime(hhmm, "%H:%M")
+    return tuple((t + timedelta(minutes=k)).strftime("%H:%M") for k in (-minutes, minutes))
+
+
+_ENTRY_30S = "their entry filled inside the decision minute on a 30s / 5s chart; ours has no gap"
+SEEN = [
+    Seen("NAS100ft", "2026-11-27", "purge", -1, around("04:20"), label="LO M", t1=26645.25,
+         t1_name="LO A L", extreme=26864.50, entry=26833.00, stop=26868.75, smt=True),
+    Seen("NAS100ft", "2026-12-03", "sweep", -1, around("05:31"), label="LO D",
+         level="30m 05:00 H", phase="A", t1=27176.25, t1_name="LO M L", entry=27315.50, smt=True,
+         unasserted=(("entry", "ours 27305.85: the newest gap; theirs sits 10 points higher"),)),
+    Seen("NAS100ft", "2026-12-08", "sweep", -1, around("06:19"), label="LO D",
+         level="30m 05:00 H", phase="M", t1=26411.50, t1_name="Asia L", t2=26374.75,
+         t2_name="PD L", entry=26644.50, smt=True,
+         unasserted=(("entry", "ours 26634.35: the newest gap; theirs ran away (no gap)"),)),
+    Seen("NAS100ft", "2026-12-08", None, 1, ("07:08", "07:12"), t1_name="LO M H",
+         entry=26671.50),
+    Seen("NAS100ft", "2026-12-08", "sweep", 1, around("09:16"), label="AM M", level="AM A L",
+         phase="M", macro=True, t1=26720.25, t1_name="AM A H", t2=26743.50, t2_name="LO M H",
+         entry=26603.75, stop=26601.00, smt=True),
+    Seen("NAS100ft", "2026-12-08", "purge", 1, around("09:34"), label="AM M", t1=26720.25,
+         t1_name="AM A H", t2=26743.50, t2_name="LO M H", smt=True),
+    Seen("NAS100ft", "2026-12-08", "purge", -1, around("09:57"), label="AM M", phase="D",
+         macro=True, t1=26411.50, t1_name="Asia L", t2=26374.75, t2_name="PD L", entry=26710.50,
+         smt=False, unasserted=(("smt", "ours sees a 3m / 10m SMT on SP500ft / DJ30ft; theirs "
+                                        "none on MES / MYM"),)),
+    Seen("NAS100ft", "2026-12-08", None, 1, ("10:41", "11:09"), phase="D", macro=True,
+         t1=26820.50, t1_name="AM M H", t2=27120.00, t2_name="PD H", entry=26529.25, smt=True),
+    Seen("DJ30ft", "2026-12-08", "purge", 1, around("08:52"), label="AM M", phase="A",
+         macro=True, t1=50544.50, t1_name="AM A H", t2=50578.50, t2_name="LO M H",
+         entry=50478.00, stop=50461.92, smt=True),
+    Seen("DJ30ft", "2026-12-08", "sweep", 1, around("09:01"), label="AM M", level="Failed L",
+         phase="M", macro=True, t1=50544.50, t1_name="AM A H", extreme=50442.50, entry=50462.00,
+         stop=50440.49, smt=True),
+    Seen("DJ30ft", "2026-12-08", "purge", -1, around("09:30"), label="AM M", phase="M",
+         t1=50420.00, t1_name="London L", t2=50319.50, t2_name="Asia L", entry=50536.20,
+         stop=50581.39, smt=True, unasserted=(("entry", _ENTRY_30S),)),
+]
+
+# Index into SEEN -> why our bars cannot reproduce it (a feed difference, not a rule).
+KNOWN_MISSES: dict[int, str] = {
+    3: "the label's type and time are hidden; its entry 26671.50 is the near edge of our 07:12 "
+       "gap (26671.03 + 1.04), but no setup of ours decides at 07:08-07:12 (our Sweep Reversal "
+       "of 30m 06:30 L at 07:04 had no gap)",
+    4: "their 'AM A L' +5 sits near 26602 while their own table has AM A L at 26630.75 (taken "
+       "08:30); our lows of 08:28-09:16 are 26567-26585 (MNQ 26568-26586): no level of ours is "
+       "near their extreme",
+}
+# Setups of ours per day, session block and type that the screenshots do not show: a guard
+# against firing on every wick (arming every swept level gave up to 34), not Po43's count,
+# which the screenshots do not give (v2 makes 2-14).
+EXTRA_BOUND = 15
