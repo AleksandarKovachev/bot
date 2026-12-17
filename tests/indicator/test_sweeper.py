@@ -5,10 +5,12 @@ import pandas as pd
 
 from fixtures.ny_bars import ny, put, trading_days
 from po3bt.indicator.sweeper import (
+    Level,
     correlate_sweeps,
     cycle_frame,
     level_state,
     liquidity_table,
+    nearest_only,
     smt_mark,
     sweeper_levels,
     untaken,
@@ -257,3 +259,13 @@ def test_30m_candles_expire_at_their_sessions_end():
 
     assert level.expires_ts == ny("2026-12-03", "07:00")
     assert level.swept_ts == -1
+
+
+def test_only_the_nearest_day_level_of_a_side_stays_a_target():
+    def low(name, kind, price):
+        return Level(name, kind, -1, price, 0, 0, 10, -1, -1, 1)
+
+    book = [low("PD L", "day", 99.5), low("PPD L", "day", 99.2), low("LO A L", "cycle", 99.0),
+            low("PW L", "day", 98.0)]  # fmt: skip
+
+    assert [lv.name for lv in nearest_only(book)] == ["PD L", "LO A L"]

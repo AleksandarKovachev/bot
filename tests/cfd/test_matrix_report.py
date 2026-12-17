@@ -67,3 +67,13 @@ def test_the_baseline_keeps_the_distances_and_flips_some_directions():
     assert np.allclose(np.abs(mirrored["stop"] - entry), 1.0)  # |limit 100 - stop 99|
     assert np.allclose(np.abs(mirrored["t1"] - entry), 5.0)  # |t1 105 - limit 100|
     assert (mirrored["decision_ts"] == T0 + 120).all() and (mirrored["gap_ts"] == -1).all()
+
+
+def test_a_gap_formed_before_the_decision_waits_for_the_decision():
+    early = setup(decision_ts=T0 + 240, gap_ts=T0 + 120)  # the 4th candle touches 100 too early
+
+    trades = _trades(early, "edge", "2R", candles(FLAT_THEN_UP), 0.0)
+    mirrored = _mirror(early, "edge", candles(FLAT_THEN_UP), seed=1)
+
+    assert trades.empty  # after the decision price never comes back to 100
+    assert mirrored["decision_ts"].iat[0] == T0 + 240

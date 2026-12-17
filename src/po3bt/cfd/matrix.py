@@ -13,11 +13,14 @@ Vantage bars in tests/replay; the liquidity comes from po3bt.indicator.sweeper:
    Sweeper's book, or a failed level, is swept; it stays armed until a 1m close comes back
    inside (the setup), a 15m candle closes beyond it (purged) or the session ends.
 
-Both: one setup per level and side per arming; an invalidated setup (price beyond its stop)
-re-arms its level and leaves a failed level ("BSL Failed high") at the invalidating bar's
-extreme. The stop sits beyond the extreme by stop_atr x ATR(14). T1 / T2 are the nearest
-untaken session, 90m-cycle, PD, PPD or PW levels beyond the decision close (equal prices merged:
-"London L · LO D L"). The entry is a limit at the newest gap of the trade's side formed from the
+Both: one setup per level and side per arming. A setup fills at its limit within the entry
+window from the decision (or from its gap, when that forms later); a filled setup stopped before
+T1 is invalidated: it re-arms its level and leaves a failed level ("BSL Failed high") at the
+stopping bar's extreme. A Purge & Revert also re-arms when price passes the stop of a setup that
+never filled (no failed level); a Sweep Reversal does not. The stop sits beyond the extreme by
+stop_atr x ATR(14). T1 / T2 are the nearest untaken session, 90m-cycle, PD, PPD or PW levels
+beyond the decision close, the nearest day level only (equal prices merged: "London L · LO D
+L"). The entry is a limit at the newest gap of the trade's side formed from the
 sweep to the decision plus gap_bars (its near edge, or its middle). Tags: the 90m cycle, the 30m
 third of the cycle holding the extreme ("High in A"), the macro window (xx:45-xx:15), the 90m
 order flow, the SMT at the sweep and the Sweeper's correlated-market mark.
@@ -42,6 +45,7 @@ from po3bt.indicator.sweeper import (
     Level,
     correlate_sweeps,
     cycle_frame,
+    nearest_only,
     smt_mark,
     sweeper_levels,
     trading_day,
@@ -209,9 +213,7 @@ class _Engine:
         found = untaken(self.targets_by_day.get(int(self.m.day[j]), ()), int(self.ts[j]), d)
         c = self.c[j]
         groups: list[tuple[float, list[str]]] = []
-        for lv in found:
-            if not (lv.price < c if d < 0 else lv.price > c):
-                continue
+        for lv in nearest_only([lv for lv in found if (lv.price < c if d < 0 else lv.price > c)]):
             if groups and groups[-1][0] == lv.price:
                 groups[-1][1].append(lv.name)
             else:
@@ -264,10 +266,11 @@ class _Engine:
         hit_t1 = not math.isnan(t1) and (self.h[j] >= t1 if d > 0 else self.lo[j] <= t1)
         stopped = self.lo[j] < r["stop"] if d > 0 else self.h[j] > r["stop"]
         if live.state == "pending":
-            if r["gap_ts"] < 0 or self.ts[j] >= r["gap_ts"] + self.cfg.entry_window_s or (
-                    self.ts[j] >= r["gap_ts"] and hit_t1):  # fmt: skip
+            start = max(r["gap_ts"], r["decision_ts"])  # a gap known before the decision waits
+            if r["gap_ts"] < 0 or self.ts[j] >= start + self.cfg.entry_window_s or (
+                    self.ts[j] >= start and hit_t1):  # fmt: skip
                 live.state = "missed"  # no gap, the window ended or it ran away to T1
-            elif self.ts[j] >= r["gap_ts"] and (
+            elif self.ts[j] >= start and (
                     self.lo[j] <= r["limit_edge"] if d > 0 else self.h[j] >= r["limit_edge"]):
                 live.state = "filled"
         if live.state == "filled":

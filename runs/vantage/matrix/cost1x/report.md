@@ -17,34 +17,34 @@ Grid, fixed before the run: setup (Purge & Revert with confirmation first / MSS 
 | setup | pick | walk-forward OOS | baseline | last 4 weeks |
 |---|---|---|---|---|
 | purge | `purge mss smt:30m+ A/M market -> 2R` | 164 trades, win 41%, avg +0.016 R, total +2.6 R, p 0.438 | 492 trades, win 37%, avg -0.022 R, total -10.6 R, p 0.642 | 155 trades, win 41%, avg +0.069 R, total +10.7 R, p 0.260 |
-| sweep | `sweep smt:none A/M edge -> 2R` | 571 trades, win 26%, avg -0.104 R, total -59.1 R, p 0.857 | 706 trades, win 33%, avg -0.126 R, total -88.9 R, p 0.992 | 241 trades, win 32%, avg -0.127 R, total -30.6 R, p 0.921 |
+| sweep | `sweep smt:none A/M edge -> 2R` | 562 trades, win 27%, avg -0.087 R, total -48.7 R, p 0.812 | 706 trades, win 33%, avg -0.139 R, total -97.9 R, p 0.996 | 241 trades, win 32%, avg -0.127 R, total -30.6 R, p 0.921 |
 
 ## Candidates on the training span (top 25 by avg R)
 
 | candidate | n | win | avg R | total R | p | Holm | BH | NAS100ft | SP500ft | DJ30ft |
 |---|---|---|---|---|---|---|---|---|---|---|
-| `sweep smt:30m+ flow edge -> plan` | 244 | 22% | +0.124 | +30.2 | 0.286 | 1.00 | 1.00 | +0.38 | -0.28 | +0.26 |
-| `purge mss smt:30m+ A/M flow market -> plan` | 129 | 51% | +0.097 | +12.5 | 0.232 | 1.00 | 1.00 | +0.29 | -0.05 | +0.07 |
+| `sweep smt:30m+ flow edge -> plan` | 244 | 22% | +0.121 | +29.4 | 0.291 | 1.00 | 1.00 | +0.37 | -0.28 | +0.25 |
+| `purge mss smt:30m+ A/M flow market -> plan` | 129 | 52% | +0.096 | +12.4 | 0.235 | 1.00 | 1.00 | +0.29 | -0.05 | +0.07 |
 | `purge mss smt:30m+ A/M flow market -> 2R` | 131 | 44% | +0.092 | +12.0 | 0.213 | 1.00 | 1.00 | +0.04 | +0.07 | +0.15 |
-| `purge mss smt:any A/M flow market -> plan` | 150 | 51% | +0.083 | +12.5 | 0.243 | 1.00 | 1.00 | +0.27 | +0.00 | +0.01 |
-| `purge mss smt:none A/M flow market -> plan` | 150 | 51% | +0.083 | +12.5 | 0.243 | 1.00 | 1.00 | +0.27 | +0.00 | +0.01 |
-| `purge mss smt:30m+ flow market -> plan` | 151 | 50% | +0.065 | +9.8 | 0.293 | 1.00 | 1.00 | +0.17 | +0.02 | +0.01 |
+| `purge mss smt:any A/M flow market -> plan` | 150 | 52% | +0.082 | +12.3 | 0.246 | 1.00 | 1.00 | +0.27 | +0.00 | +0.00 |
+| `purge mss smt:none A/M flow market -> plan` | 150 | 52% | +0.082 | +12.3 | 0.246 | 1.00 | 1.00 | +0.27 | +0.00 | +0.00 |
 | `purge mss smt:30m+ flow market -> 2R` | 155 | 42% | +0.064 | +10.0 | 0.270 | 1.00 | 1.00 | +0.02 | +0.11 | +0.06 |
+| `purge mss smt:30m+ flow market -> plan` | 151 | 51% | +0.064 | +9.7 | 0.296 | 1.00 | 1.00 | +0.17 | +0.02 | +0.01 |
 | `purge mss smt:30m+ A/M market -> 2R` | 492 | 41% | +0.063 | +31.1 | 0.146 | 1.00 | 1.00 | +0.06 | +0.22 | -0.06 |
-| `sweep smt:any flow edge -> plan` | 337 | 23% | +0.061 | +20.4 | 0.360 | 1.00 | 1.00 | +0.31 | -0.26 | +0.12 |
 | `purge mss smt:any A/M flow market -> 2R` | 153 | 42% | +0.060 | +9.3 | 0.282 | 1.00 | 1.00 | +0.01 | +0.05 | +0.11 |
 | `purge mss smt:none A/M flow market -> 2R` | 154 | 42% | +0.057 | +8.7 | 0.294 | 1.00 | 1.00 | +0.01 | +0.05 | +0.10 |
-| `purge mss smt:any flow market -> plan` | 177 | 50% | +0.051 | +9.0 | 0.318 | 1.00 | 1.00 | +0.15 | +0.02 | +0.00 |
-| `purge mss smt:none flow market -> plan` | 177 | 50% | +0.051 | +9.0 | 0.318 | 1.00 | 1.00 | +0.15 | +0.02 | +0.00 |
-| `sweep smt:none flow edge -> plan` | 343 | 23% | +0.046 | +15.8 | 0.390 | 1.00 | 1.00 | +0.30 | -0.27 | +0.10 |
-| `sweep smt:any A/M flow edge -> plan` | 184 | 23% | +0.044 | +8.1 | 0.419 | 1.00 | 1.00 | +0.21 | -0.24 | +0.14 |
-| `sweep smt:any A/M flow edge -> 2R` | 180 | 39% | +0.043 | +7.8 | 0.345 | 1.00 | 1.00 | +0.25 | -0.18 | +0.03 |
-| `sweep smt:none A/M flow edge -> plan` | 187 | 24% | +0.037 | +6.9 | 0.431 | 1.00 | 1.00 | +0.21 | -0.26 | +0.14 |
-| `sweep smt:none A/M flow edge -> 2R` | 183 | 39% | +0.036 | +6.6 | 0.368 | 1.00 | 1.00 | +0.25 | -0.20 | +0.03 |
+| `purge mss smt:any flow market -> plan` | 177 | 51% | +0.050 | +8.8 | 0.321 | 1.00 | 1.00 | +0.15 | +0.02 | -0.00 |
+| `purge mss smt:none flow market -> plan` | 177 | 51% | +0.050 | +8.8 | 0.321 | 1.00 | 1.00 | +0.15 | +0.02 | -0.00 |
+| `sweep smt:any flow edge -> plan` | 336 | 23% | +0.038 | +12.9 | 0.409 | 1.00 | 1.00 | +0.31 | -0.30 | +0.09 |
+| `sweep smt:any A/M flow edge -> 2R` | 179 | 39% | +0.034 | +6.0 | 0.378 | 1.00 | 1.00 | +0.25 | -0.18 | +0.00 |
 | `purge mss smt:any flow market -> 2R` | 182 | 41% | +0.027 | +4.9 | 0.388 | 1.00 | 1.00 | -0.02 | +0.05 | +0.04 |
+| `sweep smt:none A/M flow edge -> 2R` | 182 | 39% | +0.026 | +4.8 | 0.403 | 1.00 | 1.00 | +0.25 | -0.20 | +0.00 |
+| `sweep smt:any A/M flow edge -> plan` | 183 | 23% | +0.026 | +4.7 | 0.452 | 1.00 | 1.00 | +0.21 | -0.24 | +0.09 |
+| `sweep smt:none flow edge -> plan` | 342 | 23% | +0.024 | +8.3 | 0.441 | 1.00 | 1.00 | +0.30 | -0.31 | +0.07 |
 | `purge mss smt:none flow market -> 2R` | 183 | 40% | +0.024 | +4.4 | 0.400 | 1.00 | 1.00 | -0.02 | +0.05 | +0.03 |
 | `purge mss smt:any A/M market -> 2R` | 577 | 40% | +0.020 | +11.3 | 0.360 | 1.00 | 1.00 | +0.03 | +0.16 | -0.11 |
 | `sweep smt:30m+ flow edge -> 2R` | 246 | 38% | +0.020 | +4.8 | 0.416 | 1.00 | 1.00 | +0.15 | -0.22 | +0.10 |
+| `sweep smt:none A/M flow edge -> plan` | 186 | 23% | +0.019 | +3.5 | 0.465 | 1.00 | 1.00 | +0.21 | -0.26 | +0.09 |
 | `purge mss smt:none A/M market -> 2R` | 578 | 40% | +0.019 | +10.8 | 0.366 | 1.00 | 1.00 | +0.03 | +0.16 | -0.11 |
 | `purge mss smt:30m+ market -> 2R` | 562 | 40% | +0.017 | +9.6 | 0.379 | 1.00 | 1.00 | +0.01 | +0.19 | -0.12 |
 | `sweep smt:30m+ A/M flow edge -> 2R` | 145 | 38% | +0.005 | +0.8 | 0.482 | 1.00 | 1.00 | +0.16 | -0.28 | +0.15 |

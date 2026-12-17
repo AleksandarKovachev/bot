@@ -239,6 +239,19 @@ def smt_mark(level: Level, corr_swept: tuple[int, ...], ts: int) -> str:
     return "correlate" if any(swept) else ""
 
 
+def nearest_only(levels: Sequence[Level]) -> list[Level]:
+    """Levels sorted nearest first, with only the first (the nearest) PD / PPD / PW level kept:
+    the untaken daily and weekly levels show, and serve as targets, one per side."""
+    out, seen_day = [], False
+    for lv in levels:
+        if lv.kind == "day":
+            if seen_day:
+                continue
+            seen_day = True
+        out.append(lv)
+    return out
+
+
 def liquidity_table(levels: Sequence[Level], as_of: int) -> pd.DataFrame:
     """The Po43 LIQUIDITY rows of as_of's trading day: high / low and the time each was taken
     before as_of (-1: still untaken)."""

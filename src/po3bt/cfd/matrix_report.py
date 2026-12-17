@@ -2,10 +2,12 @@
 
 The setups of po3bt.cfd.matrix v2 (Purge & Revert, Sweep Reversal), as replayed against the Po43
 screenshots in tests/replay, in every variant of matrix_grid(), on 1m bars of the cached Vantage
-indices (each against the other two). Each variant enters at the reclaim gap's near edge (a limit
-from the moment the gap is known, 30 minutes to fill, missed when T1 comes first) or at market at
-the decision, and is traded two ways: the indicator's plan (half at T1, the rest's stop to the
-entry, the rest at T2; everything at T1 without a T2) or a plain 2R target.
+indices (each against the other two). Each variant enters at the reclaim gap's near edge (a
+limit from the decision, or from the gap when it forms after it, 30 minutes to fill, missed when
+T1 comes first) or at market at the decision, and is traded two ways: the indicator's plan (half
+at T1, the rest's stop to the entry, the rest at T2; everything at T1 without a T2) or a plain
+2R target. The market variants trade the same setups, whose re-arms and failed levels follow
+the engine's limit-fill lifecycle.
 
 Scored like po3bt.cfd.pattern_report: pooled over the three indices, walk-forward, the last 4
 weeks scored once for the overall pick (and once per setup type), a random-direction baseline
@@ -85,7 +87,8 @@ def _trades(setups: pd.DataFrame, entry: str, mode: str, candles: pd.DataFrame,
         if entry == "edge":
             if s.gap_ts < 0 or math.isnan(s.limit_edge):
                 continue  # no gap: "run away (no FG)"
-            start, limit, ref = int(s.gap_ts), float(s.limit_edge), float(s.limit_edge)
+            start = max(int(s.gap_ts), int(s.decision_ts))  # never before the setup exists
+            limit = ref = float(s.limit_edge)
         else:
             i = int(np.searchsorted(ts, s.decision_ts))
             if i >= len(ts):
@@ -107,12 +110,14 @@ def _trades(setups: pd.DataFrame, entry: str, mode: str, candles: pd.DataFrame,
 
 def _mirror(setups: pd.DataFrame, entry: str, candles: pd.DataFrame, seed: int = 0) -> pd.DataFrame:
     """The baseline's setups: seeded random directions, entered at market when the variant
-    would start (the gap for edge entries, the decision for market), with the variant's stop
-    and target distances around that entry."""
+    would start (the decision, or the gap's close when it is later, for edge entries), with the
+    variant's stop and target distances around that entry."""
     keep = setups if entry == "market" else setups[setups["gap_ts"] >= 0]
     if len(keep) == 0:
         return keep
-    start = (keep["decision_ts"] if entry == "market" else keep["gap_ts"]).to_numpy(dtype=np.int64)
+    start = keep["decision_ts"].to_numpy(dtype=np.int64)
+    if entry == "edge":
+        start = np.maximum(start, keep["gap_ts"].to_numpy(dtype=np.int64))
     ts = candles["ts"].to_numpy(dtype=np.int64)
     at = np.minimum(np.searchsorted(ts, start), len(ts) - 1)
     ref = candles["open"].to_numpy(dtype=float)[at]

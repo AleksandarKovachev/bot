@@ -151,8 +151,9 @@ SEEN = [
 # Index into SEEN -> why our bars cannot reproduce it (a feed difference, not a rule).
 KNOWN_MISSES: dict[int, str] = {
     3: "the label's type and time are hidden; its entry 26671.50 is the near edge of our 07:12 "
-       "gap (26671.03 + 1.04), but no setup of ours decides at 07:08-07:12 (our Sweep Reversal "
-       "of 30m 06:30 L at 07:04 had no gap)",
+       "gap (26671.03 + 1.04), but no long of ours decides at 07:08-07:12: the 07:03 bar takes "
+       "the 06:30 candle's low 26647.52 and closes back above it, but London's last 30m candle "
+       "expires with London at 07:00 (only shorts on LO D H fire at 07:01-07:02)",
     4: "their 'AM A L' +5 sits near 26602 while their own table has AM A L at 26630.75 (taken "
        "08:30); our lows of 08:28-09:16 are 26567-26585 (MNQ 26568-26586): no level of ours is "
        "near their extreme",

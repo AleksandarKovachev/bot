@@ -158,20 +158,25 @@ setups per index over 14 weeks). Reports in `runs/vantage/matrix/cost1x/` and `c
 | | 1x cost | 2x cost |
 | --- | --- | --- |
 | Walk-forward OOS, pooled | 176 trades, -0.062 R | 142 trades, -0.163 R |
-| Random-direction baseline | 492 trades, -0.022 R | 879 trades, -0.082 R |
+| Random baseline (final pick, training span) | 492 trades, -0.022 R | 879 trades, -0.082 R |
 | Final pick | P&R, MSS, 30M+ SMT, A/M, market, 2R | Sweep Reversal, no SMT, A/M, market, plan |
-| Last 4 weeks (not clean) | 155 trades, +0.069 R (p 0.26) | 510 trades, -0.100 R |
+| Last 4 weeks (not clean) | 155 trades, +0.069 R (p 0.26) | 510 trades, -0.113 R |
 | Best p / Holm / BH | 0.15 / 1.00 / 1.00 | 0.10 / 1.00 / 1.00 |
 
 - Purge & Revert with the MSS confirmation tops the training span (+0.06 to +0.10 R, 130-490
   trades), the only family near positive out of sample at 1x (+0.016 R, 164 trades), negative at
   2x. The MSS beats the "first" confirmation the replays favour: matching the screenshots and
   trading well are different questions.
-- Sweep Reversal wins 22-33 % and loses out of sample in every reading (-0.10 to -0.18 R); its
+- Sweep Reversal wins 22-33 % and loses out of sample in every reading (-0.09 to -0.18 R); its
   best training variant (30M+ SMT, order flow, gap entry, plan: +0.12 R, 244 trades) does not
   survive.
 - The gap-edge limit entry does not beat market entries for Purge & Revert; the order-flow and
   A / M filters lift the training numbers only, as filters chosen on the same data do.
+- 25 (1x) / 27 (2x) of the 192 candidates are positive on the training span; the best p is
+  0.15 / 0.10, 1.00 after Holm and BH.
+- A limit is only placed once the setup exists (from the decision, or from the gap's close when
+  the gap forms later); a first run let gaps formed before the decision fill early, about 9 % of
+  the gap-entry trades (fixed, numbers above are after the fix).
 
 ## What this says
 
@@ -186,8 +191,9 @@ Worth watching (forward test, paper or alerts, before any money):
 2. The London sweep + SMT in NY AM, 2R target.
 
 The Matrix setups as the screenshots draw them show no edge on this data, in any variant: v2
-reproduces 9 of the 11 replayable screenshot setups at the same minute and still loses against
-its random baseline out of sample. The Sweeper itself (the levels, sweep and purge states) is
+reproduces 9 of the 11 replayable screenshot setups at the same minute, and out of sample it
+loses (-0.06 R at 1x, -0.16 R at 2x) about as much as random directions with the same distances
+lose on the training span (-0.02 / -0.08 R). The Sweeper itself (the levels, sweep and purge states) is
 a faithful copy of the Po43 liquidity tables and is worth having on the chart as context.
 
 What would make the next run worth more than this one:

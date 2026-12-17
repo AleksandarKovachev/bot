@@ -294,3 +294,27 @@ def test_a_missed_purge_re_arms_when_price_breaks_its_stop():
     assert rows["decision_ts"].tolist() == [ny(DAY, "04:13"), ny(DAY, "04:22")]
     assert rows["invalid_ts"].tolist() == [-1, -1]  # never filled: not invalidated
     assert sweeps(bars, "Failed H").empty  # and no failed level
+
+
+def test_the_entry_window_starts_at_the_decision_when_the_gap_came_first():
+    bars = purge_day()
+    put(bars, DAY, "04:14", open=99.9, high=100.0, low=99.3, close=99.7)  # no MSS yet
+    put(bars, DAY, "04:20", open=99.7, high=99.9, low=99.4, close=99.5)  # MSS: decided 04:21
+    for minute in range(21, 46):  # under the 04:14 gap's edge 100.0 for 25 minutes
+        put(bars, DAY, f"04:{minute:02d}", open=99.8, high=99.9, low=99.6, close=99.8)
+    put(bars, DAY, "04:46", open=99.8, high=100.1, low=99.7, close=100.0)  # filled
+    put(bars, DAY, "04:50", open=100.0, high=103.0, low=100.0, close=102.5)  # stopped
+
+    row = purges(bars, confirm="mss").iloc[0]
+
+    assert (row.decision_ts, row.gap_ts) == (ny(DAY, "04:21"), ny(DAY, "04:15"))
+    assert row.invalid_ts == ny(DAY, "04:50")  # the 30 minutes ran from 04:21, not 04:15
+
+
+def test_equal_target_prices_merge_their_names():
+    bars = purge_day()
+    put(bars, "2026-12-02", "20:00", low=99.0)  # Asia L at LO A L's price
+
+    row = purges(bars).iloc[0]
+
+    assert (row.t1, row.t1_name) == (99.0, "Asia L · LO A L")
