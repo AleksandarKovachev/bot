@@ -112,10 +112,12 @@ the default; `"utc"` for a server on UTC). A cache written before that conversio
 into UTC days once on the next load (the file `CLOCK-UTC` marks it); every session, cycle and
 killzone of the research depends on it.
 
-The cache follows the terminal's historical-bars setting. On this laptop MT5 currently exposes
-data from 2026-08-31 onward, so requests for older bars will not create older history. Increase
-the terminal's “Max. bars in chart” and load more history in MT5 before expecting a longer
-backtest. The current UTC day is refreshed on each run and cached once it closes.
+The cache follows the terminal's historical-bars setting. The committed research cache starts
+at 2020-09-28 UTC for all three symbols, the first common date with bars for `NAS100ft`,
+`SP500ft` and `DJ30ft`. With “Max. bars in chart” set to Unlimited, the logged-in Vantage
+terminal exposed history back to 2012-06-21, but the older bars are kept out of this shared-range
+cache. The available range depends on what the broker retains for the account and symbol. The
+current UTC day is refreshed on each run and cached as a partial file until it closes.
 
 ## The 90-minute setup checklist
 
