@@ -203,6 +203,35 @@ def untaken(levels: Sequence[Level], ts: int, side: int,
     return sorted(out, key=lambda lv: lv.price * side)
 
 
+PAIRED_KINDS = frozenset({"session", "cycle", "day", "30m"})
+
+
+def correlate_sweeps(chart: Sequence[Level], correlates: Sequence[Sequence[Level]],
+                     inverted: Sequence[bool] = ()) -> list[tuple[int, ...]]:  # fmt: skip
+    """Per chart level: each correlate's swept_ts of the same window's level (same kind, row and
+    ready_ts; the opposite side for an inverted correlate), -1 when it has none or it was not
+    swept. Swings and failed levels have no counterpart."""
+    books = []
+    for k, levels in enumerate(correlates):
+        flip = -1 if k < len(inverted) and inverted[k] else 1
+        books.append({(lv.kind, lv.name[:-2], lv.ready_ts, lv.side * flip): lv.swept_ts
+                      for lv in levels if lv.kind in PAIRED_KINDS})  # fmt: skip
+    return [tuple(book.get((lv.kind, lv.name[:-2], lv.ready_ts, lv.side), -1)
+                  if lv.kind in PAIRED_KINDS else -1 for book in books)
+            for lv in chart]  # fmt: skip
+
+
+def smt_mark(level: Level, corr_swept: tuple[int, ...], ts: int) -> str:
+    """After the bar at ts: "chart" when the chart swept the level and a correlate has not (a
+    possible SMT), "correlate" when a correlate swept it and the chart has not, else ""."""
+    if not corr_swept:
+        return ""
+    swept = [0 <= t <= ts for t in corr_swept]
+    if 0 <= level.swept_ts <= ts:
+        return "chart" if not all(swept) else ""
+    return "correlate" if any(swept) else ""
+
+
 def liquidity_table(levels: Sequence[Level], as_of: int) -> pd.DataFrame:
     """The Po43 LIQUIDITY rows of as_of's trading day: high / low and the time each was taken
     before as_of (-1: still untaken)."""

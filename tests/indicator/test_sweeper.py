@@ -5,9 +5,11 @@ import numpy as np
 import pandas as pd
 
 from po3bt.indicator.sweeper import (
+    correlate_sweeps,
     cycle_frame,
     level_state,
     liquidity_table,
+    smt_mark,
     sweeper_levels,
     untaken,
 )
@@ -196,3 +198,75 @@ def test_cycle_frame_gives_the_previous_cycles_high_and_low():
     assert frame.loc[lo_m, ["label", "pch", "pcl"]].tolist() == ["LO M", 101.0, 99.0]
     assert frame.loc[lo_m, "cycle_ts"] == ny("2026-12-03", "04:00")
     assert frame.loc[evening, "cycle_ts"] == -1
+
+
+def chart_and_correlate():
+    chart = trading_days("2026-12-02", "2026-12-03")
+    corr = trading_days("2026-12-02", "2026-12-03", price=50.0)
+    put(chart, "2026-12-02", "18:05", high=101.0)  # Asia H 101 / 50.75
+    put(corr, "2026-12-02", "18:05", high=50.75)
+    return chart, corr
+
+
+def test_only_the_chart_sweeping_marks_a_possible_smt():
+    chart, corr = chart_and_correlate()
+    put(chart, "2026-12-03", "08:00", high=101.5)  # the chart takes its Asia H, the correlate not
+    levels = sweeper_levels(chart)
+
+    marks = correlate_sweeps(levels, [sweeper_levels(corr)])
+
+    asia = one(levels, "Asia H", "2026-12-03")
+    corr_ts = marks[levels.index(asia)]
+    assert corr_ts == (-1,)
+    assert smt_mark(asia, corr_ts, ny("2026-12-03", "07:59")) == ""
+    assert smt_mark(asia, corr_ts, ny("2026-12-03", "08:00")) == "chart"
+
+
+def test_only_the_correlate_sweeping_marks_the_reverse_case():
+    chart, corr = chart_and_correlate()
+    put(corr, "2026-12-03", "08:00", high=51.0)
+    levels = sweeper_levels(chart)
+
+    marks = correlate_sweeps(levels, [sweeper_levels(corr)])
+
+    asia = one(levels, "Asia H", "2026-12-03")
+    assert marks[levels.index(asia)] == (ny("2026-12-03", "08:00"),)
+    assert smt_mark(asia, marks[levels.index(asia)], ny("2026-12-03", "08:00")) == "correlate"
+
+
+def test_both_sweeping_is_no_mark():
+    chart, corr = chart_and_correlate()
+    put(chart, "2026-12-03", "08:00", high=101.5)
+    put(corr, "2026-12-03", "08:01", high=51.0)
+    levels = sweeper_levels(chart)
+
+    marks = correlate_sweeps(levels, [sweeper_levels(corr)])
+
+    asia = one(levels, "Asia H", "2026-12-03")
+    assert smt_mark(asia, marks[levels.index(asia)], ny("2026-12-03", "08:00")) == "chart"
+    assert smt_mark(asia, marks[levels.index(asia)], ny("2026-12-03", "08:01")) == ""
+
+
+def test_an_inverted_correlate_answers_with_the_opposite_side():
+    chart, corr = chart_and_correlate()
+    put(corr, "2026-12-02", "18:05", low=49.0)  # the inverted correlate's Asia L
+    put(corr, "2026-12-03", "08:00", low=48.5)
+    levels = sweeper_levels(chart)
+
+    marks = correlate_sweeps(levels, [sweeper_levels(corr)], inverted=[True])
+
+    asia = one(levels, "Asia H", "2026-12-03")
+    assert marks[levels.index(asia)] == (ny("2026-12-03", "08:00"),)
+
+
+def test_swings_have_no_counterpart():
+    chart, corr = chart_and_correlate()
+    put(chart, "2026-12-03", "09:05", high=102.0)
+    put(corr, "2026-12-03", "09:05", high=52.0)
+    put(corr, "2026-12-03", "10:00", high=52.5)  # the correlate's own swing is swept
+    levels = sweeper_levels(chart)
+
+    marks = correlate_sweeps(levels, [sweeper_levels(corr)])
+
+    swing = one(levels, "Swing 15 09:00 H", "2026-12-03")
+    assert marks[levels.index(swing)] == (-1,)
