@@ -145,3 +145,124 @@ def test_select_filters_smt_phase_and_order_flow():
     assert select(setups, "purge", "any", "any", False).index.tolist() == [0, 1]
     assert select(setups, "purge", "none", "AM", False).index.tolist() == [0, 2]
     assert select(setups, "purge", "none", "any", True).index.tolist() == [0]
+
+
+def sweep_day() -> pd.DataFrame:
+    """Asia's low 98.0 (Dec. 2 20:00) and high 103 (21:00, the longs' T1); London takes the low
+    at 03:00."""
+    bars = trading_days("2026-12-02", DAY)
+    put(bars, "2026-12-02", "20:00", low=98.0)
+    put(bars, "2026-12-02", "21:00", high=103.0)
+    return bars
+
+
+def sweeps(bars: pd.DataFrame, level: str, **cfg) -> pd.DataFrame:
+    setups = find_matrix_setups(build_matrix_inputs(bars), MatrixCfg(**cfg))
+    mine = setups["level"].str.split(" · ").map(lambda names: level in names)
+    return setups[(setups["setup"] == "sweep") & mine].reset_index(drop=True)
+
+
+def test_a_swept_level_stays_armed_until_a_close_back_inside():
+    bars = sweep_day()
+    put(bars, DAY, "03:00", open=99.0, high=99.0, low=97.8, close=97.9)
+    for minute in range(1, 12):
+        put(bars, DAY, f"03:{minute:02d}", open=97.9, high=97.95, low=97.85, close=97.9)
+    put(bars, DAY, "03:12", open=97.9, high=98.4, low=97.9, close=98.3)
+
+    row = sweeps(bars, "Asia L").iloc[0]
+
+    assert (row.dir, row.sweep_ts, row.decision_ts) == (1, ny(DAY, "03:00"), ny(DAY, "03:13"))
+    assert (row.extreme, row.depth, row.label) == (97.8, pytest.approx(0.2), "LO A")
+
+
+def test_a_15m_close_beyond_kills_the_armed_level():
+    bars = sweep_day()
+    put(bars, DAY, "03:00", open=99.0, high=99.0, low=97.8, close=97.9)
+    for minute in range(1, 16):  # the 03:00 15m candle closes at 97.9: purged at 03:15
+        put(bars, DAY, f"03:{minute:02d}", open=97.9, high=97.95, low=97.85, close=97.9)
+    put(bars, DAY, "03:16", open=97.9, high=98.4, low=97.9, close=98.3)
+
+    assert sweeps(bars, "Asia L").empty
+
+
+def test_the_session_end_disarms_a_sweep():
+    bars = sweep_day()
+    put(bars, DAY, "06:50", open=98.0, high=98.1, low=97.8, close=98.0)
+    for minute in range(51, 60):  # closes at the level: neither back inside nor beyond
+        put(bars, DAY, f"06:{minute:02d}", open=98.0, high=98.1, low=97.9, close=98.0)
+    put(bars, DAY, "07:00", open=98.0, high=98.4, low=97.9, close=98.3)  # NY AM: too late
+
+    assert sweeps(bars, "Asia L").empty
+
+
+def test_a_level_fires_again_only_after_its_setup_is_invalidated():
+    bars = sweep_day()
+    put(bars, DAY, "03:00", open=99.0, high=99.0, low=97.8, close=97.9)
+    put(bars, DAY, "03:01", open=97.9, high=98.4, low=97.9, close=98.3)  # setup 1
+    put(bars, DAY, "03:05", open=98.3, high=98.3, low=97.85, close=97.9)  # inside the stop
+    put(bars, DAY, "03:06", open=97.9, high=98.4, low=97.9, close=98.3)
+    put(bars, DAY, "03:20", open=98.3, high=98.3, low=97.0, close=97.5)  # beyond the stop
+    put(bars, DAY, "03:21", open=97.5, high=98.5, low=97.4, close=98.4)  # setup 2
+
+    rows = sweeps(bars, "Asia L")
+
+    assert rows["decision_ts"].tolist() == [ny(DAY, "03:02"), ny(DAY, "03:22")]
+    assert rows["invalid_ts"].tolist() == [ny(DAY, "03:20"), -1]
+    assert rows["extreme"].tolist() == [97.8, 97.0]
+
+
+def test_an_invalidated_setup_leaves_a_failed_level_that_can_be_swept():
+    bars = sweep_day()
+    put(bars, DAY, "03:00", open=99.0, high=99.0, low=97.8, close=97.9)
+    put(bars, DAY, "03:01", open=97.9, high=98.4, low=97.9, close=98.3)  # long, stop ~97.8
+    put(bars, DAY, "03:20", open=98.3, high=98.3, low=97.0, close=97.5)  # invalidated: 97.0
+    put(bars, DAY, "03:21", open=97.5, high=97.6, low=97.4, close=97.5)
+    put(bars, DAY, "03:23", open=97.5, high=97.6, low=96.9, close=97.2)  # below 97.0, back above
+
+    row = sweeps(bars, "Failed L").iloc[0]
+
+    assert (row.dir, row.sweep_ts, row.decision_ts) == (1, ny(DAY, "03:23"), ny(DAY, "03:24"))
+    assert (row.extreme, row.level_smt) == (96.9, False)
+
+
+def test_equal_levels_make_one_setup_with_merged_names():
+    bars = trading_days("2026-12-02", DAY)
+    put(bars, DAY, "06:00", low=99.0)  # LO D's low is London's low
+    put(bars, DAY, "07:30", open=99.5, high=99.5, low=98.9, close=99.2)
+
+    rows = sweeps(bars, "LO D L")
+
+    assert len(rows) == 1 and rows["sweep_ts"].iat[0] == ny(DAY, "07:30")
+    assert rows["level"].iat[0].split(" · ")[:2] == ["London L", "LO D L"]
+
+
+def test_an_unfilled_setup_is_never_invalidated():
+    bars = sweep_day()
+    put(bars, DAY, "03:00", open=99.0, high=99.0, low=97.8, close=97.9)
+    put(bars, DAY, "03:01", open=97.9, high=98.4, low=97.9, close=98.3)  # setup, no gap after it
+    put(bars, DAY, "03:02", open=98.3, high=98.4, low=98.2, close=98.3)
+    put(bars, DAY, "03:03", open=98.3, high=98.4, low=98.3, close=98.3)
+    put(bars, DAY, "03:20", open=98.3, high=98.3, low=97.0, close=97.5)  # beyond the stop
+    put(bars, DAY, "03:21", open=97.5, high=98.5, low=97.4, close=98.4)
+    put(bars, DAY, "03:23", open=98.4, high=98.4, low=96.9, close=97.2)
+
+    rows = sweeps(bars, "Asia L")
+
+    assert rows["invalid_ts"].tolist() == [-1]  # never filled: no re-arm, no failed level
+    assert sweeps(bars, "Failed L").empty
+
+
+def test_a_deeper_sweep_replaces_the_armed_level():
+    bars = sweep_day()
+    put(bars, DAY, "02:40", low=99.0)  # LO A L
+    put(bars, DAY, "04:10", open=99.5, high=99.5, low=98.9, close=98.95)  # takes LO A L
+    put(bars, DAY, "04:11", open=98.95, high=99.0, low=97.9, close=97.95)  # and Asia L 98
+    put(bars, DAY, "04:12", open=97.95, high=98.6, low=97.95, close=98.5)  # back above 98 only
+
+    setups = find_matrix_setups(build_matrix_inputs(bars))
+    longs = setups[(setups["setup"] == "sweep") & (setups["dir"] > 0)
+                   & (setups["sweep_ts"] >= ny(DAY, "04:10"))]  # fmt: skip
+
+    assert len(longs) == 1  # no second setup when 04:13 closes back above LO A L's 99
+    assert "Asia L" in longs["level"].iat[0].split(" · ")
+    assert longs["decision_ts"].iat[0] == ny(DAY, "04:13")

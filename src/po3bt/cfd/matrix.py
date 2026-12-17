@@ -70,6 +70,7 @@ class MatrixCfg:
     stop_atr: float = 0.15  # the stop's buffer beyond the extreme, in ATR(14) of 1m
     smt_lookback: int = 10  # an SMT counts within this many bars around the sweep
     gap_bars: int = 2  # the entry gap may form up to this many bars after the decision
+    entry_window_s: int = 1800  # the limit must fill within this; T1 first = ran away (missed)
     sessions: tuple[str, ...] = ("LO", "AM", "PM")
 
     def __post_init__(self):
@@ -77,6 +78,8 @@ class MatrixCfg:
             raise ValueError(f"unknown confirm {self.confirm!r}, expected one of {list(CONFIRMS)}")
         if self.swing_n < 1 or self.smt_lookback < 0 or self.gap_bars < 0:
             raise ValueError("swing_n must be >= 1, smt_lookback and gap_bars >= 0")
+        if self.entry_window_s < 60:
+            raise ValueError(f"entry_window_s must be at least 60, got {self.entry_window_s}")
         if not self.stop_atr >= 0:
             raise ValueError(f"stop_atr must be >= 0, got {self.stop_atr}")
 
@@ -137,6 +140,11 @@ def build_matrix_inputs(
     block_end = np.where(slot >= 0, cycle_ts + (3 - slot % 3) * 5400, -1)
     return MatrixInputs(bars, levels, cycles, flow, macro, atr, smt, corr_swept, BarIndex(bars),
                         trading_day(ts), block_end)  # fmt: skip
+
+
+def _name_order(name: str) -> tuple[int, str]:
+    # The Po43 table's order (PD, PPD, PW, Asia, LO A ...), then the 30m / swing / failed levels.
+    return (ROWS.index(name[:-2]), "") if name[:-2] in ROWS else (len(ROWS), name)
 
 
 class _Engine:
@@ -205,10 +213,7 @@ class _Engine:
             else:
                 groups.append((lv.price, [lv.name]))
 
-        def order(name: str) -> int:
-            return ROWS.index(name[:-2]) if name[:-2] in ROWS else len(ROWS)
-
-        return [(p, " · ".join(sorted(names, key=order))) for p, names in groups[:2]]
+        return [(p, " · ".join(sorted(names, key=_name_order))) for p, names in groups[:2]]
 
     def gap(self, d: int, p: int, j: int) -> tuple[float, float, int]:
         for k in range(min(j + self.cfg.gap_bars, len(self.ts) - 1), p + 1, -1):
@@ -245,45 +250,73 @@ class _Engine:
 
     # -- arming, confirming, invalidating ---------------------------------------------------
 
-    def scan(self, setup: str, mode: str, d: int, name: str, price: float, level_smt: bool,
-             p: int, e: int) -> list[dict]:  # fmt: skip
-        """The setups of one armed level from its sweep bar p to bar e (inclusive)."""
-        out: list[dict] = []
-        ext = ref = p
-        live = None
-        for j in range(p, e + 1):
-            if live is not None:
-                if not (self.h[j] > live["stop"] if d < 0 else self.lo[j] < live["stop"]):
-                    continue
-                live["invalid_ts"] = int(self.ts[j])
-                self.fail(-d, j)
-                live, ext, ref = None, j, j
-            elif self.h[j] > self.h[ext] if d < 0 else self.lo[j] < self.lo[ext]:
-                ext = j
-            if self.confirmed(mode, d, price, ref, ext, j):
-                live = self.row(setup, d, name, price, level_smt, p, ext, j)
-                out.append(live)
-        return out
+    def step(self, live: "_Live", d: int, j: int) -> bool:
+        """Advance a setup over bar j: the limit fills from gap_ts within the entry window
+        unless T1 comes first (missed); once filled, the stop before T1 invalidates it (True)."""
+        r = live.row
+        t1 = r["t1"]
+        hit_t1 = not math.isnan(t1) and (self.h[j] >= t1 if d > 0 else self.lo[j] <= t1)
+        if not live.filled:
+            if r["gap_ts"] < 0 or self.ts[j] >= r["gap_ts"] + self.cfg.entry_window_s:
+                live.done = True
+                return False
+            if self.ts[j] < r["gap_ts"]:
+                return False
+            if hit_t1:
+                live.done = True  # ran away
+                return False
+            if not (self.lo[j] <= r["limit_edge"] if d > 0 else self.h[j] >= r["limit_edge"]):
+                return False
+            live.filled = True
+        if self.lo[j] < r["stop"] if d > 0 else self.h[j] > r["stop"]:
+            r["invalid_ts"] = int(self.ts[j])
+            live.done = True
+            return True
+        live.done = hit_t1
+        return False
 
-    def fail(self, side: int, k: int) -> None:
+    def fail(self, side: int, k: int) -> Level | None:
         price = float(self.h[k] if side > 0 else self.lo[k])
         ready, expires = int(self.ts[k]) + 60, int(self.m.block_end[k])
         if expires <= ready:
-            return
+            return None
         idx = self.m.index
-        self.failed.append(Level(
+        level = Level(
             "Failed H" if side > 0 else "Failed L", "failed", side, price, int(self.ts[k]), ready,
             expires, idx.first_beyond(side, price, ready, expires),
-            idx.first_close_beyond(side, price, ready, expires), int(self.m.day[k])))  # fmt: skip
+            idx.first_close_beyond(side, price, ready, expires), int(self.m.day[k]))  # fmt: skip
+        self.failed.append(level)
+        return level
+
+    # -- Purge & Revert ----------------------------------------------------------------------
+
+    def purge_scan(self, d: int, lv: Level, mark: bool, p: int, e: int) -> list[dict]:
+        """One cycle side from its purge bar p: confirmed by bar e (the cycle's last), then
+        followed to the session block's end; an invalidation re-arms it with a new extreme."""
+        out: list[dict] = []
+        ext = ref = p
+        live = None
+        last = max(e, self.at(int(self.m.block_end[p])) - 1)
+        for j in range(p, last + 1):
+            if live is not None:
+                if not self.step(live, d, j):
+                    if live.done:
+                        break  # filled to T1, ran away or never filled: this arming is over
+                    continue
+                self.fail(-d, j)
+                live, ext, ref = None, j, j
+            elif j > e:
+                break
+            elif self.h[j] > self.h[ext] if d < 0 else self.lo[j] < self.lo[ext]:
+                ext = j
+            if j <= e and self.confirmed(self.cfg.confirm, d, lv.price, ref, ext, j):
+                live = _Live(self.row("purge", d, lv.name, lv.price, mark, p, ext, j), ())
+                out.append(live.row)
+        return out
 
     def purges(self) -> list[dict]:
         rows: list[dict] = []
-        changed = self.cycle_ts != np.r_[-2, self.cycle_ts[:-1]]
-        starts = np.flatnonzero((self.cycle_ts >= 0) & changed)
-        for s in starts:
-            e = s
-            while e + 1 < len(self.ts) and self.cycle_ts[e + 1] == self.cycle_ts[s]:
-                e += 1
+        for s, e in self.runs(self.cycle_ts):
             slot = CYCLE_LABELS.index(str(self.label[s]))
             if slot == 0 or not self.in_session(s):
                 continue
@@ -297,14 +330,93 @@ class _Engine:
                     continue
                 p = self.at(lv.swept_ts)
                 mark = smt_mark(lv, self.m.corr_swept[k], int(self.ts[p])) == "chart"
-                rows += self.scan("purge", self.cfg.confirm, d, lv.name, lv.price, mark, p, e)
+                rows += self.purge_scan(d, lv, mark, p, e)
         return rows
+
+    def runs(self, key: np.ndarray) -> list[tuple[int, int]]:
+        """The (first, last) bar of each run of equal non-negative keys."""
+        changed = np.flatnonzero(np.r_[True, key[1:] != key[:-1]])
+        ends = np.r_[changed[1:] - 1, len(key) - 1]
+        return [(int(a), int(z)) for a, z in zip(changed, ends) if key[a] >= 0]
+
+    # -- Sweep Reversal ----------------------------------------------------------------------
+
+    def sweeps(self) -> list[dict]:
+        """Sweep Reversals: per session block and side one armed level (the deepest swept),
+        reclaimed by a 1m close back inside; failed levels join the book as they appear."""
+        by_bar: dict[int, list[tuple[int, Level]]] = {}
+        book = [(k, lv) for k, lv in enumerate(self.m.levels)] + [(-1, lv) for lv in self.failed]
+        for k, lv in book:
+            if lv.swept_ts >= 0:
+                by_bar.setdefault(self.at(lv.swept_ts), []).append((k, lv))
+        rows: list[dict] = []
+        for b0, b1 in self.runs(self.m.block_end):
+            if self.in_session(b0):
+                for side in (1, -1):
+                    rows += self.sweep_block(side, b0, b1, by_bar)
+        return rows
+
+    def sweep_block(self, side: int, b0: int, b1: int,
+                    by_bar: dict[int, list[tuple[int, Level]]]) -> list[dict]:  # fmt: skip
+        d = -side
+        out: list[dict] = []
+        armed: _Slot | None = None
+        lives: list[_Live] = []
+        rearm: dict[int, list[tuple[int, Level]]] = {}
+        for j in range(b0, b1 + 1):
+            for live in lives:
+                if self.step(live, d, j):
+                    failed = self.fail(side, j)
+                    if failed is not None and failed.swept_ts >= 0:
+                        by_bar.setdefault(self.at(failed.swept_ts), []).append((-1, failed))
+                    rearm.setdefault(j, []).extend(live.levels)  # price is beyond them again
+            lives = [live for live in lives if not live.done]
+            cands = [kl for kl in by_bar.get(j, []) + rearm.get(j, []) if kl[1].side == side]
+            if cands:
+                prices = [lv.price for _, lv in cands]
+                best = max(prices) if side > 0 else min(prices)
+                if armed is None or (best > armed.price if side > 0 else best < armed.price):
+                    armed = _Slot([kl for kl in cands if kl[1].price == best], best, j, j)
+            if armed is None:
+                continue
+            if self.h[j] > self.h[armed.ext] if d < 0 else self.lo[j] < self.lo[armed.ext]:
+                armed.ext = j
+            if any(0 <= lv.purged_ts <= self.ts[j] for _, lv in armed.levels):
+                armed = None  # a 15m candle closed beyond it
+                continue
+            if self.c[j] > armed.price if d > 0 else self.c[j] < armed.price:
+                names = " · ".join(sorted(dict.fromkeys(lv.name for _, lv in armed.levels),
+                                          key=_name_order))  # fmt: skip
+                mark = any(k >= 0 and smt_mark(lv, self.m.corr_swept[k], int(self.ts[armed.p]))
+                           == "chart" for k, lv in armed.levels)  # fmt: skip
+                row = self.row("sweep", d, names, armed.price, mark, armed.p, armed.ext, j)
+                out.append(row)
+                lives.append(_Live(row, tuple(armed.levels)))
+                armed = None
+        return out
+
+
+@dataclass
+class _Live:
+    row: dict
+    levels: tuple[tuple[int, Level], ...]  # the levels a Sweep Reversal re-arms when invalidated
+    filled: bool = False
+    done: bool = False
+
+
+@dataclass
+class _Slot:
+    levels: list[tuple[int, Level]]  # the armed level(s): equal prices swept by the same bar
+    price: float
+    p: int  # the bar that armed it
+    ext: int  # the bar of the extreme since
 
 
 def find_matrix_setups(m: MatrixInputs, cfg: MatrixCfg = MatrixCfg()) -> pd.DataFrame:
     """Every Purge & Revert and Sweep Reversal setup (SETUP_COLUMNS), by decision time."""
     engine = _Engine(m, cfg)
     rows = engine.purges()
+    rows += engine.sweeps()
     frame = pd.DataFrame(rows, columns=list(SETUP_COLUMNS))
     return frame.sort_values(["decision_ts", "setup"], kind="stable", ignore_index=True)
 
