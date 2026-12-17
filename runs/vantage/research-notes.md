@@ -97,6 +97,82 @@ with every part the screenshots show (`po3bt.cfd.matrix`):
   and requiring 30M+ does not lift them. The A/M and order-flow filters lift the training
   numbers, which is what filters chosen on the same data do.
 
+## Matrix v2: replayed against the screenshots first (2026-12-17)
+
+Before any new backtest, the Liquidity Sweeper (`po3bt.indicator.sweeper`) and setup engine v2
+(`po3bt.cfd.matrix`) were made to reproduce what the Po43 screenshots show on our own bars
+(`tests/replay`, design: `docs/superpowers/specs/2026-12-17-liquidity-sweeper-and-setups-design.md`).
+
+**Liquidity tables** (NQ Nov. 27, Dec. 3, Dec. 8; Dow Dec. 8): every level within 4 points (NQ)
+/ 2 points (Dow) of theirs after the day's offset (MNQ - NAS100ft +0.6 to +1.0; IC Dow - DJ30ft
+-48.5), every "taken" time within a minute. Only the Dow's PD / PPD / PW prices sit off, by the
+cash-vs-futures basis (+4.5 / +6 / +8 to +16.5 points, shrinking toward the Dec. 18 expiry); their
+taken times match.
+
+**Setups**: 9 of the 11 setups the screenshots draw on replayable days are found at the same
+minute (+/- 2) with the same direction, cycle, swept level, T1 / T2, 30m phase, macro flag,
+extreme, entry and stop (4 / 2 points). Two cannot be reproduced from our feed: NQ Dec. 8 ~07:10
+(type and time hidden; its entry is our 07:12 gap edge, but nothing of ours decides then) and
+NQ Dec. 8 09:16 "Swept: AM A L +5" (no level of ours near their extreme).
+
+The replays settled these rules (each a test in `tests/cfd/test_matrix.py`):
+
+- Purge & Revert confirms at the first of an MSS (swing n = 1) and a reclaim, and a reclaim
+  needs a close beyond the purged level first: NQ Nov. 27's purge bar closed back inside (a
+  wick), so the MSS decides (ours 04:22, theirs 04:20), while the Dow's 08:49 purge closed below
+  and 08:50 back above (ours 08:51, theirs 08:52).
+- A Purge & Revert re-arms when price passes its stop, filled or not (NQ Dec. 8: ours 09:48
+  missed, then 09:57 after the new high, theirs 09:57 / 09:58).
+- Sweep Reversal keeps one armed level per session block and side (the deepest swept; Po43's
+  "Sweep (armed)" row), re-armed only after a filled setup was stopped.
+- A failed level comes only from a filled setup that was stopped (the Dow's 08:52 long, stopped
+  at 08:57, leaves "Failed L"; 09:00 sweeps it: ours 09:01, theirs 09:01).
+- 30m candles: the last 3 finished candles of the session (all four 30m sweeps in the screenshots
+  are among them); the old guess of 6 across sessions made far more setups.
+
+| P&R confirmation | seen setups matched |
+| --- | --- |
+| first of MSS / reclaim (default) | 9 / 9 |
+| reclaim | 8 / 9 |
+| MSS | 7 / 9 |
+| CISD | 6 / 9 |
+
+Stop buffer: their stop minus their extreme / our ATR(14) at the decision: 0.37 (NQ Nov. 27),
+0.08, 0.16, 0.22 (Dow 08:52, 09:01, 09:30): median 0.19, default `stop_atr = 0.2`. The rule is
+approximate (the ratios spread 4x).
+
+Our engine still makes more setups than the screenshots show: 2-14 per session block and type
+on the replay days that no screenshot draws (the test bounds them at 15; arming every swept
+level gave up to 34). Our SMT at the sweep is a weak filter: 69 % of the setups carry a 30M+ SMT
+within 10 bars; NQ's 09:57 short, "SMT ✗" in Po43, has only a 3M / 10M one in ours.
+
+## Matrix v2 backtest (`python -m po3bt.cfd.matrix_report`, 2026-12-17)
+
+**Exploratory**: the last 4 weeks hold the replay days the rules were fitted on and were scored
+by the earlier runs. The grid was fixed before the run: setup (Purge & Revert with confirmation
+first / MSS / reclaim; Sweep Reversal) x SMT at the sweep (any, 30M+, none) x extreme in the
+A / M third x 90m order flow x entry (gap edge limit, market) x T1 / T2 plan or 2R = 192
+candidates, pooled over the three indices (about 690 Purge & Revert and 2,250 Sweep Reversal
+setups per index over 14 weeks). Reports in `runs/vantage/matrix/cost1x/` and `cost2x/`.
+
+| | 1x cost | 2x cost |
+| --- | --- | --- |
+| Walk-forward OOS, pooled | 176 trades, -0.062 R | 142 trades, -0.163 R |
+| Random-direction baseline | 492 trades, -0.022 R | 879 trades, -0.082 R |
+| Final pick | P&R, MSS, 30M+ SMT, A/M, market, 2R | Sweep Reversal, no SMT, A/M, market, plan |
+| Last 4 weeks (not clean) | 155 trades, +0.069 R (p 0.26) | 510 trades, -0.100 R |
+| Best p / Holm / BH | 0.15 / 1.00 / 1.00 | 0.10 / 1.00 / 1.00 |
+
+- Purge & Revert with the MSS confirmation tops the training span (+0.06 to +0.10 R, 130-490
+  trades), the only family near positive out of sample at 1x (+0.016 R, 164 trades), negative at
+  2x. The MSS beats the "first" confirmation the replays favour: matching the screenshots and
+  trading well are different questions.
+- Sweep Reversal wins 22-33 % and loses out of sample in every reading (-0.10 to -0.18 R); its
+  best training variant (30M+ SMT, order flow, gap entry, plan: +0.12 R, 244 trades) does not
+  survive.
+- The gap-edge limit entry does not beat market entries for Purge & Revert; the order-flow and
+  A / M filters lift the training numbers only, as filters chosen on the same data do.
+
 ## What this says
 
 Nothing here is a validated trading pattern. 14 weeks is a short sample, and the holdout fell
@@ -109,7 +185,10 @@ Worth watching (forward test, paper or alerts, before any money):
 1. The 90-minute checklist without the premium / order-flow filters, 2R target.
 2. The London sweep + SMT in NY AM, 2R target.
 
-The Matrix setups as the screenshots draw them show no edge on this data, in any variant.
+The Matrix setups as the screenshots draw them show no edge on this data, in any variant: v2
+reproduces 9 of the 11 replayable screenshot setups at the same minute and still loses against
+its random baseline out of sample. The Sweeper itself (the levels, sweep and purge states) is
+a faithful copy of the Po43 liquidity tables and is worth having on the chart as context.
 
 What would make the next run worth more than this one:
 

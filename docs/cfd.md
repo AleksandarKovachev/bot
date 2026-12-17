@@ -72,10 +72,30 @@ checklist at market (strict, without filters, without the SMT, MSS only), the op
 two targets fixed before the run. The report pools the three indices (the same rules on all of
 them), picks one candidate per week by walk-forward, scores the final pick once on the locked
 last 4 weeks, compares a random-direction baseline and adjusts the p-values (Holm / BH);
-`--cost-mult 2` reruns it at double cost. `python -m po3bt.cfd.matrix_report` does the same
-for the two setups of the Matrix indicator (Purge & Revert, Sweep Reversal; `po3bt.cfd.matrix`)
-on 1m bars, traded with its T1 / T2 plan or at 2R. `runs/vantage/research-notes.md` keeps the
-findings.
+`--cost-mult 2` reruns it at double cost. `runs/vantage/research-notes.md` keeps the findings.
+
+## The Liquidity Sweeper and the Matrix setups (v2)
+
+`po3bt.indicator.sweeper` builds the liquidity book of 1m bars: the Asia (18:00-02:30 NY),
+London (02:30-07:00), NY AM (07:00-11:30) and NY PM (11:30-16:00) highs and lows, PD / PPD / PW
+(issued fresh each trading day), today's nine 90m cycles, the last 3 finished 30m candles of the
+session and 15m swings. Each level carries its sweep (the first 1m bar beyond it after its
+window) and purge (the first 15m close beyond it), so its state is untapped, just swept or
+purged; `liquidity_table` gives the Po43 LIQUIDITY rows, `correlate_sweeps` / `smt_mark` the
+correlated market's check (only one of the two swept the level: a possible SMT).
+
+`po3bt.cfd.matrix` finds the two setups of the Po43 indicator on that book: Purge & Revert (a
+London / NY AM / NY PM 90m cycle takes the previous cycle's high or low, then the first of an
+MSS and a reclaim that follows a close beyond) and Sweep Reversal (one armed level per session
+block and side, reclaimed by a 1m close back inside), with failed levels, T1 / T2 from the
+session / cycle / day levels, the reclaim gap's limit entry, an ATR stop and the tags (cycle,
+30m phase, macro, order flow, SMT). `tests/replay` checks both against the values the
+screenshots show on our bars (`data/vantage` is tracked, so the replays run offline).
+
+`python -m po3bt.cfd.matrix_report` backtests every variant of `matrix_grid()` (setup x
+confirmation x SMT x A / M phase x order flow x gap or market entry x T1 / T2 plan or 2R) the
+same way as the pattern report. Its last 4 weeks hold the replay days, so its numbers are
+exploratory until a clean holdout exists (older months or later days).
 
 ## Use the logged-in Vantage MT5 terminal
 
