@@ -1,0 +1,198 @@
+import math
+from datetime import date, datetime, timedelta
+
+import numpy as np
+import pandas as pd
+
+from po3bt.indicator.sweeper import (
+    cycle_frame,
+    level_state,
+    liquidity_table,
+    sweeper_levels,
+    untaken,
+)
+from po3bt.timeutil import NY
+
+
+def ny(day: str, hhmm: str) -> int:
+    return int(datetime.strptime(f"{day} {hhmm}", "%Y-%m-%d %H:%M").replace(tzinfo=NY).timestamp())
+
+
+def trading_days(*days: str, price: float = 100.0) -> pd.DataFrame:
+    """Flat 1m bars of each trading day: 18:00 NY the evening before to 17:00 NY."""
+    blocks = []
+    for day in days:
+        end = ny(day, "17:00")
+        start = ny((date.fromisoformat(day) - timedelta(days=1)).isoformat(), "18:00")
+        blocks.append(np.arange(start, end, 60, dtype=np.int64))
+    ts = np.concatenate(blocks)
+    return pd.DataFrame({"ts": ts, "open": price, "high": price + 0.25, "low": price - 0.25,
+                         "close": price})  # fmt: skip
+
+
+def put(bars: pd.DataFrame, day: str, hhmm: str, high=None, low=None, close=None) -> None:
+    i = int(np.flatnonzero(bars["ts"].to_numpy() == ny(day, hhmm))[0])
+    for col, value in (("high", high), ("low", low), ("close", close)):
+        if value is not None:
+            bars.loc[i, col] = value
+
+
+def one(levels, name, day: str):
+    ordinal = date.fromisoformat(day).toordinal()
+    found = [lv for lv in levels if lv.name == name and lv.day == ordinal]
+    assert len(found) == 1, f"{len(found)} levels named {name} on {day}"
+    return found[0]
+
+
+def test_asia_runs_from_18_00_to_02_30_and_is_ready_at_its_end():
+    bars = trading_days("2026-12-02", "2026-12-03")
+    put(bars, "2026-12-02", "18:05", low=98.0)
+    put(bars, "2026-12-02", "19:00", low=99.0)
+
+    asia = one(sweeper_levels(bars), "Asia L", "2026-12-03")
+
+    assert (asia.kind, asia.side, asia.price) == ("session", -1, 98.0)
+    assert asia.price_ts == ny("2026-12-02", "18:05")
+    assert asia.ready_ts == ny("2026-12-03", "02:30")
+    assert asia.expires_ts == ny("2026-12-03", "17:00")
+
+
+def test_a_level_is_swept_by_the_first_bar_beyond_after_its_window():
+    bars = trading_days("2026-12-02", "2026-12-03")
+    put(bars, "2026-12-02", "18:05", low=98.0)
+    put(bars, "2026-12-03", "03:10", low=97.9)
+
+    levels = sweeper_levels(bars)
+
+    assert one(levels, "Asia L", "2026-12-03").swept_ts == ny("2026-12-03", "03:10")
+    lo_a = one(levels, "LO A L", "2026-12-03")
+    assert (lo_a.price, lo_a.swept_ts) == (97.9, -1)  # the low itself, nothing beyond after 04:00
+
+
+def test_a_15m_close_beyond_purges_and_a_wick_only_sweeps():
+    bars = trading_days("2026-12-02", "2026-12-03")
+    put(bars, "2026-12-02", "18:05", low=98.0)
+    put(bars, "2026-12-03", "03:10", low=97.9)  # a wick: the 03:00 candle closes at 100
+    put(bars, "2026-12-03", "03:29", low=97.0, close=97.5)  # the 03:15 candle closes at 97.5
+
+    asia = one(sweeper_levels(bars), "Asia L", "2026-12-03")
+
+    assert asia.purged_ts == ny("2026-12-03", "03:30")
+    assert level_state(asia, ny("2026-12-03", "02:00")) == ""  # not ready yet
+    assert level_state(asia, ny("2026-12-03", "03:00")) == "untapped"
+    assert level_state(asia, ny("2026-12-03", "03:28")) == "just swept"
+    assert level_state(asia, ny("2026-12-03", "03:29")) == "purged"
+
+
+def test_the_previous_day_and_week_are_issued_fresh_each_day():
+    week = ["2026-11-30", "2026-12-01", "2026-12-02", "2026-12-03", "2026-12-04"]
+    bars = trading_days(*week, "2026-12-07", "2026-12-08")
+    put(bars, "2026-12-03", "10:00", high=105.0)
+    put(bars, "2026-12-04", "10:00", low=95.0)
+    put(bars, "2026-12-06", "18:00", low=94.5)  # Sunday's open is already below Friday's low
+
+    levels = sweeper_levels(bars)
+
+    monday = {n: one(levels, n, "2026-12-07") for n in ("PD L", "PPD H", "PW H", "PW L")}
+    assert (monday["PD L"].price, monday["PPD H"].price) == (95.0, 105.0)
+    assert (monday["PW H"].price, monday["PW L"].price) == (105.0, 95.0)
+    assert monday["PD L"].ready_ts == ny("2026-12-06", "18:00")
+    assert monday["PD L"].swept_ts == ny("2026-12-06", "18:00")  # taken at the day's open
+    tuesday = one(levels, "PPD L", "2026-12-08")
+    assert (tuesday.price, tuesday.swept_ts) == (95.0, -1)  # Friday's: the weekend is skipped
+
+
+def test_30m_candles_expire_after_six_newer_candles():
+    bars = trading_days("2026-12-02", "2026-12-03")
+    put(bars, "2026-12-03", "05:10", high=101.0)
+    put(bars, "2026-12-03", "06:10", high=100.9)
+    put(bars, "2026-12-03", "08:40", high=101.5)
+
+    levels = sweeper_levels(bars)
+
+    old = one(levels, "30m 05:00 H", "2026-12-03")
+    assert (old.ready_ts, old.expires_ts) == (ny("2026-12-03", "05:30"), ny("2026-12-03", "08:30"))
+    assert old.swept_ts == -1  # 08:40 is after it expired
+    assert one(levels, "30m 06:00 H", "2026-12-03").swept_ts == ny("2026-12-03", "08:40")
+
+
+def test_15m_swings_need_one_candle_each_side():
+    bars = trading_days("2026-12-02", "2026-12-03")
+    put(bars, "2026-12-03", "09:05", high=102.0)
+    put(bars, "2026-12-03", "09:20", high=102.0)  # an equal high does not make a second swing
+
+    swings = [lv for lv in sweeper_levels(bars) if lv.kind == "swing" and lv.side > 0]
+
+    assert [lv.name for lv in swings] == ["Swing 15 09:00 H"]
+    assert (swings[0].price, swings[0].ready_ts) == (102.0, ny("2026-12-03", "09:30"))
+
+
+def test_cycles_follow_new_york_time_across_the_dst_switch():
+    bars = trading_days("2026-10-30", "2026-11-02")
+
+    frame = cycle_frame(bars)
+    levels = sweeper_levels(bars)
+
+    lo_a = bars["ts"][frame["label"] == "LO A"]
+    edt, est = lo_a[lo_a < ny("2026-11-01", "00:00")], lo_a[lo_a > ny("2026-11-01", "00:00")]
+    assert edt.iloc[0] - int(pd.Timestamp("2026-10-30 06:30Z").timestamp()) == 0
+    assert est.iloc[0] - int(pd.Timestamp("2026-11-02 07:30Z").timestamp()) == 0
+    assert one(levels, "LO A H", "2026-11-02").ready_ts == int(pd.Timestamp("2026-11-02 09:00Z")
+                                                               .timestamp())  # fmt: skip
+
+
+def test_a_window_without_bars_or_started_before_the_data_has_no_level():
+    bars = trading_days("2026-12-03")
+    bars = bars[bars["ts"] >= ny("2026-12-02", "20:00")]  # the data starts inside Asia
+    gap = (bars["ts"] >= ny("2026-12-03", "11:30")) & (bars["ts"] < ny("2026-12-03", "13:00"))
+    bars = bars[~gap]
+
+    names = {lv.name for lv in sweeper_levels(bars.reset_index(drop=True))}
+
+    assert "LO A H" in names and "AM D L" in names
+    assert not {"Asia H", "Asia L", "PM A H", "PM A L", "PD H"} & names
+
+
+def test_the_liquidity_table_shows_the_taken_times_before_as_of():
+    bars = trading_days("2026-12-02", "2026-12-03")
+    put(bars, "2026-12-02", "18:05", low=98.0)
+    put(bars, "2026-12-03", "03:10", low=97.9)
+    levels = sweeper_levels(bars)
+
+    before = liquidity_table(levels, ny("2026-12-03", "03:05"))
+    after = liquidity_table(levels, ny("2026-12-03", "03:11")).set_index("row")
+
+    assert list(before["row"]) == ["PD", "Asia"]  # PPD needs Dec. 1; LO A ends at 04:00
+    assert before.set_index("row").loc["Asia", "low_taken_ts"] == -1
+    assert after.loc["Asia", "low_taken_ts"] == ny("2026-12-03", "03:10")
+    assert (after.loc["Asia", "low"], after.loc["Asia", "high_taken_ts"]) == (98.0, -1)
+
+
+def test_untaken_lists_the_ready_unswept_levels_of_a_side_nearest_first():
+    bars = trading_days("2026-12-02", "2026-12-03")
+    put(bars, "2026-12-02", "18:05", low=98.0)
+    put(bars, "2026-12-03", "03:00", low=97.0)  # LO A L
+    put(bars, "2026-12-03", "04:30", low=97.5)  # LO M L
+    levels = sweeper_levels(bars)
+
+    lows = untaken(levels, ny("2026-12-03", "06:00"), -1)
+
+    # Asia L (98) and PD L were swept at 03:00; London L is ready at 07:00; the 30m and swing
+    # lows are not target kinds.
+    assert [(lv.name, lv.price) for lv in lows] == [("LO M L", 97.5), ("LO A L", 97.0)]
+    assert all(lv.kind in ("session", "cycle", "day") for lv in lows)
+
+
+def test_cycle_frame_gives_the_previous_cycles_high_and_low():
+    bars = trading_days("2026-12-02", "2026-12-03")
+    put(bars, "2026-12-03", "03:00", high=101.0, low=99.0)
+
+    frame = cycle_frame(bars)
+
+    at = dict(zip(bars["ts"], range(len(bars))))
+    lo_a, lo_m = at[ny("2026-12-03", "03:00")], at[ny("2026-12-03", "04:10")]
+    evening = at[ny("2026-12-02", "20:00")]
+    assert frame.loc[lo_a, "label"] == "LO A" and math.isnan(frame.loc[lo_a, "pch"])
+    assert frame.loc[lo_m, ["label", "pch", "pcl"]].tolist() == ["LO M", 101.0, 99.0]
+    assert frame.loc[lo_m, "cycle_ts"] == ny("2026-12-03", "04:00")
+    assert frame.loc[evening, "cycle_ts"] == -1
