@@ -926,8 +926,11 @@
 //     that TF — capped at 2000 HTF bars (on 1H+ charts the old 3× span was 30000 1H bars and
 //     timed out); its taken check runs only when price passes the nearest swing, and the
 //     swing test stops at the first bar that denies it.)
+//     (v28.4.5: the SMR scan compares the PO3 bands rounded to the tick — on metals the spread
+//     moved them by fractions of a tick every bar, so it rescanned every bar; the Liquidity
+//     Table checks its rows only when price passes the nearest untaken row.)
 // ═══════════════════════════════════════
-indicator("ICT PO3 Streamlined v28.4.4", overlay=true,
+indicator("ICT PO3 Streamlined v28.4.5", overlay=true,
      max_lines_count=500, max_labels_count=500, max_boxes_count=500, calc_bars_count=10000)
 // Only the CSD box reaches far back in history (time[_lb_off] — a tap can stay armed for
 //  a long time). `time` alone gets the 5000-bar buffer instead of EVERY series in the
@@ -1876,12 +1879,14 @@ if i_show_smr and barstate.isconfirmed
                 _lne = array.get(smr_ln, i)
                 if not na(_lne)
                     line.set_x2(_lne, bar_index + fvg_right_offset)
-    _bands_same = csd_rh_lo == sb_a and csd_rh_hi == sb_b and csd_rl_lo == sb_c and csd_rl_hi == sb_d and csd2_lo == sb_e and csd2_hi == sb_f and csd1_lo == sb_g and csd1_hi == sb_h
+    _r_a = math.round_to_mintick(csd_rh_lo), _r_b = math.round_to_mintick(csd_rh_hi), _r_c = math.round_to_mintick(csd_rl_lo), _r_d = math.round_to_mintick(csd_rl_hi)
+    _r_e = math.round_to_mintick(csd2_lo), _r_f = math.round_to_mintick(csd2_hi), _r_g = math.round_to_mintick(csd1_lo), _r_h = math.round_to_mintick(csd1_hi)
+    _bands_same = _r_a == sb_a and _r_b == sb_b and _r_c == sb_c and _r_d == sb_d and _r_e == sb_e and _r_f == sb_f and _r_g == sb_g and _r_h == sb_h
     if _smr_brk or smr_again or gap_ver != smr_ver or not _bands_same
         smr_again := false
         smr_ver := gap_ver
-        sb_a := csd_rh_lo, sb_b := csd_rh_hi, sb_c := csd_rl_lo, sb_d := csd_rl_hi
-        sb_e := csd2_lo, sb_f := csd2_hi, sb_g := csd1_lo, sb_h := csd1_hi
+        sb_a := _r_a, sb_b := _r_b, sb_c := _r_c, sb_d := _r_d
+        sb_e := _r_e, sb_f := _r_f, sb_g := _r_g, sb_h := _r_h
         // 2) Bullish SMR: live Bull FVG (bf) overlapping inverted bear (ibf); box = the Bull FVG
         if array.size(bf_t) > 0 and array.size(ibf_t) > 0 and array.min(bf_b) < array.max(ibf_t) and array.min(ibf_b) < array.max(bf_t)
             for a = 0 to array.size(bf_t) - 1
@@ -2276,10 +2281,13 @@ var float tw_h = na, var float tw_l = na, var bool tw_full = false, var int tb_w
 var float pd_h = na, var float pd_l = na, var bool pd_ok = false
 var float ppd_h = na, var float ppd_l = na, var bool ppd_ok = false
 var float pw_h = na, var float pw_l = na, var bool pw_ok = false
+var bool[]  tb_dirty = array.new_bool(1, true)   // rows changed: recompute the guard below
+var float tb_minh = na, var float tb_maxl = na      // the nearest untaken row high / low
 f_tb_set(int r, float h, float l) =>
     if i_tb
         array.set(tb_h, r, h), array.set(tb_l, r, l), array.set(tb_ht, r, 0), array.set(tb_lt, r, 0)
         array.set(tb_ok, r, not na(h))
+        array.set(tb_dirty, 0, true)
     r
 if i_tb and i_show_sl
     if _sw_new_day
@@ -2295,6 +2303,7 @@ if i_tb and i_show_sl
             int _s = r
             array.set(tb_ok, r, false)
             _s
+        array.set(tb_dirty, 0, true)
         f_tb_set(0, pd_ok ? pd_h : na, pd_l)
         f_tb_set(1, ppd_ok ? ppd_h : na, ppd_l)
         f_tb_set(2, pw_ok ? pw_h : na, pw_l)
@@ -2730,7 +2739,9 @@ if barstate.islast
                 f_pw_draw(_pml, false, _pmt, f_mmdd(_pmt) + " M Low " + str.tostring(_pml, format.mintick), i_pl_m_col, 2)
 
 // Liquidity Table: taken times (every bar while on), cells (last bar only).
-if i_tb and i_show_sl
+//  The row loop runs only when a row changed or price passed the nearest untaken row.
+if i_tb and i_show_sl and (array.get(tb_dirty, 0) or (not na(tb_minh) and high > tb_minh) or (not na(tb_maxl) and low < tb_maxl))
+    tb_minh := na, tb_maxl := na
     for r = 0 to 15
         int _s = r
         if array.get(tb_ok, r)
@@ -2738,8 +2749,13 @@ if i_tb and i_show_sl
                 array.set(tb_ht, r, time)
             if array.get(tb_lt, r) == 0 and low < array.get(tb_l, r)
                 array.set(tb_lt, r, time)
+            if array.get(tb_ht, r) == 0
+                tb_minh := na(tb_minh) ? array.get(tb_h, r) : math.min(tb_minh, array.get(tb_h, r))
+            if array.get(tb_lt, r) == 0
+                tb_maxl := na(tb_maxl) ? array.get(tb_l, r) : math.max(tb_maxl, array.get(tb_l, r))
             _s := r
         _s
+    array.set(tb_dirty, 0, false)
 var table _tb = table.new(i_tb_pos == "Top Right" ? position.top_right : i_tb_pos == "Bottom Left" ? position.bottom_left : i_tb_pos == "Top Left" ? position.top_left : position.bottom_right, 3, 17, border_width=1, border_color=color.new(color.gray, 70))
 f_tb_cell(float p, int t) =>
     na(p) ? "" : str.tostring(p, format.mintick) + (t > 0 ? " ✓" + str.format_time(t, "HH:mm", "America/New_York") : t < 0 ? " ✓" : "")
