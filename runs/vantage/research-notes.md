@@ -178,6 +178,32 @@ setups per index over 14 weeks). Reports in `runs/vantage/matrix/cost1x/` and `c
   the gap forms later); a first run let gaps formed before the decision fill early, about 9 % of
   the gap-entry trades (fixed, numbers above are after the fix).
 
+## Pre-registered clean test (written 2026-12-18, before any run on the new history)
+
+The user added Vantage 1m bars of all three indices from 2020-09-28 (commit 70174a3). Checked:
+2.2 M bars per index, no duplicates, the cash-open spike at 09:30 NY in every year including the
+weeks where US and EU daylight saving differ, so the UTC conversion holds. No rule, filter or
+parameter above has seen 2020-09-28 .. 2026-08-30. That span is scored ONCE, with the code as
+committed in this commit's parent plus a scoring runner, for exactly these five candidates:
+
+| # | candidate | from |
+| --- | --- | --- |
+| P1 | `checklist:no-filters -> 2R` | pattern report, "worth watching" 1 |
+| P2 | `sweep:london+smt -> 2R` | pattern report, "worth watching" 2 |
+| M1 | `purge mss smt:30m+ A/M market -> 2R` | Matrix v2, overall pick at 1x and Purge & Revert's pick |
+| M2 | `sweep smt:none A/M edge -> 2R` | Matrix v2, Sweep Reversal's pick at 1x |
+| M3 | `sweep smt:none A/M market -> plan` | Matrix v2, overall pick at 2x |
+
+- Span: trades starting in [2020-09-28 00:00, 2026-08-31 00:00) UTC; the indicators warm up on
+  the same bars (no data after the span is read). Pooled over NAS100ft, SP500ft and DJ30ft.
+- Costs: 1.70 / 0.45 / 3.00 points round trip (1x) and double (2x), as before.
+- Baseline: each candidate's setups with seeded random directions and the same stop / target
+  distances (the reports' baseline), on the same span.
+- **A candidate passes only if** at 1x its mean R > 0 with a one-sided p < 0.05 after Holm over
+  these five, its mean R at 2x is > 0, and at 1x it beats its baseline's mean R.
+- Reported as description only (no pass / fail): each year and each index.
+- Dec. 9-17, 2026 is also unseen; it is kept for replays of the Dec. 14-17 screenshots.
+
 ## What this says
 
 Nothing here is a validated trading pattern. 14 weeks is a short sample, and the holdout fell
