@@ -1,3 +1,4 @@
+import math
 from datetime import date, datetime, timezone
 
 import numpy as np
@@ -9,13 +10,16 @@ from po3bt.indicator.liquidity import (
     IN_LEVEL,
     OUTSIDE,
     RESPECTED,
+    Level,
     LiquidityCfg,
     LiquidityTracker,
     level_class,
     levels_frame,
     liquidity_events,
+    parity_frame,
     standing_at,
     trading_date,
+    visible_levels,
 )
 from po3bt.timeutil import NY
 
@@ -185,7 +189,7 @@ def test_a_wick_beyond_a_level_takes_it_and_a_touch_does_not():
         (ny(1, 6, 19), 92.0, 85.99),
     ]
 
-    levels = levels_frame(run(rows, **NY_SESSION))
+    levels = levels_frame(run(rows, **NY_SESSION, states=False))  # v28.2: a wick deletes it
 
     assert picked(levels, "name", "end", "taken_ts") == [
         ("NY High", "taken", ny(1, 6, 18)),
@@ -199,7 +203,7 @@ def test_a_level_offered_on_a_bar_that_trades_through_it_is_taken_on_that_bar():
         (ny(1, 6, 16), 98.0, 89.0),  # offers NY High 97 and trades above it
     ]
 
-    events = run(rows, **NY_SESSION)
+    events = run(rows, **NY_SESSION, states=False)
 
     assert picked(events, "event", "ts", side="high") == [
         ("added", ny(1, 6, 16)),
@@ -461,7 +465,7 @@ def test_a_swing_at_a_standing_session_level_tags_it():
 
 
 def test_the_tracker_reports_the_standing_levels_bar_by_bar():
-    tracker = LiquidityTracker(H, crypto=True, cfg=LiquidityCfg(**SWINGS_1H))
+    tracker = LiquidityTracker(H, crypto=True, cfg=LiquidityCfg(**SWINGS_1H, states=False))
     rows = hourly(utc(1, 6, 0), [*HIGHS[:6], 98.0], LOWS[:7])
 
     seen = [(tracker.update(ts, hi, lo, 81.0, 27.0), tracker.standing()) for ts, hi, lo in rows]
@@ -594,3 +598,140 @@ def test_cycle_windows_follow_new_york_time_across_the_dst_switch():
     lo_a = picked(events, "price", "added_ts", event="added", side="high")
     assert (96.0, utc(3, 6, 9)) in lo_a  # 04:00 EST = 09:00 UTC
     assert (97.0, utc(3, 9, 8)) in lo_a  # 04:00 EDT = 08:00 UTC
+
+
+LONDON = (("London", 150, 420),)
+
+
+def run_ohlc(rows, tf_secs, kind="crypto", **cfg):
+    """(ts, high, low, close) rows; the dealing range 81-108 as in frame()."""
+    bars = pd.DataFrame([(ts, close, hi, lo, close) for ts, hi, lo, close in rows],
+                        columns=["ts", "open", "high", "low", "close"])  # fmt: skip
+    return liquidity_events(bars, tf_secs, kind=kind, po3=27,
+                            cfg=LiquidityCfg(**{**NO_HTF, **cfg}))  # fmt: skip
+
+
+def series(step, start, stop, at=None):
+    """Bars at 89.5 / 88.5 closing 89, with `at` {ts: (high, low, close)}."""
+    at = at or {}
+    return [(ts, *at.get(ts, (89.5, 88.5, 89.0))) for ts in range(start, stop, step)]
+
+
+def london_97(step, stop, at):
+    """London's high 97.0 at 06:00 NY (offered at 07:00), then `at`."""
+    return series(step, ny(1, 6, 5), stop, at={ny(1, 6, 6): (97.0, 88.5, 89.0), **at})
+
+
+def history(events, price=97.0, side="high"):
+    mine = events[(events["price"] == price) & (events["side"] == side)]
+    return picked(mine, "event", "ts")
+
+
+def test_a_wick_beyond_sweeps_and_a_15m_close_purges():
+    rows = london_97(300, ny(1, 6, 8), at={
+        ny(1, 6, 7, 20): (97.5, 96.0, 96.5),  # a wick: swept
+        ny(1, 6, 7, 25): (96.8, 95.5, 96.0),  # the 07:15 bucket closes inside
+        ny(1, 6, 7, 40): (98.0, 96.5, 97.6)})  # the 07:30 bucket closes above: purged
+
+    events = run_ohlc(rows, 300, sessions=LONDON)
+
+    assert history(events) == [("added", ny(1, 6, 7)), ("swept", ny(1, 6, 7, 20)),
+                               ("purged", ny(1, 6, 7, 40))]  # fmt: skip
+
+
+def test_a_close_beyond_mid_bucket_does_not_purge():
+    rows = london_97(300, ny(1, 6, 8), at={
+        ny(1, 6, 7, 20): (97.5, 96.0, 96.5),
+        ny(1, 6, 7, 30): (98.0, 96.5, 97.6),  # above 97 but 07:35 ends no 15m bucket
+        ny(1, 6, 7, 40): (97.2, 96.0, 96.5)})  # the bucket closes back inside
+
+    events = run_ohlc(rows, 300, sessions=LONDON)
+
+    assert [e for e, _ in history(events)] == ["added", "swept"]
+
+
+def test_a_level_swept_and_purged_by_the_same_bar_gets_both_events():
+    rows = london_97(900, ny(1, 6, 8), at={ny(1, 6, 7, 15): (98.0, 96.5, 97.5)})
+
+    events = run_ohlc(rows, 900, sessions=LONDON)
+
+    assert history(events) == [("added", ny(1, 6, 7)), ("swept", ny(1, 6, 7, 15)),
+                               ("purged", ny(1, 6, 7, 15))]  # fmt: skip
+
+
+def test_on_charts_of_15m_and_above_every_close_is_a_purge_check():
+    rows = london_97(1200, ny(1, 6, 8), at={ny(1, 6, 7, 20): (98.0, 96.5, 97.5)})  # 20m bars
+
+    events = run_ohlc(rows, 1200, sessions=LONDON)
+
+    assert ("purged", ny(1, 6, 7, 20)) in history(events)  # 07:40 ends no 15m bucket
+
+
+def test_swept_levels_expire_at_the_trading_days_end():
+    rows = london_97(3600, ny(1, 6, 20), at={ny(1, 6, 10): (98.0, 95.0, 96.0)})
+
+    events = run_ohlc(rows, 3600, sessions=LONDON)
+
+    assert history(events) == [("added", ny(1, 6, 7)), ("swept", ny(1, 6, 10)),
+                               ("expired", ny(1, 6, 17))]  # 17:00 opens the next trading day
+
+
+def test_fridays_swept_levels_expire_on_sundays_first_bar():
+    friday = series(3600, ny(1, 9, 5), ny(1, 9, 17), at={ny(1, 9, 6): (97.0, 88.5, 89.0),
+                                                        ny(1, 9, 10): (98.0, 95.0, 96.0)})
+    sunday = series(3600, ny(1, 11, 18), ny(1, 11, 21))
+
+    events = run_ohlc(friday + sunday, 3600, kind="index", sessions=LONDON)
+
+    assert history(events)[-1] == ("expired", ny(1, 11, 18))
+
+
+def test_past_the_swept_cap_the_oldest_swept_level_leaves():
+    sessions = (("London", 150, 420), ("NY AM", 420, 690))
+    rows = london_97(3600, ny(1, 6, 15), at={
+        ny(1, 6, 9): (96.0, 88.5, 89.0),  # NY AM's high 96 (offered 11:30 -> 12:00 bar)
+        ny(1, 6, 12): (96.5, 95.0, 95.5),  # sweeps 96
+        ny(1, 6, 13): (97.5, 95.0, 96.0)})  # sweeps 97: the oldest swept (96) leaves
+
+    events = run_ohlc(rows, 3600, sessions=sessions, swept_cap=1)
+
+    assert ("capped", ny(1, 6, 13)) in history(events, price=96.0)
+    assert history(events)[-1] == ("swept", ny(1, 6, 13))
+
+
+def test_states_off_keep_the_old_taken_behavior():
+    rows = london_97(900, ny(1, 6, 8), at={ny(1, 6, 7, 15): (98.0, 96.5, 97.5)})
+
+    events = run_ohlc(rows, 900, sessions=LONDON, states=False)
+
+    assert history(events) == [("added", ny(1, 6, 7)), ("taken", ny(1, 6, 7, 15))]
+
+
+def test_nearest_only_draws_one_period_level_per_side():
+    def level(k, source, side, price):
+        return Level(k, "projected", side, source, price, 0, 0, 0, OUTSIDE, (source,))
+
+    book = [level(0, "D", "high", 102.0), level(1, "D", "high", 100.0),
+            level(2, "W", "high", 101.0), level(3, "Asia", "high", 103.0),
+            level(4, "Asia", "high", 99.0), level(5, "D", "low", 90.0),
+            level(6, "D", "low", 95.0)]  # fmt: skip
+
+    shown = visible_levels(book, close=98.0)
+
+    assert [lv.id for lv in shown] == [1, 2, 3, 4, 6]
+
+
+def test_the_parity_frame_reports_the_nearest_untapped_levels_and_swept_counts():
+    rows = london_97(900, ny(1, 6, 8), at={ny(1, 6, 7, 30): (97.5, 96.0, 96.5)})
+    bars = pd.DataFrame([(ts, c, h, lo, c) for ts, h, lo, c in rows],
+                        columns=["ts", "open", "high", "low", "close"])  # fmt: skip
+    n = len(bars)
+
+    frame = parity_frame(bars, 900, "crypto", [81.0] * n, [27.0] * n,
+                         cfg=LiquidityCfg(**NO_HTF, sessions=LONDON))
+
+    at = frame.set_index("ts")
+    assert (at.loc[ny(1, 6, 7), "liq_hi"], at.loc[ny(1, 6, 7), "liq_swept_hi"]) == (97.0, 0)
+    assert math.isnan(at.loc[ny(1, 6, 7, 30), "liq_hi"])
+    assert at.loc[ny(1, 6, 7, 30), "liq_swept_hi"] == 1
+    assert at.loc[ny(1, 6, 7), "liq_lo"] == 88.5
