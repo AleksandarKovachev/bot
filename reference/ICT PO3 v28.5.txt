@@ -952,7 +952,17 @@
 //     "Filled" at the settling bar.
 //   • Parity: PX pd_h ... pw_l, PX book_hi / book_lo, PX setup_pr / setup_sr, PX entry_pr /
 //     entry_sr (po3bt.setup_parity, docs/parity.md).
-//   • This copy is built in steps: 1/5 the inputs, the timeframe gate and the day levels.
+//   • Master switch "Setups (Po43)" in the Features group (off); its group holds Purge & Revert and
+//     Sweep Reversal (both on once the master is on) and the labels kept.
+//   • The level book has its own session / cycle / 30m accumulators on the Projected Liquidity
+//     windows. Purge & Revert: a cycle takes the previous cycle's high / low, confirmed before the
+//     cycle ends by the first of a close past the swing before the purge and a close back inside
+//     after a close beyond; it re-arms when its stop trades. Sweep Reversal: one armed level per
+//     session block and side (the deepest swept), a close back inside decides; it re-arms only after
+//     a filled setup was stopped, which also leaves a failed level. Stop = the extreme ± 0.2 ATR(14).
+//   • A label at the extreme per setup (type, cycle, time, the level, the 30m third of the extreme,
+//     macro, the 90m order flow, the entry and its status); the Liquidity Table gains the Setup /
+//     Entry / Prev cycle / Sweep (armed) rows; alerts Setup Long / Setup Short / Setup Filled.
 // ═══════════════════════════════════════
 indicator("ICT PO3 Streamlined v28.5", overlay=true,
      max_lines_count=500, max_labels_count=500, max_boxes_count=500, calc_bars_count=10000)
@@ -991,6 +1001,8 @@ i_on_el       = input.bool(true,  "Engineered Liquidity (MTF)", group=grpFEAT,
      tooltip="Untaken 1H / 4H / 1D swing pivots, judged by the SAME projected rule as Projected Liquidity (respected swings are hidden; solid = outside every level, dashed = in a level short of its mid). One swing seen on several TFs is one line tagged e.g. '1H·4H EL' in the highest TF's color; a swing that is also a session / day high-low is not drawn twice — its TF is added to that label. Deleted when a wick takes it.")
 i_on_ohl      = input.bool(false, "OH/OL balloons",             group=grpFEAT,
      tooltip="Classifies each COMPLETED period candle by PO3 shape: closed UP = OL (opened low, targets highs), balloon BELOW; closed DOWN = OH (opened high, targets lows), balloon ABOVE. ★ = clean PO3 (open also in the outer third). Pick the periods in the OH/OL group.")
+i_on_su       = input.bool(false, "Setups (Po43: Purge & Revert / Sweep Reversal)", group=grpFEAT,
+     tooltip="The two setups of 'Po43 · The Matrix Unlocked', with the rules validated in Python (po3bt.cfd.matrix v2): labels at the setup's extreme, setup rows on top of the Liquidity Table, alerts. Information, not signals (no edge in the six-year test). Charts whose bar divides 30 minutes (30s to 30m). Pick the setups in the '🎯 Setups (Po43)' group.")
 i_show_gb      = i_on_goldbach
 i_show_csd_det = i_on_csd
 i_show_fvg     = i_on_fvg
@@ -1230,11 +1242,11 @@ i_ohl_live  = input.bool(true, "Live balloon (forming period)", group=grpOHL,
      tooltip="Also shows a faded '… (live)' balloon for each CURRENT, still-forming period. Updates every tick and can flip OH↔OL until the period closes.", active=i_on_ohl)
 
 grpSU = "🎯 Setups (Po43)"
-i_su_pr  = input.bool(false, "Purge & Revert", group=grpSU,
+i_su_pr  = input.bool(true, "Purge & Revert", group=grpSU, active=i_on_su,
      tooltip="Po43's Purge & Revert: a London / NY AM / NY PM 90-minute cycle takes the previous cycle's high (short) or low (long), then confirms before the cycle ends (the first of a close past the last swing and a close back inside). Information, not a signal. Runs on charts whose bar divides 30 minutes (30s to 30m).")
-i_su_sr  = input.bool(false, "Sweep Reversal", group=grpSU,
+i_su_sr  = input.bool(true, "Sweep Reversal", group=grpSU, active=i_on_su,
      tooltip="Po43's Sweep Reversal: a session / cycle / day / 30m level (or a failed one) is swept and a close comes back inside. One armed level per session block and side. Information, not a signal. Runs on charts whose bar divides 30 minutes (30s to 30m).")
-i_su_max = input.int(10, "Labels kept", minval=1, maxval=50, group=grpSU,
+i_su_max = input.int(10, "Labels kept", minval=1, maxval=50, group=grpSU, active=i_on_su,
      tooltip="How many of the newest setup labels stay on the chart (they share the 500-label limit).")
 
 grpPX = "🧪 Parity"
@@ -2322,7 +2334,8 @@ if _sw_new_day
 //  30m candles on the half hour, so only those bars start and end on their edges).
 su_tfs   = timeframe.in_seconds()
 su_tf_ok = timeframe.isintraday and su_tfs <= 1800 and 1800 % su_tfs == 0
-su_on    = (i_su_pr or i_su_sr) and su_tf_ok
+su_want  = i_on_su and (i_su_pr or i_su_sr)
+su_on    = su_want and su_tf_ok
 su_req   = su_tfs < 300     // below 5m the chart holds too few days: PD / PPD / PW by request
 
 // ── v28.3 Liquidity Table: the day's rows (po3bt.indicator.sweeper.liquidity_table) ─────
@@ -2525,6 +2538,582 @@ if i_show_sl and i_pl_30m
         h_lo := low, h_lo_t := time
     if h_t == 0
         h_t := time
+
+// ── v28.5 Setups: the level book (po3bt.indicator.sweeper, no 15m swings) ──────────────
+//  The setups' own liquidity, whatever Projected Liquidity shows: the sessions (its windows),
+//  the 90m cycles, PD / PPD / PW and the last 3 finished 30m candles, each ready at its window's
+//  end and gone at its expiry (the trading day's 17:00; a 30m candle after 3 newer ones or at
+//  its session's end); the engines add failed levels. A level is swept by the first bar from
+//  its ready time that trades beyond it (that bar's open time) and purged by the first 15m
+//  candle starting from its ready time that closes beyond it, on the bar reaching the candle's
+//  end. Runs on confirmed bars only.
+var float[]  bk_px     = array.new_float()
+var int[]    bk_side   = array.new_int()
+var int[]    bk_kind   = array.new_int()     // 0 session, 1 cycle, 2 day, 3 30m, 4 failed
+var string[] bk_name   = array.new_string()
+var int[]    bk_ready  = array.new_int()
+var int[]    bk_exp    = array.new_int()
+var int[]    bk_swept  = array.new_int()     // the sweeping bar's open time, 0 none
+var int[]    bk_purged = array.new_int()     // the purging bar's close time, 0 none
+var int[]    bk_cyc    = array.new_int()     // a cycle level's slot (0 LO A ... 8 PM D), else -1
+var int[]    bk_id     = array.new_int()
+var int[]    bk_seq    = array.from(0)       // the next id
+var bool[]   bk_dirty  = array.from(true)    // a level was added: refresh the triggers
+var int[]    su_swept_now = array.new_int()  // the ids swept on this bar
+var string[] su_snames = array.from("Asia", "London", "NY AM", "NY PM")
+var float su_bk_minh = na, var float su_bk_maxl = na    // the nearest untaken high / low (triggers)
+var float su_px_bkh = na, var float su_px_bkl = na      // the same without failed levels (PX)
+var int su_bk_wait = 0      // the earliest ready time still ahead (failed levels), 0 none
+var int su_bk_exp = 0       // the earliest expiry ahead, 0 none
+var int su_day_open = na, var int su_day_close = na
+var float su_sh = na, var float su_sl = na, var int su_si = -1
+var float su_yh = na, var float su_yl = na, var int su_yk = -1
+var float su_hh = na, var float su_hl = na, var int su_hk = -1, var int su_hm0 = 0
+var string su_hname = ""
+su_c15 = math.floor(time_close / 900000) > math.floor(time / 900000)
+f_su_add(float px, int side, int kind, string nm, int ready, int expires, int cyc) =>
+    if not na(px) and expires > ready
+        int _id = array.get(bk_seq, 0)
+        array.set(bk_seq, 0, _id + 1)
+        array.push(bk_px, px), array.push(bk_side, side), array.push(bk_kind, kind)
+        array.push(bk_name, nm), array.push(bk_ready, ready), array.push(bk_exp, expires)
+        array.push(bk_swept, 0), array.push(bk_purged, 0), array.push(bk_cyc, cyc)
+        array.push(bk_id, _id)
+        array.set(bk_dirty, 0, true)
+    true
+f_su_window(string nm, float hi, float lo, int ready, int expires, int kind, int cyc) =>
+    f_su_add(hi, 1, kind, nm + " H", ready, expires, cyc)
+    f_su_add(lo, -1, kind, nm + " L", ready, expires, cyc)
+f_su_remove(int i) =>
+    array.remove(bk_px, i), array.remove(bk_side, i), array.remove(bk_kind, i)
+    array.remove(bk_name, i), array.remove(bk_ready, i), array.remove(bk_exp, i)
+    array.remove(bk_swept, i), array.remove(bk_purged, i), array.remove(bk_cyc, i)
+    array.remove(bk_id, i)
+    true
+f_su_clear() =>
+    array.clear(bk_px), array.clear(bk_side), array.clear(bk_kind), array.clear(bk_name)
+    array.clear(bk_ready), array.clear(bk_exp), array.clear(bk_swept), array.clear(bk_purged)
+    array.clear(bk_cyc), array.clear(bk_id)
+    array.set(bk_dirty, 0, true)
+    true
+// The latest time at or before this bar whose New York minute of day is m (a window's end).
+f_su_at(int m) =>
+    time - time % 60000 - ((ny_mins - m + 1440) % 1440) * 60000
+// The end minute of the session (of all four, shown or not) holding NY minute m, -1 none.
+f_su_sess_end(int m) =>
+    int _e = -1
+    if sl_asia_s > sl_asia_e ? (m >= sl_asia_s or m < sl_asia_e) : (m >= sl_asia_s and m < sl_asia_e)
+        _e := sl_asia_e
+    else if sl_lon_s > sl_lon_e ? (m >= sl_lon_s or m < sl_lon_e) : (m >= sl_lon_s and m < sl_lon_e)
+        _e := sl_lon_e
+    else if sl_ny_s > sl_ny_e ? (m >= sl_ny_s or m < sl_ny_e) : (m >= sl_ny_s and m < sl_ny_e)
+        _e := sl_ny_e
+    else if sl_pm_s > sl_pm_e ? (m >= sl_pm_s or m < sl_pm_e) : (m >= sl_pm_s and m < sl_pm_e)
+        _e := sl_pm_e
+    _e
+// ── v28.5 Setups: the engine's state (po3bt.cfd.matrix _Engine) ─────────────────────────
+//  A setup (SuLive) is decided at a bar close and SETTLED two bars later, when its entry gap is
+//  final (the newest 3-bar gap of its side with the third bar from the sweep + 2 on); the settle
+//  replays the two bars since (fill, T1, stop) like the engine's step(). A Purge & Revert scan
+//  (SuScan) lives from the sweep of the previous cycle's high / low to the session block's end;
+//  the Sweep Reversal keeps one armed slot (SuSlot) per side.
+type SuLive
+    int typ
+    int dir
+    int dbi
+    int dt
+    int pbi
+    int blk_end
+    float ext
+    int ext_t
+    int ext_cs
+    bool ext_mac
+    float stop
+    float t1
+    string t1n
+    string lvl
+    float lpx
+    array<int> ids
+    array<string> nms
+    string cyc
+    int flow
+    int state = 0
+    int miss = 0
+    int gap_t = -1
+    float edge
+    int fill_t = 0
+    int end_t = 0
+    int t1_t = 0
+    int ev = 0
+    int ev1 = 0
+    bool det = false
+    label lb
+    string sig = ""
+type SuScan
+    int dir
+    float px
+    string nm
+    int cyc_end
+    int blk_end
+    int p_bi
+    float ext
+    int ext_t
+    int ext_cs
+    bool ext_mac
+    float mss
+    bool beyond = false
+    int flow
+    SuLive live
+    bool done = false
+type SuSlot
+    bool armed = false
+    float px
+    array<int> ids
+    array<string> nms
+    int p_bi
+    float ext
+    int ext_t
+    int ext_cs
+    bool ext_mac
+    int flow
+    string fired = ""
+var array<SuLive> su_lives = array.new<SuLive>()
+var array<SuScan> su_scans = array.new<SuScan>()
+var SuSlot su_slot_h = SuSlot.new(ids = array.new_int(), nms = array.new_string())
+var SuSlot su_slot_l = SuSlot.new(ids = array.new_int(), nms = array.new_string())
+var SuLive su_last = na
+var array<label> su_lbls = array.new<label>()
+var float[]  su_ra_px = array.new_float()   // Sweep Reversal levels re-armed at a settle (late)
+var int[]    su_ra_id = array.new_int()
+var string[] su_ra_nm = array.new_string()
+var int[]    su_ra_sd = array.new_int()
+var float su_swh = na, var float su_swl = na
+var int su_gb_bi = -1, var int su_gb_t = 0, var float su_gb_edge = na
+var int su_gs_bi = -1, var int su_gs_t = 0, var float su_gs_edge = na
+var int su_blk = 0
+var float su_f1h = na, var float su_f1l = na, var float su_f2h = na, var float su_f2l = na
+var int su_fn = 0, var int su_flow = 0
+var bool su_tb_merged = false
+su_atr = ta.sma(ta.tr(true), 14)
+int su_npl = 0
+int su_nps = 0
+int su_nsl = 0
+int su_nss = 0
+float su_epr = na
+float su_esr = na
+bool su_al_long = false
+bool su_al_short = false
+bool su_al_fill = false
+f_su_hm(int t) =>
+    str.format_time(t, "HH:mm", "America/New_York")
+// The engine's step(): the limit fills from max(gap time, decision) within 30 minutes unless T1
+//  trades first (missed); 1 when a filled setup's stop trades before T1 (invalid), 2 when the
+//  stop trades and it never filled (breach), else 0.
+f_su_step(SuLive lv, float h, float l, int t) =>
+    int _ev = 0
+    bool _t1 = not na(lv.t1) and (lv.dir > 0 ? h >= lv.t1 : l <= lv.t1)
+    bool _stp = lv.dir > 0 ? l < lv.stop : h > lv.stop
+    if lv.state == 1
+        int _st = math.max(lv.gap_t, lv.dt)
+        if lv.gap_t < 0 or t >= _st + 1800000 or (t >= _st and _t1)
+            lv.state := 3
+            lv.miss := lv.gap_t < 0 ? 1 : t >= _st + 1800000 ? 2 : 3
+        else if t >= _st and (lv.dir > 0 ? l <= lv.edge : h >= lv.edge)
+            lv.state := 2
+            lv.fill_t := t
+    if lv.state == 2
+        if _stp
+            lv.end_t := t
+            lv.state := 4
+            _ev := 1
+        else if _t1
+            lv.t1_t := t
+            lv.state := 4
+    else if _stp and lv.state != 4
+        lv.state := 4
+        lv.end_t := -t
+        lv.miss := lv.miss == 0 ? 4 : lv.miss
+        _ev := 2
+    _ev
+// The settle, on the decision + 2 bar: the final gap, then the steps of the decision + 1 bar
+//  (h1 / l1 / t1) and of this bar (a Purge & Revert whose scan re-armed on the + 1 bar is over).
+f_su_settle(SuLive lv, float h1, float l1, int t1) =>
+    if lv.dir > 0 and su_gb_bi >= lv.pbi + 2
+        lv.gap_t := su_gb_t
+        lv.edge := su_gb_edge
+    else if lv.dir < 0 and su_gs_bi >= lv.pbi + 2
+        lv.gap_t := su_gs_t
+        lv.edge := su_gs_edge
+    lv.state := 1
+    lv.ev1 := 0
+    if t1 < lv.blk_end
+        lv.ev1 := f_su_step(lv, h1, l1, t1)
+    lv.ev := 0
+    if not lv.det and lv.ev1 == 0 and lv.state != 4 and time < lv.blk_end
+        lv.ev := f_su_step(lv, high, low, time)
+    true
+// T1: the nearest untaken session / cycle / day level beyond the close (equal prices merged).
+f_su_t1(int d, float c) =>
+    float _best = na
+    string _nm = ""
+    int _n = array.size(bk_px)
+    if _n > 0
+        for i = 0 to _n - 1
+            if array.get(bk_kind, i) <= 2 and array.get(bk_side, i) == d and array.get(bk_swept, i) == 0 and array.get(bk_ready, i) <= time and time < array.get(bk_exp, i)
+                float _p = array.get(bk_px, i)
+                if d > 0 ? _p > c : _p < c
+                    if na(_best) or (d > 0 ? _p < _best : _p > _best)
+                        _best := _p
+                        _nm := array.get(bk_name, i)
+                    else if _p == _best
+                        _nm := _nm + " · " + array.get(bk_name, i)
+    [_best, _nm]
+// Level names joined in the Po43 table's order (PD, PPD, PW, Asia, LO A ...), then the others.
+f_su_join(array<string> nms) =>
+    string _out = ""
+    int _n = array.size(nms)
+    if _n > 0
+        float[] _key = array.new_float()
+        for i = 0 to _n - 1
+            string _nm = array.get(nms, i)
+            int _r = array.indexof(tb_name, str.substring(_nm, 0, math.max(0, str.length(_nm) - 2)))
+            array.push(_key, _r >= 0 ? _r : 100 + i)
+        int[] _ord = array.sort_indices(_key, order.ascending)
+        for k = 0 to _n - 1
+            string _nm = array.get(nms, array.get(_ord, k))
+            if not str.contains(" · " + _out + " · ", " · " + _nm + " · ")
+                _out := _out == "" ? _nm : _out + " · " + _nm
+    _out
+f_su_text(SuLive lv) =>
+    int _k = lv.ext_cs > 0 ? math.max(0, math.min(2, int((lv.ext_t - lv.ext_cs) / 1800000))) : -1
+    string _ph = _k >= 0 ? str.substring("AMD", _k, _k + 1) : "?"
+    string _miss = lv.miss == 1 ? "missed: no gap" : lv.miss == 2 ? "missed: no fill" : lv.miss == 3 ? "missed: ran away (T1 first)" : "missed: stopped first"
+    string _st = lv.state <= 1 ? "waiting" : lv.state == 2 ? "filled " + f_su_hm(lv.fill_t) : lv.state == 3 ? _miss : lv.fill_t > 0 and lv.end_t > 0 ? "filled " + f_su_hm(lv.fill_t) + " · invalidated " + f_su_hm(lv.end_t) : lv.t1_t > 0 ? "filled " + f_su_hm(lv.fill_t) + " · T1 " + f_su_hm(lv.t1_t) : _miss
+    string _en = lv.state == 0 ? "Entry: waiting for its gap" : lv.gap_t < 0 ? "Entry: no gap" : "Entry ~ " + str.tostring(lv.edge, format.mintick)
+    (lv.dir > 0 ? "LONG" : "SHORT") + " · " + (lv.typ == 1 ? "Purge & Revert" : "Sweep Reversal") + " · " + lv.cyc + " · " + f_su_hm(lv.dt) + "\n" + (lv.typ == 1 ? "Purged: " : "Swept: ") + lv.lvl + "\n" + (lv.dir > 0 ? "Low in " : "High in ") + _ph + (lv.ext_mac ? " · macro" : "") + " · flow " + (lv.flow > 0 ? "▲" : lv.flow < 0 ? "▼" : "–") + "\n" + _en + "\n" + _st
+f_su_new(int typ, int d, int pbi, float ext, int ext_t, int ext_cs, bool ext_mac, string lvl, float lpx, int flow, string cyc, int blk_end) =>
+    [_t1, _t1n] = f_su_t1(d, close)
+    SuLive _lv = SuLive.new(typ = typ, dir = d, dbi = bar_index, dt = time_close, pbi = pbi, blk_end = blk_end, ext = ext, ext_t = ext_t, ext_cs = ext_cs, ext_mac = ext_mac, stop = ext - d * 0.2 * su_atr, t1 = _t1, t1n = _t1n, lvl = lvl, lpx = lpx, ids = array.new_int(), nms = array.new_string(), cyc = cyc, flow = flow)
+    _lv.lb := label.new(ext_t, ext, f_su_text(_lv), xloc = xloc.bar_time, style = d > 0 ? label.style_label_up : label.style_label_down, color = d > 0 ? color.new(#26A69A, 10) : color.new(#EF5350, 10), textcolor = color.white, size = size.small, textalign = text.align_left)
+    array.push(su_lbls, _lv.lb)
+    if array.size(su_lbls) > i_su_max
+        label.delete(array.shift(su_lbls))
+    array.push(su_lives, _lv)
+    _lv
+
+if su_on and barstate.isconfirmed
+    array.clear(su_swept_now)
+    if na(su_day_close) or _sw_new_day
+        su_day_close := time - time % 60000 + ((1020 - ny_mins - 1 + 1440) % 1440 + 1) * 60000
+        su_day_open := su_day_close - 82800000
+        f_su_clear()
+        f_su_add(su_pdh,  1, 2, "PD H",  su_day_open, su_day_close, -1)
+        f_su_add(su_pdl, -1, 2, "PD L",  su_day_open, su_day_close, -1)
+        f_su_add(su_ppdh, 1, 2, "PPD H", su_day_open, su_day_close, -1)
+        f_su_add(su_ppdl,-1, 2, "PPD L", su_day_open, su_day_close, -1)
+        f_su_add(su_pwh,  1, 2, "PW H",  su_day_open, su_day_close, -1)
+        f_su_add(su_pwl, -1, 2, "PW L",  su_day_open, su_day_close, -1)
+    // (1) windows that ended: sessions, cycles, 30m candles (none from before the trading day)
+    int _si = in_asia ? 0 : in_london ? 1 : in_ny ? 2 : in_nypm ? 3 : -1
+    int _yk = ny_mins >= 150 and ny_mins < 960 ? int((ny_mins - 150) / 90) : -1
+    int _hk = math.floor(time / 1800000)
+    if _si != su_si
+        if su_si >= 0 and not na(su_sh)
+            int _se = su_si == 0 ? sl_asia_e : su_si == 1 ? sl_lon_e : su_si == 2 ? sl_ny_e : sl_pm_e
+            int _rd = f_su_at(_se)
+            if _rd >= su_day_open
+                f_su_window(array.get(su_snames, su_si), su_sh, su_sl, _rd, su_day_close, 0, -1)
+        su_sh := na, su_sl := na, su_si := _si
+    if _si >= 0
+        su_sh := na(su_sh) ? high : math.max(su_sh, high)
+        su_sl := na(su_sl) ? low : math.min(su_sl, low)
+    if _yk != su_yk
+        if su_yk >= 0 and not na(su_yh)
+            int _rd = f_su_at(150 + 90 * (su_yk + 1))
+            if _rd >= su_day_open
+                f_su_window(array.get(_cyc_names, su_yk), su_yh, su_yl, _rd, su_day_close, 1, su_yk)
+        if _yk >= 1 and su_yk == _yk - 1 and not na(su_yh)
+            su_f2h := su_f1h, su_f2l := su_f1l, su_f1h := su_yh, su_f1l := su_yl
+            su_fn += 1
+            if su_fn >= 2
+                su_flow := su_f1h > su_f2h and su_f1l > su_f2l ? 1 : su_f1h < su_f2h and su_f1l < su_f2l ? -1 : 0
+        su_yh := na, su_yl := na, su_yk := _yk
+    if _yk >= 0
+        su_yh := na(su_yh) ? high : math.max(su_yh, high)
+        su_yl := na(su_yl) ? low : math.min(su_yl, low)
+    if _hk != su_hk
+        if su_hk >= 0 and not na(su_hh)
+            int _ho = su_hk * 1800000
+            int _rd = _ho + 1800000
+            int _hx = math.min(_rd + 3 * 1800000, su_day_close)
+            int _he = f_su_sess_end(su_hm0)
+            if _he >= 0
+                _hx := math.min(_hx, _ho + ((_he - su_hm0 + 1440) % 1440) * 60000)
+            if _ho >= su_day_open
+                f_su_window("30m " + su_hname, su_hh, su_hl, _rd, _hx, 3, -1)
+        su_hh := na, su_hl := na, su_hk := _hk, su_hm0 := ny_mins - ny_mins % 30
+        su_hname := str.format_time(_hk * 1800000, "HH:mm", "America/New_York")
+    su_hh := na(su_hh) ? high : math.max(su_hh, high)
+    su_hl := na(su_hl) ? low : math.min(su_hl, low)
+    // (2) expired levels leave
+    if su_bk_exp > 0 and time >= su_bk_exp and array.size(bk_px) > 0
+        for i = array.size(bk_px) - 1 to 0
+            if array.get(bk_exp, i) <= time
+                f_su_remove(i)
+        array.set(bk_dirty, 0, true)
+    // (3a) the engine's inputs: the last swing high / low (n = 1, confirmed by this bar), the newest
+    //      3-bar gap of each side, the cycle's start / end and the session block's end
+    if bar_index >= 2
+        if high[1] > high[2] and high[1] >= high
+            su_swh := high[1]
+        if low[1] < low[2] and low[1] <= low
+            su_swl := low[1]
+        if low > high[2]
+            su_gb_bi := bar_index
+            su_gb_t := time_close
+            su_gb_edge := low
+        if high < low[2]
+            su_gs_bi := bar_index
+            su_gs_t := time_close
+            su_gs_edge := high
+    int _cs = _yk >= 0 ? f_su_at(150 + 90 * _yk) : -1
+    int _ce = _yk >= 0 ? _cs + 5400000 : -1
+    int _be = _yk >= 0 ? f_su_at(150) + (_yk < 3 ? 270 : _yk < 6 ? 540 : 810) * 60000 : 0
+    bool _mac = _yk >= 0 and (ny_m >= 45 or ny_m < 15)
+    string _cyc = _yk >= 0 ? array.get(_cyc_names, _yk) : ""
+    if _be != su_blk
+        array.clear(su_scans)
+        su_slot_h.armed := false
+        su_slot_l.armed := false
+        su_slot_h.fired := ""
+        su_slot_l.fired := ""
+        su_blk := _be
+    // (3b) the settle of the setups decided two bars ago; a stop on the + 1 bar of a filled setup
+    //      leaves its failed level now (ready at that bar's close)
+    array.clear(su_ra_px), array.clear(su_ra_id), array.clear(su_ra_nm), array.clear(su_ra_sd)
+    int _nlv = array.size(su_lives)
+    if _nlv > 0
+        for i = 0 to _nlv - 1
+            SuLive _lv = array.get(su_lives, i)
+            if _lv.dbi == bar_index - 2
+                f_su_settle(_lv, high[1], low[1], time[1])
+                if _lv.gap_t > 0
+                    if _lv.typ == 1
+                        su_epr := na(su_epr) ? _lv.edge : math.min(su_epr, _lv.edge)
+                    else
+                        su_esr := na(su_esr) ? _lv.edge : math.min(su_esr, _lv.edge)
+                if _lv.fill_t > 0
+                    su_al_fill := true
+                if _lv.ev1 == 1
+                    f_su_add(_lv.dir < 0 ? high[1] : low[1], -_lv.dir, 4, _lv.dir < 0 ? "Failed H" : "Failed L", time_close[1], _lv.blk_end, -1)
+                    if _lv.typ == 2 and array.size(_lv.ids) > 0
+                        for k = 0 to array.size(_lv.ids) - 1
+                            array.push(su_ra_px, _lv.lpx)
+                            array.push(su_ra_id, array.get(_lv.ids, k))
+                            array.push(su_ra_nm, array.get(_lv.nms, k))
+                            array.push(su_ra_sd, -_lv.dir)
+    // (3) sweeps: only when price passes the nearest untaken level, a level was added or
+    //     removed, or a failed level became ready
+    if array.get(bk_dirty, 0) or (not na(su_bk_minh) and high > su_bk_minh) or (not na(su_bk_maxl) and low < su_bk_maxl) or (su_bk_wait > 0 and time >= su_bk_wait)
+        su_bk_minh := na, su_bk_maxl := na, su_px_bkh := na, su_px_bkl := na, su_bk_wait := 0, su_bk_exp := 0
+        int _n = array.size(bk_px)
+        if _n > 0
+            for i = 0 to _n - 1
+                int _rdy = array.get(bk_ready, i)
+                su_bk_exp := su_bk_exp == 0 ? array.get(bk_exp, i) : math.min(su_bk_exp, array.get(bk_exp, i))
+                if _rdy > time
+                    su_bk_wait := su_bk_wait == 0 ? _rdy : math.min(su_bk_wait, _rdy)
+                else if array.get(bk_swept, i) == 0
+                    float _p = array.get(bk_px, i)
+                    int _sd = array.get(bk_side, i)
+                    if _sd > 0 ? high > _p : low < _p
+                        array.set(bk_swept, i, time)
+                        array.push(su_swept_now, array.get(bk_id, i))
+                    else if _sd > 0
+                        su_bk_minh := na(su_bk_minh) ? _p : math.min(su_bk_minh, _p)
+                        if array.get(bk_kind, i) <= 3
+                            su_px_bkh := na(su_px_bkh) ? _p : math.min(su_px_bkh, _p)
+                    else
+                        su_bk_maxl := na(su_bk_maxl) ? _p : math.max(su_bk_maxl, _p)
+                        if array.get(bk_kind, i) <= 3
+                            su_px_bkl := na(su_px_bkl) ? _p : math.max(su_px_bkl, _p)
+        array.set(bk_dirty, 0, false)
+    // (4) purges on the bar that closes a 15m candle
+    if su_c15 and array.size(bk_px) > 0
+        int _c0 = math.floor(time / 900000) * 900000
+        for i = 0 to array.size(bk_px) - 1
+            if array.get(bk_purged, i) == 0 and array.get(bk_ready, i) <= _c0 and _c0 < array.get(bk_exp, i)
+                if array.get(bk_side, i) > 0 ? close > array.get(bk_px, i) : close < array.get(bk_px, i)
+                    array.set(bk_purged, i, time_close)
+    // (5) Purge & Revert (po3bt.cfd.matrix purges / purge_scan): this cycle's first sweep of the
+    //     previous cycle's high (short) / low (long) arms a scan
+    if i_su_pr and _yk >= 0
+        int _nsw = array.size(su_swept_now)
+        if _yk >= 1 and _nsw > 0
+            for k = 0 to _nsw - 1
+                int _ix = array.indexof(bk_id, array.get(su_swept_now, k))
+                if _ix >= 0 and array.get(bk_kind, _ix) == 1 and array.get(bk_cyc, _ix) == _yk - 1
+                    int _d = -array.get(bk_side, _ix)
+                    array.push(su_scans, SuScan.new(dir = _d, px = array.get(bk_px, _ix), nm = array.get(bk_name, _ix), cyc_end = _ce, blk_end = _be, p_bi = bar_index, ext = _d < 0 ? high : low, ext_t = time, ext_cs = _cs, ext_mac = _mac, mss = _d < 0 ? su_swl[1] : su_swh[1], flow = su_flow))
+        int _nsc = array.size(su_scans)
+        if _nsc > 0
+            for k = _nsc - 1 to 0
+                SuScan _sc = array.get(su_scans, k)
+                bool _skip = false
+                if not na(_sc.live)
+                    SuLive _lv = _sc.live
+                    int _ev = 0
+                    if _lv.dbi == bar_index - 1
+                        _ev := time < _lv.blk_end and (_lv.dir > 0 ? low < _lv.stop : high > _lv.stop) ? 2 : 0
+                        if _ev != 0
+                            _lv.det := true
+                    else if _lv.dbi == bar_index - 2
+                        _ev := _lv.ev
+                    else if time < _lv.blk_end and _lv.state != 4
+                        int _was = _lv.state
+                        _ev := f_su_step(_lv, high, low, time)
+                        if _lv.state == 2 and _was != 2
+                            su_al_fill := true
+                    if _ev == 0
+                        if _lv.state == 4
+                            _sc.done := true
+                        _skip := true
+                    else
+                        if _ev == 1 and _lv.dbi != bar_index - 1
+                            f_su_add(_lv.dir < 0 ? high : low, -_lv.dir, 4, _lv.dir < 0 ? "Failed H" : "Failed L", time_close, _lv.blk_end, -1)
+                        _sc.live := na
+                        _sc.ext := _sc.dir < 0 ? high : low
+                        _sc.ext_t := time
+                        _sc.ext_cs := _cs
+                        _sc.ext_mac := _mac
+                        _sc.mss := _sc.dir < 0 ? su_swl[1] : su_swh[1]
+                        _sc.beyond := false
+                else if time >= _sc.cyc_end
+                    _sc.done := true
+                    _skip := true
+                else if _sc.dir < 0 ? high > _sc.ext : low < _sc.ext
+                    _sc.ext := _sc.dir < 0 ? high : low
+                    _sc.ext_t := time
+                    _sc.ext_cs := _cs
+                    _sc.ext_mac := _mac
+                if not _skip
+                    if time < _sc.cyc_end
+                        bool _rc = _sc.beyond and (_sc.dir < 0 ? close < _sc.px : close > _sc.px)
+                        bool _ms = not na(_sc.mss) and (_sc.dir < 0 ? close < _sc.mss : close > _sc.mss)
+                        if _rc or _ms
+                            SuLive _nv = f_su_new(1, _sc.dir, _sc.p_bi, _sc.ext, _sc.ext_t, _sc.ext_cs, _sc.ext_mac, _sc.nm, _sc.px, _sc.flow, _cyc, _sc.blk_end)
+                            _sc.live := _nv
+                            su_last := _nv
+                            if _sc.dir > 0
+                                su_npl += 1
+                                su_al_long := true
+                            else
+                                su_nps += 1
+                                su_al_short := true
+                    _sc.beyond := _sc.beyond or (_sc.dir < 0 ? close > _sc.px : close < _sc.px)
+                if _sc.done
+                    array.remove(su_scans, k)
+    // (6) Sweep Reversal (sweeps / sweep_block), per side: the deepest level swept on a bar (or
+    //     re-armed by a stopped setup) arms or replaces the side's slot; a 15m close beyond an
+    //     armed level kills it; a close back inside decides
+    if i_su_sr and _yk >= 0
+        for q = 0 to 1
+            int _sd = q == 0 ? 1 : -1
+            int _d = -_sd
+            SuSlot _sl = _sd > 0 ? su_slot_h : su_slot_l
+            float[] _cp = array.new_float()
+            int[] _ci = array.new_int()
+            string[] _cn = array.new_string()
+            int _nl2 = array.size(su_lives)
+            if _nl2 > 0
+                for i = 0 to _nl2 - 1
+                    SuLive _lv = array.get(su_lives, i)
+                    if _lv.typ == 2 and _lv.dir == _d and _lv.dbi <= bar_index - 2 and (_lv.dbi == bar_index - 2 or (_lv.state != 4 and time < _lv.blk_end))
+                        int _was = _lv.state
+                        int _ev = _lv.ev
+                        if _lv.dbi < bar_index - 2
+                            _ev := f_su_step(_lv, high, low, time)
+                            if _lv.state == 2 and _was != 2
+                                su_al_fill := true
+                        if _ev == 1
+                            f_su_add(_sd > 0 ? high : low, _sd, 4, _sd > 0 ? "Failed H" : "Failed L", time_close, _lv.blk_end, -1)
+                            if array.size(_lv.ids) > 0
+                                for k = 0 to array.size(_lv.ids) - 1
+                                    array.push(_cp, _lv.lpx)
+                                    array.push(_ci, array.get(_lv.ids, k))
+                                    array.push(_cn, array.get(_lv.nms, k))
+            int _nra = array.size(su_ra_px)
+            if _nra > 0
+                for k = 0 to _nra - 1
+                    if array.get(su_ra_sd, k) == _sd
+                        array.push(_cp, array.get(su_ra_px, k))
+                        array.push(_ci, array.get(su_ra_id, k))
+                        array.push(_cn, array.get(su_ra_nm, k))
+            int _nsw2 = array.size(su_swept_now)
+            if _nsw2 > 0
+                for k = 0 to _nsw2 - 1
+                    int _ix = array.indexof(bk_id, array.get(su_swept_now, k))
+                    if _ix >= 0 and array.get(bk_side, _ix) == _sd
+                        array.push(_cp, array.get(bk_px, _ix))
+                        array.push(_ci, array.get(bk_id, _ix))
+                        array.push(_cn, array.get(bk_name, _ix))
+            if array.size(_cp) > 0
+                float _best = _sd > 0 ? array.max(_cp) : array.min(_cp)
+                if not _sl.armed or (_sd > 0 ? _best > _sl.px : _best < _sl.px)
+                    _sl.armed := true
+                    _sl.px := _best
+                    array.clear(_sl.ids)
+                    array.clear(_sl.nms)
+                    for k = 0 to array.size(_cp) - 1
+                        if array.get(_cp, k) == _best
+                            array.push(_sl.ids, array.get(_ci, k))
+                            array.push(_sl.nms, array.get(_cn, k))
+                    _sl.p_bi := bar_index
+                    _sl.ext := _d < 0 ? high : low
+                    _sl.ext_t := time
+                    _sl.ext_cs := _cs
+                    _sl.ext_mac := _mac
+                    _sl.flow := su_flow
+            if _sl.armed
+                if _d < 0 ? high > _sl.ext : low < _sl.ext
+                    _sl.ext := _d < 0 ? high : low
+                    _sl.ext_t := time
+                    _sl.ext_cs := _cs
+                    _sl.ext_mac := _mac
+                bool _kill = false
+                if array.size(_sl.ids) > 0
+                    for k = 0 to array.size(_sl.ids) - 1
+                        int _ix = array.indexof(bk_id, array.get(_sl.ids, k))
+                        if _ix >= 0 and array.get(bk_purged, _ix) > 0 and array.get(bk_purged, _ix) <= time
+                            _kill := true
+                if _kill
+                    _sl.armed := false
+                else if _d > 0 ? close > _sl.px : close < _sl.px
+                    string _nm = f_su_join(_sl.nms)
+                    SuLive _nv = f_su_new(2, _d, _sl.p_bi, _sl.ext, _sl.ext_t, _sl.ext_cs, _sl.ext_mac, _nm, _sl.px, _sl.flow, _cyc, _be)
+                    for k = 0 to array.size(_sl.ids) - 1
+                        array.push(_nv.ids, array.get(_sl.ids, k))
+                        array.push(_nv.nms, array.get(_sl.nms, k))
+                    su_last := _nv
+                    _sl.fired := _nm
+                    _sl.armed := false
+                    if _d > 0
+                        su_nsl += 1
+                        su_al_long := true
+                    else
+                        su_nss += 1
+                        su_al_short := true
+    // (7) labels follow their setup's status; settled setups that are over leave the engine
+    int _nlv3 = array.size(su_lives)
+    if _nlv3 > 0
+        for i = _nlv3 - 1 to 0
+            SuLive _lv = array.get(su_lives, i)
+            string _sig = str.tostring(_lv.state) + "/" + str.tostring(_lv.gap_t) + "/" + str.tostring(_lv.fill_t) + "/" + str.tostring(_lv.end_t) + "/" + str.tostring(_lv.t1_t)
+            if _sig != _lv.sig
+                _lv.sig := _sig
+                label.set_text(_lv.lb, f_su_text(_lv))
+            if _lv.dbi < bar_index - 2 and (_lv.state == 4 or time >= _lv.blk_end)
+                array.remove(su_lives, i)
 
 // ── Shared period tracker: previous Day / Week / Month ─────────────────
 //  The exchange's own periods (timeframe.change), tracked on chart bars. ONE tracker feeds
@@ -2826,16 +3415,56 @@ if i_tb and i_show_sl and (array.get(tb_dirty, 0) or (not na(tb_minh) and high >
             _s := r
         _s
     array.set(tb_dirty, 0, false)
-var table _tb = table.new(i_tb_pos == "Top Right" ? position.top_right : i_tb_pos == "Bottom Left" ? position.bottom_left : i_tb_pos == "Top Left" ? position.top_left : position.bottom_right, 3, 17, border_width=1, border_color=color.new(color.gray, 70))
+var table _tb = table.new(i_tb_pos == "Top Right" ? position.top_right : i_tb_pos == "Bottom Left" ? position.bottom_left : i_tb_pos == "Top Left" ? position.top_left : position.bottom_right, 3, 21, border_width=1, border_color=color.new(color.gray, 70))
 f_tb_cell(float p, int t) =>
     na(p) ? "" : str.tostring(p, format.mintick) + (t > 0 ? " ✓" + str.format_time(t, "HH:mm", "America/New_York") : t < 0 ? " ✓" : "")
 if i_tb and i_show_sl and barstate.islast
     _bg = color.new(color.black, 20)
     _done = color.new(color.teal, 55)
-    table.cell(_tb, 0, 0, "LIQUIDITY", text_color=color.white, text_size=size.tiny, bgcolor=_bg)
-    table.cell(_tb, 1, 0, "High", text_color=color.white, text_size=size.tiny, bgcolor=_bg)
-    table.cell(_tb, 2, 0, "Low (✓ = taken)", text_color=color.white, text_size=size.tiny, bgcolor=_bg)
-    int _row = 1
+    // v28.5: the setup rows on top (Po43's table): the last setup, its entry, the previous cycle,
+    //  the armed sweeps
+    int _off = su_want ? (su_tf_ok ? 4 : 1) : 0
+    if _off > 0 and not su_tb_merged
+        for r = 0 to _off - 1
+            table.merge_cells(_tb, 1, r, 2, r)
+        su_tb_merged := true
+    if su_want and not su_tf_ok
+        table.cell(_tb, 0, 0, "Setups", text_color=color.white, text_size=size.tiny, bgcolor=_bg)
+        table.cell(_tb, 1, 0, "charts up to 30m (bars dividing 30 minutes)", text_color=color.white, text_size=size.tiny, bgcolor=_bg)
+    else if _off > 0
+        string _s1 = "-"
+        string _s2 = "-"
+        color _c1 = color.white
+        if not na(su_last)
+            _s1 := (su_last.dir > 0 ? "LONG" : "SHORT") + " · " + (su_last.typ == 1 ? "Purge & Revert" : "Sweep Reversal") + " · " + su_last.cyc + " · " + f_su_hm(su_last.dt) + " · " + su_last.lvl
+            _c1 := su_last.dir > 0 ? color.new(#26A69A, 0) : color.new(#EF5350, 0)
+            _s2 := su_last.state == 0 ? "waiting for its gap" : su_last.gap_t < 0 ? "no gap" : str.tostring(su_last.edge, format.mintick) + " · " + (su_last.state == 1 ? "waiting" : su_last.state == 2 ? "✓ filled " + f_su_hm(su_last.fill_t) : su_last.fill_t > 0 and su_last.end_t > 0 ? "✗ invalidated " + f_su_hm(su_last.end_t) : su_last.t1_t > 0 ? "✓ T1 " + f_su_hm(su_last.t1_t) : "✗ missed")
+        int _pk = ny_mins >= 240 and ny_mins < 960 ? int((ny_mins - 150) / 90) - 1 : -1
+        float _pch = na
+        float _pcl = na
+        if _pk >= 0 and array.size(bk_px) > 0
+            for i = 0 to array.size(bk_px) - 1
+                if array.get(bk_kind, i) == 1 and array.get(bk_cyc, i) == _pk
+                    if array.get(bk_side, i) > 0
+                        _pch := array.get(bk_px, i)
+                    else
+                        _pcl := array.get(bk_px, i)
+        string _s3 = _pk >= 0 ? array.get(_cyc_names, _pk) + " " + (na(_pch) ? "-" : str.tostring(_pch, format.mintick)) + " / " + (na(_pcl) ? "-" : str.tostring(_pcl, format.mintick)) : "-"
+        string _bsl = su_slot_h.armed ? "BSL " + f_su_join(su_slot_h.nms) + " · high " + str.tostring(su_slot_h.ext, format.mintick) + " · needs close < " + str.tostring(su_slot_h.px, format.mintick) : su_slot_h.fired != "" ? "BSL " + su_slot_h.fired + " · reclaimed" : ""
+        string _ssl = su_slot_l.armed ? "SSL " + f_su_join(su_slot_l.nms) + " · low " + str.tostring(su_slot_l.ext, format.mintick) + " · needs close > " + str.tostring(su_slot_l.px, format.mintick) : su_slot_l.fired != "" ? "SSL " + su_slot_l.fired + " · reclaimed" : ""
+        string _s4 = _ssl == "" and _bsl == "" ? "-" : _ssl + (_ssl != "" and _bsl != "" ? "\n" : "") + _bsl
+        table.cell(_tb, 0, 0, "Setup", text_color=color.white, text_size=size.tiny, bgcolor=_bg)
+        table.cell(_tb, 1, 0, _s1, text_color=_c1, text_size=size.tiny, bgcolor=_bg)
+        table.cell(_tb, 0, 1, "Entry", text_color=color.white, text_size=size.tiny, bgcolor=_bg)
+        table.cell(_tb, 1, 1, _s2, text_color=color.white, text_size=size.tiny, bgcolor=_bg)
+        table.cell(_tb, 0, 2, "Prev cycle H / L", text_color=color.white, text_size=size.tiny, bgcolor=_bg)
+        table.cell(_tb, 1, 2, _s3, text_color=color.white, text_size=size.tiny, bgcolor=_bg)
+        table.cell(_tb, 0, 3, "Sweep (armed)", text_color=color.white, text_size=size.tiny, bgcolor=_bg)
+        table.cell(_tb, 1, 3, _s4, text_color=color.white, text_size=size.tiny, bgcolor=_bg)
+    table.cell(_tb, 0, _off, "LIQUIDITY", text_color=color.white, text_size=size.tiny, bgcolor=_bg)
+    table.cell(_tb, 1, _off, "High", text_color=color.white, text_size=size.tiny, bgcolor=_bg)
+    table.cell(_tb, 2, _off, "Low (✓ = taken)", text_color=color.white, text_size=size.tiny, bgcolor=_bg)
+    int _row = _off + 1
     for r = 0 to 15
         int _s = r
         _cyc = r == 4 or r == 5 or r == 7 or r == 8 or r == 9 or r == 10 or r == 12 or r == 13 or r == 14
@@ -2847,8 +3476,8 @@ if i_tb and i_show_sl and barstate.islast
             _row += 1
             _s := r
         _s
-    if _row < 17
-        for k = _row to 16
+    if _row < 21
+        for k = _row to 20
             int _s = k
             table.cell(_tb, 0, k, ""), table.cell(_tb, 1, k, ""), table.cell(_tb, 2, k, "")
             _s
@@ -3337,6 +3966,12 @@ plot(i_parity and su_on ? su_ppdh : na, "PX ppd_h", display=display.data_window,
 plot(i_parity and su_on ? su_ppdl : na, "PX ppd_l", display=display.data_window, editable=false)
 plot(i_parity and su_on ? su_pwh : na,  "PX pw_h",  display=display.data_window, editable=false)
 plot(i_parity and su_on ? su_pwl : na,  "PX pw_l",  display=display.data_window, editable=false)
+plot(i_parity and su_on ? su_px_bkh : na, "PX book_hi", display=display.data_window, editable=false)
+plot(i_parity and su_on ? su_px_bkl : na, "PX book_lo", display=display.data_window, editable=false)
+plot(i_parity and su_on and i_su_pr ? (su_npl > 0 and su_nps > 0 ? 9 : su_npl - su_nps) : na, "PX setup_pr", display=display.data_window, editable=false)
+plot(i_parity and su_on and i_su_pr ? su_epr : na, "PX entry_pr", display=display.data_window, editable=false)
+plot(i_parity and su_on and i_su_sr ? (su_nsl > 0 and su_nss > 0 ? 9 : su_nsl - su_nss) : na, "PX setup_sr", display=display.data_window, editable=false)
+plot(i_parity and su_on and i_su_sr ? su_esr : na, "PX entry_sr", display=display.data_window, editable=false)
 
 // ══════════════════════════ ALERTS ════════════════════════════════════
 //  Only actionable, once-per-event conditions (v27.7). Removed: the duplicate "SMT Cycle"
@@ -3349,4 +3984,7 @@ alertcondition(liq_taken_lo,  "Liquidity Taken (Low)",   "A projected / engineer
 alertcondition(liq_purged_hi, "Liquidity Purged (High)", "A swept HIGH was purged (15m close above it) on {{ticker}} {{interval}}")
 alertcondition(liq_purged_lo, "Liquidity Purged (Low)",  "A swept LOW was purged (15m close below it) on {{ticker}} {{interval}}")
 alertcondition(dr_changed,    "New Dealing Range",       "Price entered a new PO3 dealing range on {{ticker}} {{interval}}")
+alertcondition(su_al_long,    "Setup Long",              "Po43 setup LONG (Purge & Revert / Sweep Reversal) decided on {{ticker}} {{interval}}")
+alertcondition(su_al_short,   "Setup Short",             "Po43 setup SHORT (Purge & Revert / Sweep Reversal) decided on {{ticker}} {{interval}}")
+alertcondition(su_al_fill,    "Setup Filled",            "A Po43 setup's entry limit filled on {{ticker}} {{interval}}")
 // ═══════════════════════════════════════════════════════════════════════
