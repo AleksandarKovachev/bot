@@ -27,7 +27,9 @@ max_per_source x the enabled sources (projected) or max_swings x 3 (engineered);
 oldest drops off.
 
 A level is taken by the first bar, from the one it was offered on, whose high is strictly above it
-(a low: whose low is strictly below it), and is gone from then on (L1973-2012, L2148-2157).
+(a low: whose low is strictly below it) (L1973-2012, L2148-2157). v28.2 deletes it then ("taken");
+v28.3's sweep states (on by default) move it to a swept store ("swept") until a 15m close beyond
+it purges it, the New York trading day ends, or the swept cap drops it.
 """
 
 import math
@@ -117,7 +119,8 @@ class Level:
     id: int  # the order the levels were stored in
     kind: str  # projected | engineered
     side: str  # high | low
-    source: str  # what printed it first: Asia | London | NY | D | W | M | 1H | 4H | 1D
+    source: str  # what printed it first: a session (Asia | London | NY AM | NY PM), a 90m cycle
+    # (LO A ... PM D), 30m, D | W | M, or a swing TF 1H | 4H | 1D
     price: float
     formed_ts: int  # the bar that made the extreme; a swing: its HTF bar's open (Pine time[lb+1])
     period_ts: int  # the first bar of its session / period (the date label); a swing: formed_ts
@@ -459,8 +462,9 @@ class LiquidityTracker:
             if candle is not None:
                 first = self._next_id
                 self._offer_pair(ts, "30m", candle[0], events)
-                for level_id in range(first, self._next_id):
-                    self._expiry[level_id] = candle[1]
+                for level in self._stores["projected", "high"] + self._stores["projected", "low"]:
+                    if level.id >= first and level.tags == ("30m",):  # an absorbed swing: stays
+                        self._expiry[level.id] = candle[1]
         day = trading_date(ts, self._crypto)
         for period, tracker in self._periods:
             done = tracker.update(_period_key(day, period), ts, high, low)

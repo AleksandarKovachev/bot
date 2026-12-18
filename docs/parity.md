@@ -130,9 +130,12 @@ projected high above / low below, empty when there is none) and `PX liq_swept_hi
 with only ICT PO3 on the chart:
 
 1. Open a 1m chart of a Vantage index CFD (e.g. NAS100ft) and add ICT PO3 v28.3.
-2. In its settings turn on **Parity export** and turn off **Engineered Liquidity (MTF)** (its 1D
-   swings come from history before the export, which the port cannot see). Leave every other
-   liquidity input as you use it.
+2. In its settings turn on **Parity export**, turn off **Engineered Liquidity (MTF)** (its 1D
+   swings come from history before the export, which the port cannot see) and leave every other
+   Projected Liquidity input at its default (the command runs the port with the defaults: Asia
+   18:00, London, NY AM, NY PM, Prev. Day and Week on, Month / 90m Cycles / 30m Candles off,
+   Max levels 8, Sweep States on with Keep 6). If an input was changed, use "Reset settings"
+   in the indicator's settings first.
 3. Export the chart data as above.
 4. Run `uv run python -m po3bt.liquidity_parity FILE --tf 1m`. It runs the port on the export's
    own bars with the export's dealing range (`PX dr_low` / `PX dr_range`), skips the first 1440

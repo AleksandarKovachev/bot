@@ -735,3 +735,18 @@ def test_the_parity_frame_reports_the_nearest_untapped_levels_and_swept_counts()
     assert math.isnan(at.loc[ny(1, 6, 7, 30), "liq_hi"])
     assert at.loc[ny(1, 6, 7, 30), "liq_swept_hi"] == 1
     assert at.loc[ny(1, 6, 7), "liq_lo"] == 88.5
+
+
+def test_a_30m_candle_that_absorbs_a_swing_keeps_the_swing_alive():
+    # 15m bars: a 1H swing high 97 (02:15) registers at 05:45, after its own 30m level expired
+    # at 04:00; the 06:00 candle prints 97 again and absorbs the swing at 06:30.
+    rows = quarters(hourly(utc(1, 6, 0), HIGHS[:6], LOWS[:6]))
+    rows += [(utc(1, 6, 6), 89.5, 88.5), (utc(1, 6, 6) + 900, 97.0, 88.5)]
+    rows += [(utc(1, 6, 6) + 900 * k, 89.5, 88.5) for k in range(2, 10)]
+
+    events = run(rows, tf_secs=Q, sessions=(), candles_30m=3, swing_strength=2,
+                 swing_tfs=("1H",), day=False, week=False)  # fmt: skip
+
+    high = events[(events["price"] == 97.0) & (events["side"] == "high")]
+    assert high["event"].tolist()[-2:] == ["absorbed", "added"]  # it does not expire at 08:00
+    assert 97.0 in standing_at(events, utc(1, 6, 8, 15))["price"].tolist()
