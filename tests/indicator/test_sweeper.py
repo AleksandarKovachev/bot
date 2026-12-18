@@ -6,6 +6,7 @@ import pandas as pd
 from fixtures.ny_bars import ny, put, trading_days
 from po3bt.indicator.sweeper import (
     Level,
+    SweeperCfg,
     correlate_sweeps,
     cycle_frame,
     level_state,
@@ -269,3 +270,35 @@ def test_only_the_nearest_day_level_of_a_side_stays_a_target():
             low("PW L", "day", 98.0)]  # fmt: skip
 
     assert [lv.name for lv in nearest_only(book)] == ["PD L", "LO A L"]
+
+
+def test_swings_off_leaves_no_swing_levels():
+    bars = trading_days("2026-12-02", "2026-12-03")
+    put(bars, "2026-12-03", "09:20", high=101.0)  # a 15m swing high between flat candles
+
+    on, off = sweeper_levels(bars), sweeper_levels(bars, SweeperCfg(swings=False))
+
+    assert any(lv.kind == "swing" for lv in on)
+    assert [lv for lv in on if lv.kind != "swing"] == off
+
+
+def test_given_day_levels_replace_the_trackers():
+    bars = trading_days("2026-12-01", "2026-12-02", "2026-12-03")
+    day = date.fromisoformat("2026-12-03").toordinal()
+
+    levels = sweeper_levels(bars, day_levels={day: {"PD H": 105.0, "PD L": 95.0, "PW H": math.nan}})
+
+    pd_h = one(levels, "PD H", "2026-12-03")
+    assert (pd_h.price, pd_h.price_ts) == (105.0, -1)
+    assert (pd_h.ready_ts, pd_h.expires_ts) == (ny("2026-12-02", "18:00"), ny("2026-12-03", "17:00"))
+    assert {lv.name for lv in levels if lv.kind == "day"} == {"PD H", "PD L"}
+
+
+def test_a_given_day_level_is_swept_and_purged_by_the_bars():
+    bars = trading_days("2026-12-02", "2026-12-03")
+    put(bars, "2026-12-03", "09:14", high=105.5, close=105.2)
+    day = date.fromisoformat("2026-12-03").toordinal()
+
+    pd_h = one(sweeper_levels(bars, day_levels={day: {"PD H": 105.0}}), "PD H", "2026-12-03")
+
+    assert (pd_h.swept_ts, pd_h.purged_ts) == (ny("2026-12-03", "09:14"), ny("2026-12-03", "09:15"))

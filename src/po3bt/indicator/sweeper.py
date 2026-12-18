@@ -20,7 +20,7 @@ mark a possible SMT.
 """
 
 import math
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import date, datetime, time, timedelta
 
@@ -36,6 +36,8 @@ DAY_OPEN, DAY_CLOSE = 18 * 60, 17 * 60  # the trading day: 18:00 the evening bef
 ROWS = ("PD", "PPD", "PW", "Asia", "LO A", "LO M", "London", "LO D", "AM A", "AM M", "AM D",
         "NY AM", "PM A", "PM M", "PM D", "NY PM")  # fmt: skip
 TARGET_KINDS = frozenset({"session", "cycle", "day"})
+DAY_NAMES = ("PD H", "PD L", "PPD H", "PPD L", "PW H", "PW L")
+DayLevels = Mapping[int, Mapping[str, float]]  # trading day -> DAY_NAMES -> price (missing: none)
 
 
 @dataclass(frozen=True)
@@ -43,6 +45,7 @@ class SweeperCfg:
     sessions: tuple[tuple[str, int, int], ...] = SESSIONS  # NY minutes; start > end: evening before
     candles_30m: int = 3  # the screenshots sweep the last 1-3 finished candles of the session
     swing_n: int = 1
+    swings: bool = True  # the 15m swing levels (ICT PO3's book has none)
 
     def __post_init__(self):
         if self.candles_30m < 1 or self.swing_n < 1:
@@ -105,8 +108,11 @@ def _hhmm(ts: int) -> str:
     return datetime.fromtimestamp(ts, tz=NY).strftime("%H:%M")
 
 
-def sweeper_levels(bars: pd.DataFrame, cfg: SweeperCfg = SweeperCfg()) -> list[Level]:
-    """Every level of the bars (ts, high, low, close; sorted), sorted by ready_ts."""
+def sweeper_levels(bars: pd.DataFrame, cfg: SweeperCfg = SweeperCfg(),
+                   day_levels: DayLevels | None = None) -> list[Level]:  # fmt: skip
+    """Every level of the bars (ts, high, low, close; sorted), sorted by ready_ts. day_levels
+    gives the PD / PPD / PW prices of each trading day (a TradingView export's own values) in
+    place of the ones the bars hold; a name it lacks, or a NaN, is no level."""
     b = BarIndex(bars)
     if len(b.ts) == 0:
         return []
@@ -141,21 +147,29 @@ def sweeper_levels(bars: pd.DataFrame, cfg: SweeperCfg = SweeperCfg()) -> list[L
             lo = _at(d, CYCLE_START + CYCLE_MIN * c)
             hi = _at(d, CYCLE_START + CYCLE_MIN * (c + 1))
             window(label, "cycle", lo, hi, hi, close_ts, ordinal)
-        for back, name in ((1, "PD"), (2, "PPD")):
-            if k - back >= 0:
-                lo, hi = day_span(date.fromordinal(days[k - back]))
-                window(name, "day", lo, hi, open_ts, close_ts, ordinal)
-        monday = ordinal - d.weekday()
-        prev_week = [p for p in days if monday - 7 <= p < monday]
-        if prev_week:
-            spans = [day_span(date.fromordinal(p)) for p in prev_week]
-            lo = _at(date.fromordinal(monday - 8), DAY_OPEN)  # the previous week's Sunday open
-            window("PW", "day", lo, spans[-1][1], open_ts, close_ts, ordinal, spans)
+        if day_levels is not None:
+            for name in DAY_NAMES:
+                price = day_levels.get(ordinal, {}).get(name, math.nan)
+                if not math.isnan(price):
+                    raw.append((name, "day", 1 if name.endswith("H") else -1, float(price), -1,
+                                open_ts, close_ts, ordinal))  # fmt: skip
+        else:
+            for back, name in ((1, "PD"), (2, "PPD")):
+                if k - back >= 0:
+                    lo, hi = day_span(date.fromordinal(days[k - back]))
+                    window(name, "day", lo, hi, open_ts, close_ts, ordinal)
+            monday = ordinal - d.weekday()
+            prev_week = [p for p in days if monday - 7 <= p < monday]
+            if prev_week:
+                spans = [day_span(date.fromordinal(p)) for p in prev_week]
+                lo = _at(date.fromordinal(monday - 8), DAY_OPEN)  # the previous week's Sunday open
+                window("PW", "day", lo, spans[-1][1], open_ts, close_ts, ordinal, spans)
         for t in range(open_ts, close_ts, 1800):
             end = next((hi for lo, hi in bounds if lo <= t < hi), close_ts)
             expires = min(t + 1800 * (cfg.candles_30m + 1), end)
             window(f"30m {_hhmm(t)}", "30m", t, t + 1800, t + 1800, expires, ordinal)
-        raw.extend(_swings(b, open_ts, close_ts, cfg.swing_n, ordinal, first))
+        if cfg.swings:
+            raw.extend(_swings(b, open_ts, close_ts, cfg.swing_n, ordinal, first))
     out = [Level(*r[:7], b.first_beyond(r[2], r[3], r[5], r[6]),
                  b.first_close_beyond(r[2], r[3], r[5], r[6]), r[7]) for r in raw]  # fmt: skip
     return sorted(out, key=lambda lv: lv.ready_ts)
