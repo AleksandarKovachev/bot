@@ -913,14 +913,8 @@
 //     month's high / low; when the chart's own bars do not cover that whole period (a 1m chart
 //     holds ~3.6 days on TradingView Basic), Projected Liquidity's Week / Month levels and the
 //     Liquidity Table's PW row use them, so PW now shows on 1m charts.
-//   • v28.4.1 PERF (the Profiler on v28.4: the HTF requests took ~65 % — EL 1H / 4H / 1D ~47 %,
-//     the weekly one ~18 %): a higher-timeframe value changes only when its HTF bar closes, so
-//     each request now runs only on the chart bars where its timeframe changes (and while it
-//     has no value yet); the value is held in between. On 1m: the 1H request once per 60 bars,
-//     4H per 240, D / W / M once per day / week / month. Engineered swings now register on the
-//     first bar of the next HTF bar (one chart bar later than v28.4 on history).
 // ═══════════════════════════════════════
-indicator("ICT PO3 Streamlined v28.4.1", overlay=true,
+indicator("ICT PO3 Streamlined v28.4", overlay=true,
      max_lines_count=500, max_labels_count=500, max_boxes_count=500, calc_bars_count=10000)
 // Only the CSD box reaches far back in history (time[_lb_off] — a tap can stay armed for
 //  a long time). `time` alone gets the 5000-bar buffer instead of EVERY series in the
@@ -2237,15 +2231,12 @@ f_min0(int a, int b) =>
 _open_sym = met_ref_armed ? met_ref_sym : syminfo.tickerid
 _rq_w_need = (i_show_opens and i_show_wo) or (i_show_sl and (i_pl_week or i_tb) and not met_ref_armed)
 _rq_m_need = (i_show_opens and i_show_mo) or (i_show_sl and i_pl_mon and not met_ref_armed)
-// v28.4.1: held between the period's change bars (the values are constant within a period).
-var float _rq_w_o = na, var float _rq_w_h1 = na, var float _rq_w_l1 = na
-var float _rq_m_o = na, var float _rq_m_h1 = na, var float _rq_m_l1 = na
-_rq_chW = timeframe.change("W")
-_rq_chM = timeframe.change("M")
-if _rq_w_need and (_rq_chW or na(_rq_w_o))
+float _rq_w_o = na, float _rq_w_h1 = na, float _rq_w_l1 = na
+float _rq_m_o = na, float _rq_m_h1 = na, float _rq_m_l1 = na
+if _rq_w_need
     [_wq_o, _wq_h, _wq_l] = request.security(_open_sym, "W", [open, high[1], low[1]], lookahead = barmerge.lookahead_on)
     _rq_w_o := _wq_o, _rq_w_h1 := _wq_h, _rq_w_l1 := _wq_l
-if _rq_m_need and (_rq_chM or na(_rq_m_o))
+if _rq_m_need
     [_mq_o, _mq_h, _mq_l] = request.security(_open_sym, "M", [open, high[1], low[1]], lookahead = barmerge.lookahead_on)
     _rq_m_o := _mq_o, _rq_m_h1 := _mq_h, _rq_m_l1 := _mq_l
 
@@ -2500,26 +2491,21 @@ _el_on_4h = i_show_el and i_el_use_4h and tf_secs <= 14400
 _el_on_1d = i_show_el and i_el_use_1d and tf_secs <= 86400
 // v28.3 PERF: each EL request runs only inside the `if` of its enabled TF (Pine v6 dynamic
 //  request), so a disabled or skipped TF loads no series at all (v28.2 requested the chart TF).
-// v28.4.1: the value of a closed HTF bar reaches the chart on the bar where the HTF changes:
-//  the request runs only there (and until it has a value) and the result is held.
-var float ph_1h = na, var float pl_1h = na, var int ph_1h_t = na
-var float ph_4h = na, var float pl_4h = na, var int ph_4h_t = na
-var float ph_1d = na, var float pl_1d = na, var int ph_1d_t = na
-_el_c1h = timeframe.change("60")
-_el_c4h = timeframe.change("240")
-_el_c1d = timeframe.change("D")
+float ph_1h = na, float pl_1h = na, int ph_1h_t = na
+float ph_4h = na, float pl_4h = na, int ph_4h_t = na
+float ph_1d = na, float pl_1d = na, int ph_1d_t = na
 // v28.4 PERF: each HTF context computes ~3× the chart's span (Calculated bars 10000) plus the
 //  pivot warm-up, not the symbol's whole history.
 _el_n1h = int(math.ceil(30000.0 * tf_secs / 3600))  + 2 * i_el_lb + 10
 _el_n4h = int(math.ceil(30000.0 * tf_secs / 14400)) + 2 * i_el_lb + 10
 _el_n1d = int(math.ceil(30000.0 * tf_secs / 86400)) + 2 * i_el_lb + 10
-if _el_on_1h and (_el_c1h or na(ph_1h_t))
+if _el_on_1h
     [_e1a, _e1b, _e1c] = request.security(syminfo.tickerid, "60", [ta.pivothigh(high, i_el_lb, i_el_lb)[1], ta.pivotlow(low, i_el_lb, i_el_lb)[1], time[i_el_lb + 1]], lookahead=barmerge.lookahead_off, calc_bars_count = _el_n1h)
     ph_1h := _e1a, pl_1h := _e1b, ph_1h_t := _e1c
-if _el_on_4h and (_el_c4h or na(ph_4h_t))
+if _el_on_4h
     [_e4a, _e4b, _e4c] = request.security(syminfo.tickerid, "240", [ta.pivothigh(high, i_el_lb, i_el_lb)[1], ta.pivotlow(low, i_el_lb, i_el_lb)[1], time[i_el_lb + 1]], lookahead=barmerge.lookahead_off, calc_bars_count = _el_n4h)
     ph_4h := _e4a, pl_4h := _e4b, ph_4h_t := _e4c
-if _el_on_1d and (_el_c1d or na(ph_1d_t))
+if _el_on_1d
     [_eda, _edb, _edc] = request.security(syminfo.tickerid, "D", [ta.pivothigh(high, i_el_lb, i_el_lb)[1], ta.pivotlow(low, i_el_lb, i_el_lb)[1], time[i_el_lb + 1]], lookahead=barmerge.lookahead_off, calc_bars_count = _el_n1d)
     ph_1d := _eda, pl_1d := _edb, ph_1d_t := _edc
 _new_ph1 = not na(ph_1h) and (na(ph_1h[1]) or ph_1h != ph_1h[1])
@@ -2634,10 +2620,9 @@ f_ohl_kind(float o, float h, float l, float c) =>
 // v28.4: W / M come from the requests above (Projected Liquidity's section); Y runs only shown.
 open_wk = _rq_w_o - met_spread
 open_mo = _rq_m_o - met_spread
-var float _rq_y_o = na
-if i_show_opens and i_show_yo and (timeframe.change("12M") or na(_rq_y_o))
-    _rq_y_o := request.security(_open_sym, "12M", open, lookahead = barmerge.lookahead_on)
-open_yr = _rq_y_o - met_spread
+float open_yr = na
+if i_show_opens and i_show_yo
+    open_yr := request.security(_open_sym, "12M", open, lookahead = barmerge.lookahead_on) - met_spread
 // 00:00 / 09:30 NY opens: the chart's own open, already in spot space (matches
 //  the zones). No spread offset — otherwise they'd sit basis-high off the zones.
 //  09:30 uses a MINUTE-OF-DAY crossing (first bar at/after 09:30 NY) so it fires
