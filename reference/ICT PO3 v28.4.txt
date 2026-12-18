@@ -913,8 +913,15 @@
 //     month's high / low; when the chart's own bars do not cover that whole period (a 1m chart
 //     holds ~3.6 days on TradingView Basic), Projected Liquidity's Week / Month levels and the
 //     Liquidity Table's PW row use them, so PW now shows on 1m charts.
+//   • v28.4.2 PERF (the Profiler on v28.4: the HTF requests took ~65 % — Engineered 1H / 4H / 1D
+//     ~47 %, the weekly one ~18 %): Engineered Liquidity is computed ONCE on the last bar (and
+//     each realtime tick): one request per TF returns that TF's untaken swings, kept bar by bar
+//     inside the HTF context (no ta.* call); they are merged across TFs, classified on the
+//     current PO3 bands and drawn. The previous week / month on charts too short to hold it
+//     (1m on Basic) also come from one last-bar request; the W / M open requests run only for
+//     W.O. / M.O. Engineered levels have no sweep states any more: shown while untaken.
 // ═══════════════════════════════════════
-indicator("ICT PO3 Streamlined v28.4", overlay=true,
+indicator("ICT PO3 Streamlined v28.4.2", overlay=true,
      max_lines_count=500, max_labels_count=500, max_boxes_count=500, calc_bars_count=10000)
 // Only the CSD box reaches far back in history (time[_lb_off] — a tap can stay armed for
 //  a long time). `time` alone gets the 5000-bar buffer instead of EVERY series in the
@@ -2229,16 +2236,14 @@ f_min0(int a, int b) =>
 //  Projected Liquidity's Week / Month levels and the table's PW row use them. Each runs only
 //  when something reads it.
 _open_sym = met_ref_armed ? met_ref_sym : syminfo.tickerid
-_rq_w_need = (i_show_opens and i_show_wo) or (i_show_sl and (i_pl_week or i_tb) and not met_ref_armed)
-_rq_m_need = (i_show_opens and i_show_mo) or (i_show_sl and i_pl_mon and not met_ref_armed)
-float _rq_w_o = na, float _rq_w_h1 = na, float _rq_w_l1 = na
-float _rq_m_o = na, float _rq_m_h1 = na, float _rq_m_l1 = na
-if _rq_w_need
-    [_wq_o, _wq_h, _wq_l] = request.security(_open_sym, "W", [open, high[1], low[1]], lookahead = barmerge.lookahead_on)
-    _rq_w_o := _wq_o, _rq_w_h1 := _wq_h, _rq_w_l1 := _wq_l
-if _rq_m_need
-    [_mq_o, _mq_h, _mq_l] = request.security(_open_sym, "M", [open, high[1], low[1]], lookahead = barmerge.lookahead_on)
-    _rq_m_o := _mq_o, _rq_m_h1 := _mq_h, _rq_m_l1 := _mq_l
+// v28.4.2: only W.O. / M.O. read them (the previous week / month on short charts moved to a
+//  last-bar request, see "PW / PM on short charts").
+float _rq_w_o = na
+float _rq_m_o = na
+if i_show_opens and i_show_wo
+    _rq_w_o := request.security(_open_sym, "W", open, lookahead = barmerge.lookahead_on)
+if i_show_opens and i_show_mo
+    _rq_m_o := request.security(_open_sym, "M", open, lookahead = barmerge.lookahead_on)
 
 // v28.3: the New York trading day rolls at 17:00 NY: minutes since 17:00 went backwards, or
 //  ≥ 23 h passed (weekend / holiday gaps). Yesterday's swept levels leave first.
@@ -2277,8 +2282,6 @@ if i_tb and i_show_sl
         _wd = dayofweek(time + 25200000, "America/New_York")
         if _wd < tb_wd
             pw_h := tw_h, pw_l := tw_l, pw_ok := tw_full
-            if not tw_full and not met_ref_armed and not na(_rq_w_h1)
-                pw_h := _rq_w_h1, pw_l := _rq_w_l1, pw_ok := true
             tw_h := na, tw_l := na, tw_full := true
         tb_wd := _wd
         td_h := na, td_l := na, td_full := true
@@ -2457,15 +2460,6 @@ f_pl_period(int k, bool chg, bool on, string nm, color c, int w) =>
             _dt = f_mmdd(array.get(pp_t0, k))
             f_pl_add(true,  _h, array.get(pp_ht, k), _dt + " " + nm + " High " + str.tostring(_h, format.mintick), nm, c, w, _pl_cap, 0)
             f_pl_add(false, _l, array.get(pp_lt, k), _dt + " " + nm + " Low "  + str.tostring(_l, format.mintick), nm, c, w, _pl_cap, 0)
-        else if on and k > 0 and bar_index > 0 and not met_ref_armed and not na(k == 1 ? _rq_w_h1 : _rq_m_h1)
-            // v28.4: the chart did not hold the whole period: the requested high / low, drawn
-            //  from the bar where the closed period's data starts on the chart.
-            _rh = k == 1 ? _rq_w_h1 : _rq_m_h1
-            _rl = k == 1 ? _rq_w_l1 : _rq_m_l1
-            _t0 = array.get(pp_t0, k) > 0 ? array.get(pp_t0, k) : time
-            _dt = f_mmdd(_t0)
-            f_pl_add(true,  _rh, _t0, _dt + " " + nm + " High " + str.tostring(_rh, format.mintick), nm, c, w, _pl_cap, 0)
-            f_pl_add(false, _rl, _t0, _dt + " " + nm + " Low "  + str.tostring(_rl, format.mintick), nm, c, w, _pl_cap, 0)
         array.set(pp_o, k, open), array.set(pp_h, k, high), array.set(pp_l, k, low), array.set(pp_ht, k, time), array.set(pp_lt, k, time)
         array.set(pp_t0, k, time), array.set(pp_full, k, bar_index > 0)
     else
@@ -2489,46 +2483,23 @@ f_pl_period(2, _pl_chM, _pl_m_ok, "M", i_pl_m_col, 2)
 _el_on_1h = i_show_el and i_el_use_1h and tf_secs <= 3600
 _el_on_4h = i_show_el and i_el_use_4h and tf_secs <= 14400
 _el_on_1d = i_show_el and i_el_use_1d and tf_secs <= 86400
-// v28.3 PERF: each EL request runs only inside the `if` of its enabled TF (Pine v6 dynamic
-//  request), so a disabled or skipped TF loads no series at all (v28.2 requested the chart TF).
-float ph_1h = na, float pl_1h = na, int ph_1h_t = na
-float ph_4h = na, float pl_4h = na, int ph_4h_t = na
-float ph_1d = na, float pl_1d = na, int ph_1d_t = na
-// v28.4 PERF: each HTF context computes ~3× the chart's span (Calculated bars 10000) plus the
-//  pivot warm-up, not the symbol's whole history.
+// v28.4.2 PERF: Engineered Liquidity is built on the last bar (see "Engineered Liquidity, last
+//  bar" below). Each HTF context computes ~3× the chart's span plus the swing window.
 _el_n1h = int(math.ceil(30000.0 * tf_secs / 3600))  + 2 * i_el_lb + 10
 _el_n4h = int(math.ceil(30000.0 * tf_secs / 14400)) + 2 * i_el_lb + 10
 _el_n1d = int(math.ceil(30000.0 * tf_secs / 86400)) + 2 * i_el_lb + 10
-if _el_on_1h
-    [_e1a, _e1b, _e1c] = request.security(syminfo.tickerid, "60", [ta.pivothigh(high, i_el_lb, i_el_lb)[1], ta.pivotlow(low, i_el_lb, i_el_lb)[1], time[i_el_lb + 1]], lookahead=barmerge.lookahead_off, calc_bars_count = _el_n1h)
-    ph_1h := _e1a, pl_1h := _e1b, ph_1h_t := _e1c
-if _el_on_4h
-    [_e4a, _e4b, _e4c] = request.security(syminfo.tickerid, "240", [ta.pivothigh(high, i_el_lb, i_el_lb)[1], ta.pivotlow(low, i_el_lb, i_el_lb)[1], time[i_el_lb + 1]], lookahead=barmerge.lookahead_off, calc_bars_count = _el_n4h)
-    ph_4h := _e4a, pl_4h := _e4b, ph_4h_t := _e4c
-if _el_on_1d
-    [_eda, _edb, _edc] = request.security(syminfo.tickerid, "D", [ta.pivothigh(high, i_el_lb, i_el_lb)[1], ta.pivotlow(low, i_el_lb, i_el_lb)[1], time[i_el_lb + 1]], lookahead=barmerge.lookahead_off, calc_bars_count = _el_n1d)
-    ph_1d := _eda, pl_1d := _edb, ph_1d_t := _edc
-_new_ph1 = not na(ph_1h) and (na(ph_1h[1]) or ph_1h != ph_1h[1])
-_new_pl1 = not na(pl_1h) and (na(pl_1h[1]) or pl_1h != pl_1h[1])
-_new_ph4 = not na(ph_4h) and (na(ph_4h[1]) or ph_4h != ph_4h[1])
-_new_pl4 = not na(pl_4h) and (na(pl_4h[1]) or pl_4h != pl_4h[1])
-_new_phd = not na(ph_1d) and (na(ph_1d[1]) or ph_1d != ph_1d[1])
-_new_pld = not na(pl_1d) and (na(pl_1d[1]) or pl_1d != pl_1d[1])
 _el_cap = i_max_el * 3
-if i_show_el
-    // Lowest TF first, so a higher TF confirming the same swing later upgrades that line.
-    if _el_on_1h and _new_ph1
-        f_el_reg(true,  ph_1h, ph_1h_t, 1, "1H", i_el_1h_col, _el_cap)
-    if _el_on_1h and _new_pl1
-        f_el_reg(false, pl_1h, ph_1h_t, 1, "1H", i_el_1h_col, _el_cap)
-    if _el_on_4h and _new_ph4
-        f_el_reg(true,  ph_4h, ph_4h_t, 2, "4H", i_el_4h_col, _el_cap)
-    if _el_on_4h and _new_pl4
-        f_el_reg(false, pl_4h, ph_4h_t, 2, "4H", i_el_4h_col, _el_cap)
-    if _el_on_1d and _new_phd
-        f_el_reg(true,  ph_1d, ph_1d_t, 3, "1D", i_el_1d_col, _el_cap)
-    if _el_on_1d and _new_pld
-        f_el_reg(false, pl_1d, ph_1d_t, 3, "1D", i_el_1d_col, _el_cap)
+// The high / low of each forming HTF bar so far (the last-bar request sees closed HTF bars only).
+_el_c1h = timeframe.change("60")
+_el_c4h = timeframe.change("240")
+_el_c1d = timeframe.change("D")
+var float el_rh1 = na, var float el_rl1 = na, var float el_rh4 = na, var float el_rl4 = na, var float el_rhd = na, var float el_rld = na
+if _el_on_1h
+    el_rh1 := _el_c1h or na(el_rh1) ? high : math.max(el_rh1, high), el_rl1 := _el_c1h or na(el_rl1) ? low : math.min(el_rl1, low)
+if _el_on_4h
+    el_rh4 := _el_c4h or na(el_rh4) ? high : math.max(el_rh4, high), el_rl4 := _el_c4h or na(el_rl4) ? low : math.min(el_rl4, low)
+if _el_on_1d
+    el_rhd := _el_c1d or na(el_rhd) ? high : math.max(el_rhd, high), el_rld := _el_c1d or na(el_rld) ? low : math.min(el_rld, low)
 
 // v28.3: 30m levels past their lifetime leave before the sweep (only when one is due).
 if _c30_due > 0 and time >= _c30_due
@@ -2543,11 +2514,9 @@ if _c30_due > 0 and time >= _c30_due
 _lq_n0h = array.size(plh_px) + array.size(elh_px), _lq_n0l = array.size(pll_px) + array.size(ell_px)
 f_pl_maint(plh_px, plh_ln, plh_lb, plh_tx, plh_ex, plh_cl, psh_px, psh_ln, psh_lb, psh_ex, true)
 f_pl_maint(pll_px, pll_ln, pll_lb, pll_tx, pll_ex, pll_cl, psl_px, psl_ln, psl_lb, psl_ex, false)
-f_el_maint(elh_px, elh_ln, elh_lb, elh_tg, elh_rk, esh_px, esh_ln, esh_lb, esh_ex, true)
-f_el_maint(ell_px, ell_ln, ell_lb, ell_tg, ell_rk, esl_px, esl_ln, esl_lb, esl_ex, false)
-// A projected / engineered level was taken (swept) on this bar (alerts).
-liq_taken_hi = array.size(plh_px) + array.size(elh_px) < _lq_n0h
-liq_taken_lo = array.size(pll_px) + array.size(ell_px) < _lq_n0l
+// A projected level was taken (swept) on this bar (alerts; Engineered: see below).
+_pl_taken_hi = array.size(plh_px) + array.size(elh_px) < _lq_n0h
+_pl_taken_lo = array.size(pll_px) + array.size(ell_px) < _lq_n0l
 // v28.3 Purged: a 15m close beyond a swept level (on charts of 15m and above, every close).
 _sw_purge_bar = i_sw_states and barstate.isconfirmed and (timeframe.in_seconds() >= 900 or time_close % 900000 == 0)
 int _pg_hi = 0
@@ -2559,6 +2528,198 @@ liq_purged_hi = _pg_hi > 0
 liq_purged_lo = _pg_lo > 0
 if barstate.islast
     f_sw_extend(psh_ln, psh_lb), f_sw_extend(psl_ln, psl_lb), f_sw_extend(esh_ln, esh_lb), f_sw_extend(esl_ln, esl_lb)
+
+// ── Engineered Liquidity, last bar (v28.4.2) ───────────────────────────
+//  f_el_hist runs INSIDE each HTF context, bar by bar: a swing high = the bar lb back is
+//  strictly above the lb bars on each side (ta.pivothigh(lb, lb)); it is kept until a later
+//  HTF bar trades above it (low: mirrored); the newest `keep` per side. On the chart's last
+//  bar the untaken swings of every TF are merged (one price = one line "1H·4H EL" in the
+//  highest TF's color; a swing at a projected level tags that label instead), the ones the
+//  forming HTF bar already took are dropped, the PO3 classifier hides respected ones, and the
+//  newest _el_cap per side are drawn. The alerts compare with the swings standing at the last
+//  bar close.
+f_el_hist(int lb, int keep) =>
+    var float[] _hp = array.new_float(0)
+    var int[]   _ht = array.new_int(0)
+    var float[] _lp = array.new_float(0)
+    var int[]   _lt = array.new_int(0)
+    _nh = array.size(_hp)
+    if _nh > 0
+        for i = _nh - 1 to 0
+            int _s = i
+            if high > array.get(_hp, i)
+                array.remove(_hp, i), array.remove(_ht, i)
+                _s := i
+            _s
+    _nl = array.size(_lp)
+    if _nl > 0
+        for i = _nl - 1 to 0
+            int _s = i
+            if low < array.get(_lp, i)
+                array.remove(_lp, i), array.remove(_lt, i)
+                _s := i
+            _s
+    if bar_index >= 2 * lb
+        _ch = high[lb]
+        _cl = low[lb]
+        bool _ph = true
+        bool _pl = true
+        for k = 0 to 2 * lb
+            int _s = k
+            if k != lb
+                if high[k] >= _ch
+                    _ph := false
+                if low[k] <= _cl
+                    _pl := false
+            _s
+        if _ph
+            array.unshift(_hp, _ch), array.unshift(_ht, time[lb])
+            if array.size(_hp) > keep
+                array.pop(_hp), array.pop(_ht)
+        if _pl
+            array.unshift(_lp, _cl), array.unshift(_lt, time[lb])
+            if array.size(_lp) > keep
+                array.pop(_lp), array.pop(_lt)
+    [array.copy(_hp), array.copy(_ht), array.copy(_lp), array.copy(_lt)]
+// Merge one TF's swings of one side into the combined lists (price, tags, rank, time).
+f_el_merge(float[] cp, string[] ctg, int[] crk, int[] ct, float[] sp, int[] st, string tf, int rk, float run, bool hi) =>
+    _n = array.size(sp)
+    if _n > 0
+        for i = 0 to _n - 1
+            int _s = i
+            _p = array.get(sp, i)
+            if not (hi ? run > _p : run < _p) and f_lq_class(_p, hi) > 0
+                _j = f_lq_find(cp, _p)
+                if _j >= 0
+                    _t = array.get(ctg, _j)
+                    if not str.contains(_t, tf)
+                        array.set(ctg, _j, _t + "·" + tf)
+                    if rk > array.get(crk, _j)
+                        array.set(crk, _j, rk)
+                else
+                    array.push(cp, _p), array.push(ctg, tf), array.push(crk, rk), array.push(ct, array.get(st, i))
+                _s := i
+            _s
+    _n
+// Draw one side: tag a projected level at the same price, else a line + label; newest first.
+f_el_show(float[] cp, string[] ctg, int[] crk, int[] ct, bool hi) =>
+    while array.size(cp) > _el_cap
+        int _old = 0
+        for j = 1 to array.size(ct) - 1
+            int _s = j
+            if array.get(ct, j) < array.get(ct, _old)
+                _old := j
+                _s := j
+            _s
+        array.remove(cp, _old), array.remove(ctg, _old), array.remove(crk, _old), array.remove(ct, _old)
+    _n = array.size(cp)
+    if _n > 0
+        for i = 0 to _n - 1
+            int _s = i
+            _p = array.get(cp, i)
+            _tg = array.get(ctg, i)
+            _rk = array.get(crk, i)
+            _pj = f_lq_find(hi ? plh_px : pll_px, _p)
+            if _pj >= 0
+                _plb = array.get(hi ? plh_lb : pll_lb, _pj)
+                if not na(_plb) and label.get_text(_plb) != ""
+                    label.set_text(_plb, label.get_text(_plb) + " · " + _tg)
+            else
+                _k = f_lq_class(_p, hi)
+                _col = _rk == 3 ? i_el_1d_col : _rk == 2 ? i_el_4h_col : i_el_1h_col
+                array.push(el_dln, line.new(array.get(ct, i), _p, _lq_x2, _p, xloc=xloc.bar_time, color=color.new(_col, _k == 2 ? 0 : 25), style=_k == 2 ? line.style_solid : line.style_dashed, width=1))
+                if i_el_labels
+                    array.push(el_dlb, label.new(_lq_x2, _p, f_el_text(_tg, _p), xloc=xloc.bar_time, style=label.style_label_left, color=_lq_bg, textcolor=_col, size=size.tiny))
+            _s
+    _n
+var line[]  el_dln = array.new_line(0)
+var label[] el_dlb = array.new_label(0)
+var float[] el_live_hi = array.new_float(0)
+var float[] el_live_lo = array.new_float(0)
+bool el_taken_hi = false
+bool el_taken_lo = false
+if barstate.islast
+    for k = 0 to (array.size(el_dln) > 0 ? array.size(el_dln) - 1 : na)
+        line.delete(array.get(el_dln, k))
+    array.clear(el_dln)
+    for k = 0 to (array.size(el_dlb) > 0 ? array.size(el_dlb) - 1 : na)
+        label.delete(array.get(el_dlb, k))
+    array.clear(el_dlb)
+    float[]  _chp = array.new_float(0)
+    string[] _chg = array.new_string(0)
+    int[]    _chr = array.new_int(0)
+    int[]    _cht = array.new_int(0)
+    float[]  _clp = array.new_float(0)
+    string[] _clg = array.new_string(0)
+    int[]    _clr = array.new_int(0)
+    int[]    _clt = array.new_int(0)
+    if _el_on_1h
+        [_a1, _b1, _c1, _d1] = request.security(syminfo.tickerid, "60", f_el_hist(i_el_lb, _el_cap), lookahead=barmerge.lookahead_off, calc_bars_count = _el_n1h)
+        f_el_merge(_chp, _chg, _chr, _cht, _a1, _b1, "1H", 1, el_rh1, true)
+        f_el_merge(_clp, _clg, _clr, _clt, _c1, _d1, "1H", 1, el_rl1, false)
+    if _el_on_4h
+        [_a4, _b4, _c4, _d4] = request.security(syminfo.tickerid, "240", f_el_hist(i_el_lb, _el_cap), lookahead=barmerge.lookahead_off, calc_bars_count = _el_n4h)
+        f_el_merge(_chp, _chg, _chr, _cht, _a4, _b4, "4H", 2, el_rh4, true)
+        f_el_merge(_clp, _clg, _clr, _clt, _c4, _d4, "4H", 2, el_rl4, false)
+    if _el_on_1d
+        [_ad, _bd, _cd, _dd] = request.security(syminfo.tickerid, "D", f_el_hist(i_el_lb, _el_cap), lookahead=barmerge.lookahead_off, calc_bars_count = _el_n1d)
+        f_el_merge(_chp, _chg, _chr, _cht, _ad, _bd, "1D", 3, el_rhd, true)
+        f_el_merge(_clp, _clg, _clr, _clt, _cd, _dd, "1D", 3, el_rld, false)
+    f_el_show(_chp, _chg, _chr, _cht, true)
+    f_el_show(_clp, _clg, _clr, _clt, false)
+    for k = 0 to (array.size(el_live_hi) > 0 ? array.size(el_live_hi) - 1 : na)
+        if high > array.get(el_live_hi, k)
+            el_taken_hi := true
+    for k = 0 to (array.size(el_live_lo) > 0 ? array.size(el_live_lo) - 1 : na)
+        if low < array.get(el_live_lo, k)
+            el_taken_lo := true
+    if barstate.isconfirmed
+        el_live_hi := array.copy(_chp)
+        el_live_lo := array.copy(_clp)
+liq_taken_hi = _pl_taken_hi or el_taken_hi
+liq_taken_lo = _pl_taken_lo or el_taken_lo
+
+// ── PW / PM on short charts, last bar (v28.4.2) ────────────────────────
+//  When the chart's own bars do not hold the previous week / month (1m on Basic), one
+//  last-bar request returns its high / low and the current period's extremes so far: each
+//  level is drawn while untaken this period (the PO3 classifier hides respected ones) and the
+//  Liquidity Table's PW row uses it.
+var line[]  pw_dln = array.new_line(0)
+var label[] pw_dlb = array.new_label(0)
+f_pw_draw(float p, bool hi, int t0, string txt, color c, int w) =>
+    _k = na(p) ? 0 : f_lq_class(p, hi)
+    if _k > 0 and f_lq_find(hi ? plh_px : pll_px, p) < 0
+        array.push(pw_dln, line.new(t0, p, _lq_x2, p, xloc=xloc.bar_time, color=color.new(c, _k == 2 ? 0 : 25), style=_k == 2 ? line.style_solid : line.style_dashed, width=w))
+        if i_sl_labels
+            array.push(pw_dlb, label.new(_lq_x2, p, txt, xloc=xloc.bar_time, style=label.style_label_left, color=_lq_bg, textcolor=c, size=size.tiny))
+    _k
+if barstate.islast
+    for k = 0 to (array.size(pw_dln) > 0 ? array.size(pw_dln) - 1 : na)
+        line.delete(array.get(pw_dln, k))
+    array.clear(pw_dln)
+    for k = 0 to (array.size(pw_dlb) > 0 ? array.size(pw_dlb) - 1 : na)
+        label.delete(array.get(pw_dlb, k))
+    array.clear(pw_dlb)
+    if i_show_sl and not met_ref_armed and (_pl_w_ok or i_tb) and not array.get(pc_ok, 1)
+        [_pwh, _pwl, _cwh, _cwl, _pwt] = request.security(syminfo.tickerid, "W", [high[1], low[1], high, low, time[1]], lookahead = barmerge.lookahead_on)
+        if not na(_pwh)
+            if _pl_w_ok and _cwh <= _pwh
+                f_pw_draw(_pwh, true, _pwt, f_mmdd(_pwt) + " W High " + str.tostring(_pwh, format.mintick), i_pl_w_col, 2)
+            if _pl_w_ok and _cwl >= _pwl
+                f_pw_draw(_pwl, false, _pwt, f_mmdd(_pwt) + " W Low " + str.tostring(_pwl, format.mintick), i_pl_w_col, 2)
+            if i_tb and not pw_ok
+                f_tb_set(2, _pwh, _pwl)
+                if td_h > _pwh
+                    array.set(tb_ht, 2, -1)
+                if td_l < _pwl
+                    array.set(tb_lt, 2, -1)
+    if i_show_sl and not met_ref_armed and _pl_m_ok and not array.get(pc_ok, 2)
+        [_pmh, _pml, _cmh, _cml, _pmt] = request.security(syminfo.tickerid, "M", [high[1], low[1], high, low, time[1]], lookahead = barmerge.lookahead_on)
+        if not na(_pmh)
+            if _cmh <= _pmh
+                f_pw_draw(_pmh, true, _pmt, f_mmdd(_pmt) + " M High " + str.tostring(_pmh, format.mintick), i_pl_m_col, 2)
+            if _cml >= _pml
+                f_pw_draw(_pml, false, _pmt, f_mmdd(_pmt) + " M Low " + str.tostring(_pml, format.mintick), i_pl_m_col, 2)
 
 // Liquidity Table: taken times (every bar while on), cells (last bar only).
 if i_tb and i_show_sl
@@ -2573,7 +2734,7 @@ if i_tb and i_show_sl
         _s
 var table _tb = table.new(i_tb_pos == "Top Right" ? position.top_right : i_tb_pos == "Bottom Left" ? position.bottom_left : i_tb_pos == "Top Left" ? position.top_left : position.bottom_right, 3, 17, border_width=1, border_color=color.new(color.gray, 70))
 f_tb_cell(float p, int t) =>
-    na(p) ? "" : str.tostring(p, format.mintick) + (t > 0 ? " ✓" + str.format_time(t, "HH:mm", "America/New_York") : "")
+    na(p) ? "" : str.tostring(p, format.mintick) + (t > 0 ? " ✓" + str.format_time(t, "HH:mm", "America/New_York") : t < 0 ? " ✓" : "")
 if i_tb and i_show_sl and barstate.islast
     _bg = color.new(color.black, 20)
     _done = color.new(color.teal, 55)
@@ -2587,8 +2748,8 @@ if i_tb and i_show_sl and barstate.islast
         if array.get(tb_ok, r) and (i_pl_cyc or not _cyc)
             _ht = array.get(tb_ht, r), _lt = array.get(tb_lt, r)
             table.cell(_tb, 0, _row, array.get(tb_name, r), text_color=color.white, text_size=size.tiny, bgcolor=_bg)
-            table.cell(_tb, 1, _row, f_tb_cell(array.get(tb_h, r), _ht), text_color=color.white, text_size=size.tiny, bgcolor=_ht > 0 ? _done : _bg)
-            table.cell(_tb, 2, _row, f_tb_cell(array.get(tb_l, r), _lt), text_color=color.white, text_size=size.tiny, bgcolor=_lt > 0 ? _done : _bg)
+            table.cell(_tb, 1, _row, f_tb_cell(array.get(tb_h, r), _ht), text_color=color.white, text_size=size.tiny, bgcolor=_ht != 0 ? _done : _bg)
+            table.cell(_tb, 2, _row, f_tb_cell(array.get(tb_l, r), _lt), text_color=color.white, text_size=size.tiny, bgcolor=_lt != 0 ? _done : _bg)
             _row += 1
             _s := r
         _s

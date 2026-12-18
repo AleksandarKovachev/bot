@@ -10,7 +10,7 @@ file and the old one stays until no module cites it.
 | `ICT PO3 v28.1.txt` | ICT PO3 Streamlined v28.1 (SMT split out), "Parity export" | `indicator/csd.py`, `fvg.py`, `liquidity.py`, `opens.py` (their line numbers) |
 | `ICT PO3 v28.2.txt` | ICT PO3 Streamlined v28.2: the opens anchored on the exchange's periods, a cheaper NY clock | `parity.py` (PO3 columns) |
 | `ICT PO3 v28.3.txt` | ICT PO3 Streamlined v28.3: the Liquidity Sweeper in Projected Liquidity (sweep states, NY AM / PM, 90m cycles, 30m candles, Nearest Only, PX liq_*) | `indicator/liquidity.py` (v28.3 rules), `liquidity_parity.py` |
-| `ICT PO3 v28.4.txt` | ICT PO3 Streamlined v28.4: optimization pass (FVG / iFVG drawn on the last bar, SMR scan on change, gated requests) + PW / PM from the open requests on short charts | the one to compile |
+| `ICT PO3 v28.4.txt` | ICT PO3 Streamlined v28.4.2: optimization pass (Engineered Liquidity and short-chart PW / PM on the last bar), (FVG / iFVG drawn on the last bar, SMR scan on change, gated requests) + PW / PM from the open requests on short charts | the one to compile |
 | `ICT SMT Cycles v30.0.txt` | ICT SMT Cycles v30.0: the v29.6 rules, the reverse-SMT fix, "Parity export", the trading-day clock (v29.8), the almost-SMTs, one label per line (v29.9) and crude oil in Auto | `indicator/smt.py`, `cycles.py`, `htf_levels.py` (rules by version); `parity.py` (SMT columns) |
 | `TMU.txt` | Time Cycles (TMU) — AMD, copied 2026-12-09 (it has no version number) | `indicator/tmu.py`, `indicator/opens.py` (its Opening Lines) |
 
