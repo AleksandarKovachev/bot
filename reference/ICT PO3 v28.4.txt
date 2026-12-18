@@ -922,8 +922,12 @@
 //     W.O. / M.O. Engineered levels have no sweep states any more: shown while untaken.
 //     (v28.4.3: compile fixes — the EL drawing arrays declared before their functions; the HTF
 //     helper returns its arrays like ICT SMT Cycles' f_ptrack, without array.copy.)
+//     (v28.4.4: each Engineered HTF context computes the chart's span — 10000 bars converted to
+//     that TF — capped at 2000 HTF bars (on 1H+ charts the old 3× span was 30000 1H bars and
+//     timed out); its taken check runs only when price passes the nearest swing, and the
+//     swing test stops at the first bar that denies it.)
 // ═══════════════════════════════════════
-indicator("ICT PO3 Streamlined v28.4.3", overlay=true,
+indicator("ICT PO3 Streamlined v28.4.4", overlay=true,
      max_lines_count=500, max_labels_count=500, max_boxes_count=500, calc_bars_count=10000)
 // Only the CSD box reaches far back in history (time[_lb_off] — a tap can stay armed for
 //  a long time). `time` alone gets the 5000-bar buffer instead of EVERY series in the
@@ -2487,9 +2491,9 @@ _el_on_4h = i_show_el and i_el_use_4h and tf_secs <= 14400
 _el_on_1d = i_show_el and i_el_use_1d and tf_secs <= 86400
 // v28.4.2 PERF: Engineered Liquidity is built on the last bar (see "Engineered Liquidity, last
 //  bar" below). Each HTF context computes ~3× the chart's span plus the swing window.
-_el_n1h = int(math.ceil(30000.0 * tf_secs / 3600))  + 2 * i_el_lb + 10
-_el_n4h = int(math.ceil(30000.0 * tf_secs / 14400)) + 2 * i_el_lb + 10
-_el_n1d = int(math.ceil(30000.0 * tf_secs / 86400)) + 2 * i_el_lb + 10
+_el_n1h = math.min(2000, int(math.ceil(10000.0 * tf_secs / 3600)))  + 2 * i_el_lb + 10
+_el_n4h = math.min(2000, int(math.ceil(10000.0 * tf_secs / 14400))) + 2 * i_el_lb + 10
+_el_n1d = math.min(2000, int(math.ceil(10000.0 * tf_secs / 86400))) + 2 * i_el_lb + 10
 _el_cap = i_max_el * 3
 // The high / low of each forming HTF bar so far (the last-bar request sees closed HTF bars only).
 _el_c1h = timeframe.change("60")
@@ -2548,7 +2552,7 @@ f_el_hist(int lb, int keep) =>
     var float[] _lp = array.new_float(0)
     var int[]   _lt = array.new_int(0)
     _nh = array.size(_hp)
-    if _nh > 0
+    if _nh > 0 and high > array.min(_hp)
         for i = _nh - 1 to 0
             int _s = i
             if high > array.get(_hp, i)
@@ -2556,7 +2560,7 @@ f_el_hist(int lb, int keep) =>
                 _s := i
             _s
     _nl = array.size(_lp)
-    if _nl > 0
+    if _nl > 0 and low < array.max(_lp)
         for i = _nl - 1 to 0
             int _s = i
             if low < array.get(_lp, i)
@@ -2575,6 +2579,8 @@ f_el_hist(int lb, int keep) =>
                     _ph := false
                 if low[k] <= _cl
                     _pl := false
+                if not _ph and not _pl
+                    break
             _s
         if _ph
             array.unshift(_hp, _ch), array.unshift(_ht, time[lb])
