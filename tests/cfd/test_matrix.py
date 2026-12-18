@@ -3,7 +3,7 @@ from datetime import datetime, timedelta
 import pandas as pd
 import pytest
 
-from fixtures.ny_bars import ny, put, trading_days
+from fixtures.ny_bars import ny, put, to_bars, trading_days
 from po3bt.cfd.matrix import MatrixCfg, build_matrix_inputs, find_matrix_setups, select
 
 DAY = "2026-12-03"
@@ -318,3 +318,18 @@ def test_equal_target_prices_merge_their_names():
     row = purges(bars).iloc[0]
 
     assert (row.t1, row.t1_name) == (99.0, "Asia L · LO A L")
+
+
+def test_on_5m_bars_the_purge_day_decides_at_the_5m_close():
+    bars = to_bars(purge_day(), 300)  # the 04:10 bar: h 101.8, l 99.3, c 99.4 under the swing low 99.6
+
+    setups = find_matrix_setups(build_matrix_inputs(bars, tf_s=300))
+
+    row = setups[setups["setup"] == "purge"].iloc[0]
+    assert (row.sweep_ts, row.decision_ts, row.label) == (ny(DAY, "04:10"), ny(DAY, "04:15"), "LO M")
+    assert row.gap_ts == -1 or row.gap_ts % 300 == 0
+
+
+def test_build_matrix_inputs_refuses_an_hour():
+    with pytest.raises(ValueError, match="divides 30 minutes"):
+        build_matrix_inputs(trading_days(DAY), tf_s=3600)

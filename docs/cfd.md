@@ -99,6 +99,13 @@ session / cycle / day levels, the reclaim gap's limit entry, an ATR stop and the
 30m phase, macro, order flow, SMT). `tests/replay` checks both against the values the
 screenshots show on our bars (`data/vantage` is tracked, so the replays run offline).
 
+The Sweeper and the engine also run on bars of any length that divides 30 minutes (30s to 30m:
+`build_matrix_inputs(chart, tf_s=300)`): the cycles start at 02:30 and the 30m candles on the
+half hour, so only those bars start and end on their edges. Every "1m close", the swing, the
+ATR(14) and the gap's two bars are then the chart's own bars; 1m is the validated length. A 15m
+candle closes with the bar that reaches its end, so a candle whose last minute is missing has no
+close and no purge.
+
 `python -m po3bt.cfd.matrix_report` backtests every variant of `matrix_grid()` (setup x
 confirmation x SMT x A / M phase x order flow x gap or market entry x T1 / T2 plan or 2R) the
 same way as the pattern report. Its last 4 weeks hold the replay days, so its numbers are

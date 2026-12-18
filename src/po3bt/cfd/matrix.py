@@ -1,4 +1,5 @@
-"""The setups of the "Po43 · The Matrix Unlocked" indicator, on 1m bars, as testable rules (v2).
+"""The setups of the "Po43 · The Matrix Unlocked" indicator as testable rules (v2), on 1m bars
+(validated) or any bars that divide 30 minutes (every "1m close" is then a chart bar's close).
 
 From the user's screenshots (data/screenshots/matrix-unlocked/CATALOGUE.md), replayed on our
 Vantage bars in tests/replay; the liquidity comes from po3bt.indicator.sweeper:
@@ -24,7 +25,7 @@ L"). The entry is a limit at the newest gap of the trade's side formed from the
 sweep to the decision plus gap_bars (its near edge, or its middle). Tags: the 90m cycle, the 30m
 third of the cycle holding the extreme ("High in A"), the macro window (xx:45-xx:15), the 90m
 order flow, the SMT at the sweep and the Sweeper's correlated-market mark.
-Decisions are made at a 1m close (decision_ts = that bar's close, the label time).
+Decisions are made at a bar close (decision_ts = that bar's close, the label time).
 """
 
 import math
@@ -42,7 +43,10 @@ from po3bt.indicator.sweeper import (
     ROWS,
     TARGET_KINDS,
     BarIndex,
+    DayLevels,
     Level,
+    SweeperCfg,
+    check_bar_length,
     correlate_sweeps,
     cycle_frame,
     nearest_only,
@@ -54,7 +58,6 @@ from po3bt.indicator.sweeper import (
 from po3bt.signals.smt_signal import SmtCfg, smt_signal_series
 from po3bt.timeutil import NY
 
-TF_S = 60
 SMT_GROUPS = {
     "any": frozenset({"3M", "10M", "30M", "90M", "AM/PM", "SESS", "D"}),
     "30m+": frozenset({"30M", "90M", "AM/PM", "SESS", "D"}),
@@ -94,7 +97,8 @@ class MatrixCfg:
 
 @dataclass(frozen=True)
 class MatrixInputs:
-    bars: pd.DataFrame  # 1m: ts, close_ts, open, high, low, close
+    bars: pd.DataFrame  # ts, close_ts, open, high, low, close (bars of tf_s seconds)
+    tf_s: int
     levels: list[Level]
     cycles: pd.DataFrame  # cycle_frame(bars)
     flow: np.ndarray
@@ -111,19 +115,35 @@ def _with_volume(frame: pd.DataFrame) -> pd.DataFrame:
     return frame if "volume" in frame else frame.assign(volume=0.0)
 
 
+def _bars(frame: pd.DataFrame, tf_s: int) -> pd.DataFrame:
+    """1m candles are aggregated and given a close_ts; bars of another length are used as they
+    are (sorted, one per ts)."""
+    frame = _with_volume(frame)
+    if tf_s == 60:
+        return resample(frame, "1m")
+    frame = frame.sort_values("ts").drop_duplicates("ts").reset_index(drop=True)
+    return frame.assign(close_ts=frame["ts"] + tf_s)
+
+
 def build_matrix_inputs(
-    chart_1m: pd.DataFrame,
-    corr_1m: Sequence[pd.DataFrame] = (),
+    chart: pd.DataFrame,
+    corr: Sequence[pd.DataFrame] = (),
     inverted: Sequence[bool] = (),
     kind: str = "index",
+    tf_s: int = 60,
+    sweeper_cfg: SweeperCfg = SweeperCfg(),
+    day_levels: DayLevels | None = None,
 ) -> MatrixInputs:
+    """The inputs of the engine on the chart's bars (tf_s seconds each; the correlates in the
+    same length). day_levels replaces the PD / PPD / PW the bars hold (Sweeper docs)."""
+    check_bar_length(tf_s)
     crypto = kind == "crypto"
-    bars = resample(_with_volume(chart_1m), "1m").reset_index(drop=True)  # adds close_ts
-    corr = [resample(_with_volume(frame), "1m") for frame in corr_1m]
+    bars = _bars(chart, tf_s).reset_index(drop=True)
+    corr = [_bars(frame, tf_s) for frame in corr]
     ts = bars["ts"].to_numpy(dtype=np.int64)
     high, low = bars["high"].to_numpy(dtype=float), bars["low"].to_numpy(dtype=float)
     close = bars["close"].to_numpy(dtype=float)
-    levels = sweeper_levels(bars)
+    levels = sweeper_levels(bars, sweeper_cfg, tf_s, day_levels)
     cycles = cycle_frame(bars)
     cycle_ts = cycles["cycle_ts"].to_numpy(dtype=np.int64)
     flow = order_flow(cycle_ts, cycles["pch"].to_numpy(dtype=float),
@@ -134,17 +154,18 @@ def build_matrix_inputs(
     tr = np.maximum(high - low, np.maximum(np.abs(high - prev), np.abs(low - prev)))
     atr = pd.Series(tr).rolling(14, min_periods=1).mean().to_numpy()
     if corr:
-        series = smt_series(bars, corr, TF_S, SMT_GROUPS["any"], 0.0, inverted, crypto)
-        smt = {name: smt_signal_series(series, TF_S, SmtCfg(cycles=group, state="new"))["dir"]
+        series = smt_series(bars, corr, tf_s, SMT_GROUPS["any"], 0.0, inverted, crypto)
+        smt = {name: smt_signal_series(series, tf_s, SmtCfg(cycles=group, state="new"))["dir"]
                .to_numpy(dtype=np.int64) for name, group in SMT_GROUPS.items()}  # fmt: skip
-        corr_swept = correlate_sweeps(levels, [sweeper_levels(f) for f in corr], inverted)
+        corr_swept = correlate_sweeps(levels, [sweeper_levels(f, sweeper_cfg, tf_s) for f in corr],
+                                      inverted)  # fmt: skip
     else:
         smt = {name: np.zeros(len(ts), dtype=np.int64) for name in SMT_GROUPS}
         corr_swept = [() for _ in levels]
     slot = np.array([CYCLE_LABELS.index(lb) if lb else -1 for lb in cycles["label"]])
     block_end = np.where(slot >= 0, cycle_ts + (3 - slot % 3) * 5400, -1)
-    return MatrixInputs(bars, levels, cycles, flow, macro, atr, smt, corr_swept, BarIndex(bars),
-                        trading_day(ts), block_end)  # fmt: skip
+    return MatrixInputs(bars, tf_s, levels, cycles, flow, macro, atr, smt, corr_swept,
+                        BarIndex(bars, tf_s), trading_day(ts), block_end)  # fmt: skip
 
 
 def _name_order(name: str) -> tuple[int, str]:
@@ -154,7 +175,7 @@ def _name_order(name: str) -> tuple[int, str]:
 
 class _Engine:
     def __init__(self, m: MatrixInputs, cfg: MatrixCfg):
-        self.m, self.cfg = m, cfg
+        self.m, self.cfg, self.tf_s = m, cfg, m.tf_s
         b = m.bars
         self.ts = b["ts"].to_numpy(dtype=np.int64)
         self.o, self.h = b["open"].to_numpy(dtype=float), b["high"].to_numpy(dtype=float)
@@ -224,9 +245,9 @@ class _Engine:
     def gap(self, d: int, p: int, j: int) -> tuple[float, float, int]:
         for k in range(min(j + self.cfg.gap_bars, len(self.ts) - 1), p + 1, -1):
             if d < 0 and self.h[k] < self.lo[k - 2]:
-                return float(self.h[k]), (self.h[k] + self.lo[k - 2]) / 2, int(self.ts[k]) + 60
+                return float(self.h[k]), (self.h[k] + self.lo[k - 2]) / 2, int(self.ts[k]) + self.tf_s
             if d > 0 and self.lo[k] > self.h[k - 2]:
-                return float(self.lo[k]), (self.lo[k] + self.h[k - 2]) / 2, int(self.ts[k]) + 60
+                return float(self.lo[k]), (self.lo[k] + self.h[k - 2]) / 2, int(self.ts[k]) + self.tf_s
         return math.nan, math.nan, -1
 
     def smt_tag(self, d: int, p: int, j: int) -> str:
@@ -245,7 +266,7 @@ class _Engine:
         start = self.cycle_ts[ext]
         phase = "AMD"[(int(self.ts[ext]) - int(start)) // 1800] if start >= 0 else ""
         return {
-            "decision_ts": int(self.ts[j]) + 60, "dir": d, "setup": setup,
+            "decision_ts": int(self.ts[j]) + self.tf_s, "dir": d, "setup": setup,
             "label": str(self.label[j]), "level": name, "depth": abs(extreme - price),
             "sweep_ts": int(self.ts[p]), "extreme": extreme, "extreme_ts": int(self.ts[ext]),
             "stop": extreme - d * self.cfg.stop_atr * float(self.m.atr[j]), "invalid_ts": -1,
@@ -287,7 +308,7 @@ class _Engine:
 
     def fail(self, side: int, k: int) -> Level | None:
         price = float(self.h[k] if side > 0 else self.lo[k])
-        ready, expires = int(self.ts[k]) + 60, int(self.m.block_end[k])
+        ready, expires = int(self.ts[k]) + self.tf_s, int(self.m.block_end[k])
         if expires <= ready:
             return None
         idx = self.m.index

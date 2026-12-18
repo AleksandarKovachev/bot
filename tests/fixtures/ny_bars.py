@@ -30,3 +30,14 @@ def put(bars: pd.DataFrame, day: str, hhmm: str, high=None, low=None, close=None
     for col, value in (("open", open), ("high", high), ("low", low), ("close", close)):
         if value is not None:
             bars.loc[i, col] = value
+
+
+def to_bars(bars: pd.DataFrame, secs: int) -> pd.DataFrame:
+    """The 1m bars as bars of `secs` seconds: epoch-aligned buckets (first open, highest high,
+    lowest low, last close), or each minute repeated at ts + k * secs below one minute."""
+    if secs < 60:
+        parts = [bars.assign(ts=bars["ts"] + k * secs) for k in range(60 // secs)]
+        return pd.concat(parts).sort_values("ts", ignore_index=True)
+    out = bars.groupby(bars["ts"] // secs * secs, sort=True).agg(
+        open=("open", "first"), high=("high", "max"), low=("low", "min"), close=("close", "last"))
+    return out.rename_axis("ts").reset_index()

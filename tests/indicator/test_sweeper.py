@@ -2,8 +2,9 @@ import math
 from datetime import date
 
 import pandas as pd
+import pytest
 
-from fixtures.ny_bars import ny, put, trading_days
+from fixtures.ny_bars import ny, put, to_bars, trading_days
 from po3bt.indicator.sweeper import (
     Level,
     SweeperCfg,
@@ -302,3 +303,65 @@ def test_a_given_day_level_is_swept_and_purged_by_the_bars():
     pd_h = one(sweeper_levels(bars, day_levels={day: {"PD H": 105.0}}), "PD H", "2026-12-03")
 
     assert (pd_h.swept_ts, pd_h.purged_ts) == (ny("2026-12-03", "09:14"), ny("2026-12-03", "09:15"))
+
+
+def test_on_2m_bars_a_15m_candle_closes_on_the_bar_that_reaches_its_end():
+    bars = trading_days("2026-12-02", "2026-12-03")
+    put(bars, "2026-12-03", "09:15", high=105.5, close=105.2)  # inside the 2m bar 09:14-09:16
+    day = date.fromisoformat("2026-12-03").toordinal()
+
+    levels = sweeper_levels(to_bars(bars, 120), tf_s=120, day_levels={day: {"PD H": 105.0}})
+
+    pd_h = one(levels, "PD H", "2026-12-03")
+    assert (pd_h.swept_ts, pd_h.purged_ts) == (ny("2026-12-03", "09:14"), ny("2026-12-03", "09:16"))
+
+
+def test_on_5m_bars_the_purge_is_the_15m_close():
+    bars = trading_days("2026-12-02", "2026-12-03")
+    put(bars, "2026-12-03", "09:14", high=105.5, close=105.2)
+    day = date.fromisoformat("2026-12-03").toordinal()
+
+    levels = sweeper_levels(to_bars(bars, 300), tf_s=300, day_levels={day: {"PD H": 105.0}})
+
+    pd_h = one(levels, "PD H", "2026-12-03")
+    assert (pd_h.swept_ts, pd_h.purged_ts) == (ny("2026-12-03", "09:10"), ny("2026-12-03", "09:15"))
+
+
+def test_a_15m_candle_without_its_last_minute_has_no_close():
+    bars = trading_days("2026-12-02", "2026-12-03")
+    put(bars, "2026-12-03", "09:13", high=105.5, close=105.2)
+    put(bars, "2026-12-03", "09:29", high=105.5, close=105.3)
+    bars = bars[bars["ts"] != ny("2026-12-03", "09:14")].reset_index(drop=True)
+    day = date.fromisoformat("2026-12-03").toordinal()
+
+    pd_h = one(sweeper_levels(bars, day_levels={day: {"PD H": 105.0}}), "PD H", "2026-12-03")
+
+    assert pd_h.purged_ts == ny("2026-12-03", "09:30")
+
+
+def test_on_30s_bars_the_second_half_minute_closes_the_15m_candle():
+    bars = trading_days("2026-12-02", "2026-12-03")
+    put(bars, "2026-12-03", "09:14", high=105.5, close=105.2)  # both 30s bars of 09:14
+    day = date.fromisoformat("2026-12-03").toordinal()
+
+    levels = sweeper_levels(to_bars(bars, 30), tf_s=30, day_levels={day: {"PD H": 105.0}})
+
+    pd_h = one(levels, "PD H", "2026-12-03")
+    assert (pd_h.swept_ts, pd_h.purged_ts) == (ny("2026-12-03", "09:14"), ny("2026-12-03", "09:15"))
+
+
+def test_level_state_reads_the_purge_at_the_bars_close_time():
+    bars = trading_days("2026-12-02", "2026-12-03")
+    put(bars, "2026-12-03", "09:15", high=105.5, close=105.2)
+    day = date.fromisoformat("2026-12-03").toordinal()
+    levels = sweeper_levels(to_bars(bars, 120), tf_s=120, day_levels={day: {"PD H": 105.0}})
+    pd_h = one(levels, "PD H", "2026-12-03")
+
+    assert level_state(pd_h, ny("2026-12-03", "09:12"), 120) == "untapped"
+    assert level_state(pd_h, ny("2026-12-03", "09:14"), 120) == "purged"
+
+
+@pytest.mark.parametrize("tf_s", [0, 2700, 3600])
+def test_bar_lengths_that_do_not_divide_30_minutes_are_refused(tf_s):
+    with pytest.raises(ValueError, match="divides 30 minutes"):
+        sweeper_levels(trading_days("2026-12-03"), tf_s=tf_s)

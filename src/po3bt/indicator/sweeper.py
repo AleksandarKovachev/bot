@@ -12,9 +12,10 @@ From the "Po43 · The Matrix Unlocked" LIQUIDITY tables and the Matrix Escape Li
 - The last N finished 30m candles of the session and the 15m swing highs / lows (n bars on
   each side).
 
-A level is swept by the first 1m bar after it is ready that trades beyond it (the tables' green
-✓ hh:mm), and purged by the first 15m candle that closes beyond it. In between it is "just
-swept". Session, cycle and day levels expire at the trading day's end (17:00), 30m candles
+A level is swept by the first bar after it is ready that trades beyond it (the tables' green
+✓ hh:mm), and purged by the first 15m candle that closes beyond it (a candle closes with the bar
+that reaches its end; a candle whose last minute is missing has no close). In between it is "just
+swept". The bars are 1m (validated) or any length that divides 30 minutes. Session, cycle and day levels expire at the trading day's end (17:00), 30m candles
 after N newer ones or at their session's end. The correlated market's sweeps of the same levels
 mark a possible SMT.
 """
@@ -76,17 +77,27 @@ def trading_day(ts: np.ndarray) -> np.ndarray:
     return np.array([d.toordinal() for d in local.date], dtype=np.int64)
 
 
-class BarIndex:
-    """The bars as arrays, with the 15m closes, to find sweeps and purges."""
+def check_bar_length(tf_s: int) -> None:
+    """The cycles start at 02:30 and the 30m candles on the half hour: the bars must divide 30
+    minutes to start and end on those edges."""
+    if tf_s <= 0 or 1800 % tf_s:
+        raise ValueError(f"the setups need a bar length that divides 30 minutes, got {tf_s}s")
 
-    def __init__(self, bars: pd.DataFrame):
+
+class BarIndex:
+    """The bars as arrays, with the 15m closes, to find sweeps and purges. A bar closes the 15m
+    candle (keyed by its start) it reaches the end of: for 1m the candle's last minute, for 2m
+    the bar that ends at or after the end, for 15m and 30m every bar."""
+
+    def __init__(self, bars: pd.DataFrame, tf_s: int = 60):
         self.ts = bars["ts"].to_numpy(dtype=np.int64)
         self.high = bars["high"].to_numpy(dtype=float)
         self.low = bars["low"].to_numpy(dtype=float)
         self.close = bars["close"].to_numpy(dtype=float)
         key = self.ts // 900 * 900
-        last = np.r_[key[1:] != key[:-1], True]
-        self.c15_ts, self.c15_close = key[last], self.close[last]
+        closes = (self.ts + tf_s) // 900 > key // 900
+        self.c15_ts, self.c15_close = key[closes], self.close[closes]
+        self.c15_end = self.ts[closes] + tf_s
 
     def span(self, lo: int, hi: int) -> tuple[int, int]:
         i0, i1 = np.searchsorted(self.ts, [lo, hi])
@@ -101,19 +112,20 @@ class BarIndex:
         j0, j1 = np.searchsorted(self.c15_ts, [lo, hi])
         c = self.c15_close[j0:j1]
         hit = c > price if side > 0 else c < price
-        return int(self.c15_ts[j0 + int(hit.argmax())]) + 900 if hit.any() else -1
+        return int(self.c15_end[j0 + int(hit.argmax())]) if hit.any() else -1
 
 
 def _hhmm(ts: int) -> str:
     return datetime.fromtimestamp(ts, tz=NY).strftime("%H:%M")
 
 
-def sweeper_levels(bars: pd.DataFrame, cfg: SweeperCfg = SweeperCfg(),
+def sweeper_levels(bars: pd.DataFrame, cfg: SweeperCfg = SweeperCfg(), tf_s: int = 60,
                    day_levels: DayLevels | None = None) -> list[Level]:  # fmt: skip
     """Every level of the bars (ts, high, low, close; sorted), sorted by ready_ts. day_levels
     gives the PD / PPD / PW prices of each trading day (a TradingView export's own values) in
     place of the ones the bars hold; a name it lacks, or a NaN, is no level."""
-    b = BarIndex(bars)
+    check_bar_length(tf_s)
+    b = BarIndex(bars, tf_s)
     if len(b.ts) == 0:
         return []
     first = int(b.ts[0])
@@ -203,12 +215,12 @@ def _swings(b: BarIndex, open_ts: int, close_ts: int, n: int, day: int, first: i
     return out
 
 
-def level_state(level: Level, ts: int) -> str:
+def level_state(level: Level, ts: int, tf_s: int = 60) -> str:
     """The level's state once the bar opening at ts has closed: "" (not ready or expired),
     "untapped", "just swept" (traded beyond) or "purged" (a 15m candle closed beyond)."""
     if ts < level.ready_ts or ts >= level.expires_ts:
         return ""
-    if 0 <= level.purged_ts <= ts + 60:
+    if 0 <= level.purged_ts <= ts + tf_s:
         return "purged"
     if 0 <= level.swept_ts <= ts:
         return "just swept"
