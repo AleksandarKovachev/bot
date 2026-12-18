@@ -1,4 +1,4 @@
-"""Projected + Engineered liquidity: a port of ICT PO3 Streamlined v28.1 (L1842-2157).
+"""Projected + Engineered liquidity: a port of ICT PO3 Streamlined v28.1 (L1842-2157), with v28.3.
 
 Resting highs and lows, each offered on the chart bar where the indicator learns it:
 - a session (Projected, L2014-2073): the high and low of each Asia / London / NY window, judged by
@@ -43,9 +43,14 @@ from po3bt.timeutil import DEFAULT_SESSIONS, NY, ny_minutes
 
 RESPECTED, IN_LEVEL, OUTSIDE = 0, 1, 2
 SESSIONS = tuple((name, start, end) for name, (start, end) in DEFAULT_SESSIONS.items())
+# PO3 v28.3's Projected Liquidity sessions (NY minutes): Asia from 18:00, NY split in AM / PM.
+PO3_SESSIONS = (("Asia", 1080, 150), ("London", 150, 420), ("NY AM", 420, 690),
+                ("NY PM", 690, 960))  # fmt: skip
+CYCLE_LABELS = ("LO A", "LO M", "LO D", "AM A", "AM M", "AM D", "PM A", "PM M", "PM D")
+CYCLES_90 = tuple((label, 150 + 90 * k, 240 + 90 * k) for k, label in enumerate(CYCLE_LABELS))
 PERIODS = ("D", "W", "M")
 SWING_TFS = ("1H", "4H", "1D")  # Pine registers them lowest first (L2134)
-EVENTS = ("added", "tagged", "taken", "capped", "absorbed")
+EVENTS = ("added", "tagged", "taken", "capped", "absorbed", "expired")
 EVENT_COLUMNS = ("ts", "event", "id", "kind", "side", "source", "name", "price", "formed_ts",
                  "period_ts", "added_ts", "cls", "tags", "rank", "end", "end_ts")  # fmt: skip
 
@@ -149,7 +154,9 @@ class LiquidityCfg:
     """The liquidity inputs at their Pine defaults (L887-889, L1039-1089)."""
 
     projected: bool = True  # i_on_sl
-    sessions: tuple[tuple[str, int, int], ...] = SESSIONS  # i_sl_*: name, NY minutes start, end
+    sessions: tuple[tuple[str, int, int], ...] = PO3_SESSIONS  # i_sl_*: name, NY start, end
+    cycles: bool = False  # v28.3 "90m Cycles": LO A ... PM D from 02:30 NY
+    candles_30m: int = 0  # v28.3 "30m Candles": live for this many newer candles (0 = off)
     day: bool = True  # i_pl_day
     week: bool = True  # i_pl_week
     month: bool = False  # i_pl_mon
@@ -160,6 +167,8 @@ class LiquidityCfg:
     max_swings: int = 6  # i_max_el
 
     def __post_init__(self):
+        if self.candles_30m < 0:
+            raise ValueError(f"candles_30m must be >= 0, got {self.candles_30m}")
         unknown = sorted(set(self.swing_tfs) - set(SWING_TFS))
         if unknown:
             raise ValueError(f"unknown swing_tfs {unknown}, expected some of {list(SWING_TFS)}")
@@ -206,6 +215,42 @@ class _Session:
         else:
             self._running.add(ts, high, low)
         return None
+
+
+class _Candles30:
+    """v28.3 "30m Candles": each finished 30m candle (UTC-aligned = New York half hours), offered
+    on the first bar of a later candle with the time it expires: when `n` newer candles have
+    finished or its session ends, whichever is first. A candle that closes with its session is
+    not offered (it would expire on the bar it appears)."""
+
+    def __init__(self, n: int, sessions: Sequence[tuple[str, int, int]]):
+        self._n = n
+        self._sessions = sessions
+        self._key: int | None = None
+        self._running: _Extremes | None = None
+
+    def update(self, ts: int, high: float, low: float) -> tuple[_Extremes, int] | None:
+        key = ts // 1800
+        if key == self._key and self._running is not None:
+            self._running.add(ts, high, low)
+            return None
+        done, done_key = self._running, self._key
+        self._key, self._running = key, _Extremes(high, low, ts, ts, ts)
+        if done is None or done_key is None:
+            return None
+        open_ts = done_key * 1800
+        close_ts = open_ts + 1800
+        expires = close_ts + self._n * 1800
+        minutes = ny_minutes(open_ts)
+        for _, start, end in self._sessions:
+            inside = (minutes >= start or minutes < end) if start > end else start <= minutes < end
+            if inside:
+                end_ts = open_ts + ((end - minutes) % 1440) * 60
+                if end_ts <= close_ts:
+                    return None
+                expires = min(expires, end_ts)
+                break
+        return done, expires
 
 
 class _Period:
@@ -339,6 +384,10 @@ class LiquidityTracker:
         self._crypto = crypto
         self._tol = mintick * 0.5
         self._sessions = [_Session(*window) for window in cfg.sessions] if cfg.projected else []
+        on = cfg.projected
+        self._cycles = [_Session(*window) for window in CYCLES_90] if on and cfg.cycles else []
+        self._c30 = _Candles30(cfg.candles_30m, cfg.sessions) if on and cfg.candles_30m else None
+        self._expiry: dict[int, int] = {}  # 30m level id -> the bar ts it expires on
         wanted = {"D": cfg.day, "W": cfg.week, "M": cfg.month}
         offered = [p for p in PERIODS if wanted[p] and tf_secs < _PERIOD_BELOW_S[p]]
         self._periods = [(p, _Period()) for p in offered] if cfg.projected else []
@@ -346,6 +395,7 @@ class LiquidityTracker:
         strength = cfg.swing_strength
         self._swings = [_Swings(tf, strength, crypto) for tf in used] if cfg.engineered else []
         n_sources = len(cfg.sessions) + len(self._periods)  # Pine _pl_nsrc (L2031)
+        n_sources += (1 if self._cycles else 0) + (1 if self._c30 is not None else 0)
         self._caps = {
             "projected": cfg.max_per_source * max(1, n_sources),
             "engineered": cfg.max_swings * 3,
@@ -373,6 +423,17 @@ class LiquidityTracker:
             done = session.update(minutes, ts, high, low)
             if done is not None:
                 self._offer_pair(ts, session.name, done, events)
+        for cycle in self._cycles:
+            done = cycle.update(minutes if self._sessions else ny_minutes(ts), ts, high, low)
+            if done is not None:
+                self._offer_pair(ts, cycle.name, done, events)
+        if self._c30 is not None:
+            candle = self._c30.update(ts, high, low)
+            if candle is not None:
+                first = self._next_id
+                self._offer_pair(ts, "30m", candle[0], events)
+                for level_id in range(first, self._next_id):
+                    self._expiry[level_id] = candle[1]
         day = trading_date(ts, self._crypto)
         for period, tracker in self._periods:
             done = tracker.update(_period_key(day, period), ts, high, low)
@@ -384,8 +445,22 @@ class LiquidityTracker:
                 self._register(ts, "high", swing_high, anchor, swings, events)
             if swing_low is not None:
                 self._register(ts, "low", swing_low, anchor, swings, events)
+        self._expire(ts, events)
         self._sweep(ts, high, low, events)
         return events
+
+    def _expire(self, ts: int, events: list) -> None:
+        # v28.3: a 30m level leaves when its lifetime ends (a level another source tagged stays).
+        due = [level_id for level_id, at in self._expiry.items() if at <= ts]
+        for level_id in due:
+            del self._expiry[level_id]
+            for store in self._stores.values():
+                for k, level in enumerate(store):
+                    if level.id == level_id:
+                        events.append(LiquidityEvent(ts, "expired",
+                                                     replace(level, end="expired", end_ts=ts)))
+                        del store[k]
+                        break
 
     def _find(self, store: list[Level], price: float) -> int:
         # Pine f_lq_find (L1865-1873): the newest stored level at the price, -1 if none.
@@ -410,6 +485,8 @@ class LiquidityTracker:
             if source not in projected[j].tags[1:]:
                 projected[j] = replace(projected[j], tags=(*projected[j].tags, source))
                 events.append(LiquidityEvent(ts, "tagged", projected[j]))
+            if source != "30m":
+                self._expiry.pop(projected[j].id, None)  # another source keeps it alive
             return
         tags: tuple[str, ...] = (source,)
         swings = self._stores["engineered", side]
@@ -434,6 +511,7 @@ class LiquidityTracker:
             if tf not in projected[j].tags:
                 projected[j] = replace(projected[j], tags=(*projected[j].tags, tf))
                 events.append(LiquidityEvent(ts, "tagged", projected[j]))
+            self._expiry.pop(projected[j].id, None)
             return
         store = self._stores["engineered", side]
         e = self._find(store, price)

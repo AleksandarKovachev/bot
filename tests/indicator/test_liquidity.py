@@ -486,7 +486,7 @@ def test_events_up_to_a_bar_do_not_depend_on_the_bars_after_it():
     full = liquidity_events(bars, 300)
     prefix = liquidity_events(bars.iloc[:cut], 300)
 
-    assert set().union(*prefix["tags"]) >= {"Asia", "London", "NY", "D", "1H"}
+    assert set().union(*prefix["tags"]) >= {"Asia", "London", "NY AM", "NY PM", "D", "1H"}
     upto = full[full["ts"] <= bars["ts"].iloc[cut - 1]].reset_index(drop=True)
     pd.testing.assert_frame_equal(prefix, upto)
 
@@ -505,3 +505,92 @@ def test_no_bars_give_an_empty_frame_with_every_column():
 
     assert events.empty
     assert list(events.columns) == list(EVENT_COLUMNS)
+
+
+M30 = 1800
+Q = 900
+NO_HTF = {"day": False, "week": False, "engineered": False}
+
+
+def bars_every(step, start, stop, base=(89.5, 88.5), at=None):
+    """Bars of `step` seconds in [start, stop) at base high / low, with `at` {ts: (high, low)}."""
+    at = at or {}
+    return [(ts, *at.get(ts, base)) for ts in range(start, stop, step)]
+
+
+def test_the_default_sessions_are_asia_from_18_00_and_ny_am_and_pm():
+    rows = bars_every(M30, ny(1, 5, 17, 30), ny(1, 6, 16, 30), at={
+        ny(1, 5, 18): (96.0, 88.0), ny(1, 6, 3): (93.0, 88.0), ny(1, 6, 9): (97.0, 88.0),
+        ny(1, 6, 13): (101.0, 88.0)})  # fmt: skip
+
+    events = run(rows, tf_secs=M30, **NO_HTF)
+
+    assert picked(events, "name", "price", "added_ts", event="added", side="high") == [
+        ("Asia High", 96.0, ny(1, 6, 2, 30)), ("London High", 93.0, ny(1, 6, 7)),
+        ("NY AM High", 97.0, ny(1, 6, 11, 30)), ("NY PM High", 101.0, ny(1, 6, 16)),
+    ]  # fmt: skip
+
+
+def test_a_90m_cycle_is_offered_after_its_window():
+    rows = bars_every(Q, ny(1, 6, 2, 30), ny(1, 6, 6), at={ny(1, 6, 4, 45): (97.0, 88.0)})
+
+    events = run(rows, tf_secs=Q, sessions=(), cycles=True, **NO_HTF)
+
+    assert ("LO M High", 97.0, ny(1, 6, 5, 30)) in picked(events, "name", "price", "added_ts")
+
+
+def test_cycles_and_30m_are_off_by_default():
+    rows = bars_every(Q, ny(1, 6, 2, 30), ny(1, 6, 6), at={ny(1, 6, 4, 45): (97.0, 88.0)})
+
+    events = run(rows, tf_secs=Q, sessions=(), **NO_HTF)
+
+    assert events.empty
+
+
+def test_a_30m_candle_expires_after_three_newer_candles():
+    rows = bars_every(Q, ny(1, 6, 3), ny(1, 6, 5, 30), at={ny(1, 6, 3, 15): (97.0, 88.0)})
+
+    events = run(rows, tf_secs=Q, sessions=(), candles_30m=3, **NO_HTF)
+
+    mine = events[(events["price"] == 97.0) & (events["side"] == "high")]
+    assert picked(mine, "event", "name", "ts") == [
+        ("added", "30m High", ny(1, 6, 3, 30)), ("expired", "30m High", ny(1, 6, 5)),
+    ]  # fmt: skip
+
+
+def test_a_30m_candle_expires_at_its_sessions_end_and_the_last_one_is_not_offered():
+    rows = bars_every(Q, ny(1, 6, 5, 30), ny(1, 6, 7, 30), at={ny(1, 6, 5, 45): (101.0, 88.0),
+        ny(1, 6, 6, 15): (97.0, 88.0), ny(1, 6, 6, 45): (96.0, 88.0)})  # fmt: skip
+    london = (("London", 150, 420),)
+
+    events = run(rows, tf_secs=Q, sessions=london, candles_30m=3, **NO_HTF)
+
+    thirty = events[events["source"] == "30m"]
+    assert picked(thirty, "event", "price", "ts", side="high") == [
+        ("added", 101.0, ny(1, 6, 6)),  # the 05:30 candle: also London's high
+        ("added", 97.0, ny(1, 6, 6, 30)),  # the 06:00 candle
+        ("tagged", 101.0, ny(1, 6, 7)),  # London's high tags it: it stays
+        ("expired", 97.0, ny(1, 6, 7)),  # London ends
+    ]  # the 06:30 candle (96.0) closes at 07:00 with London: never offered  # fmt: skip
+
+
+def test_a_30m_level_tagged_by_a_session_stops_expiring():
+    rows = bars_every(Q, ny(1, 6, 5, 30), ny(1, 6, 8), at={ny(1, 6, 5, 45): (97.0, 88.0)})
+    london = (("London", 150, 420),)
+
+    events = run(rows, tf_secs=Q, sessions=london, candles_30m=3, **NO_HTF)
+
+    high = events[(events["price"] == 97.0) & (events["side"] == "high")]
+    assert picked(high, "event", "tags") == [("added", ("30m",)), ("tagged", ("30m", "London"))]
+    assert 97.0 in standing_at(events, ny(1, 6, 7, 45))["price"].tolist()
+
+
+def test_cycle_windows_follow_new_york_time_across_the_dst_switch():
+    rows = (bars_every(M30, utc(3, 6, 7), utc(3, 6, 10), at={utc(3, 6, 8): (96.0, 88.0)})
+            + bars_every(M30, utc(3, 9, 6), utc(3, 9, 9), at={utc(3, 9, 7): (97.0, 88.0)}))
+
+    events = run(rows, tf_secs=M30, sessions=(), cycles=True, **NO_HTF)
+
+    lo_a = picked(events, "price", "added_ts", event="added", side="high")
+    assert (96.0, utc(3, 6, 9)) in lo_a  # 04:00 EST = 09:00 UTC
+    assert (97.0, utc(3, 9, 8)) in lo_a  # 04:00 EDT = 08:00 UTC

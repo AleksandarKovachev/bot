@@ -3,7 +3,6 @@ from pathlib import Path
 import pandas as pd
 import pytest
 
-from po3bt.cfd.patterns import load_cached_1m
 from po3bt.timeutil import NY
 
 DATA = Path(__file__).resolve().parents[2] / "data"
@@ -15,7 +14,12 @@ if not (DATA / "vantage" / "NAS100ft").is_dir():
 
 
 def _bars(symbol: str) -> pd.DataFrame:
-    frame = load_cached_1m(DATA, "vantage", symbol)
+    # Only the cached UTC days of the span (the cache holds years; load_cached_1m reads them all).
+    first, last = START.tz_convert("UTC").date(), STOP.tz_convert("UTC").date()
+    files = [f for f in sorted((DATA / "vantage" / symbol).glob("*.parquet"))
+             if first.isoformat() <= f.name[:10] <= last.isoformat()]  # fmt: skip
+    frame = pd.concat([pd.read_parquet(f) for f in files], ignore_index=True)
+    frame = frame.drop_duplicates("ts").sort_values("ts", ignore_index=True)
     keep = (frame["ts"] >= int(START.timestamp())) & (frame["ts"] < int(STOP.timestamp()))
     return frame[keep].reset_index(drop=True)
 
