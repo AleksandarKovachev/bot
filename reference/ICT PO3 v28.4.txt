@@ -920,8 +920,10 @@
 //     current PO3 bands and drawn. The previous week / month on charts too short to hold it
 //     (1m on Basic) also come from one last-bar request; the W / M open requests run only for
 //     W.O. / M.O. Engineered levels have no sweep states any more: shown while untaken.
+//     (v28.4.3: compile fixes — the EL drawing arrays declared before their functions; the HTF
+//     helper returns its arrays like ICT SMT Cycles' f_ptrack, without array.copy.)
 // ═══════════════════════════════════════
-indicator("ICT PO3 Streamlined v28.4.2", overlay=true,
+indicator("ICT PO3 Streamlined v28.4.3", overlay=true,
      max_lines_count=500, max_labels_count=500, max_boxes_count=500, calc_bars_count=10000)
 // Only the CSD box reaches far back in history (time[_lb_off] — a tap can stay armed for
 //  a long time). `time` alone gets the 5000-bar buffer instead of EVERY series in the
@@ -2538,6 +2540,8 @@ if barstate.islast
 //  forming HTF bar already took are dropped, the PO3 classifier hides respected ones, and the
 //  newest _el_cap per side are drawn. The alerts compare with the swings standing at the last
 //  bar close.
+var line[]  el_dln = array.new_line(0)
+var label[] el_dlb = array.new_label(0)
 f_el_hist(int lb, int keep) =>
     var float[] _hp = array.new_float(0)
     var int[]   _ht = array.new_int(0)
@@ -2580,7 +2584,7 @@ f_el_hist(int lb, int keep) =>
             array.unshift(_lp, _cl), array.unshift(_lt, time[lb])
             if array.size(_lp) > keep
                 array.pop(_lp), array.pop(_lt)
-    [array.copy(_hp), array.copy(_ht), array.copy(_lp), array.copy(_lt)]
+    [_hp, _ht, _lp, _lt]
 // Merge one TF's swings of one side into the combined lists (price, tags, rank, time).
 f_el_merge(float[] cp, string[] ctg, int[] crk, int[] ct, float[] sp, int[] st, string tf, int rk, float run, bool hi) =>
     _n = array.size(sp)
@@ -2632,8 +2636,6 @@ f_el_show(float[] cp, string[] ctg, int[] crk, int[] ct, bool hi) =>
                     array.push(el_dlb, label.new(_lq_x2, _p, f_el_text(_tg, _p), xloc=xloc.bar_time, style=label.style_label_left, color=_lq_bg, textcolor=_col, size=size.tiny))
             _s
     _n
-var line[]  el_dln = array.new_line(0)
-var label[] el_dlb = array.new_label(0)
 var float[] el_live_hi = array.new_float(0)
 var float[] el_live_lo = array.new_float(0)
 bool el_taken_hi = false
