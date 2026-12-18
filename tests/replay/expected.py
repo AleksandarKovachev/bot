@@ -1,9 +1,10 @@
 """The values of the Po43 screenshots that our Vantage replays must reproduce.
 
 Read off data/screenshots/matrix-unlocked (local only): the LIQUIDITY tables of 08 / 09 (NQ
-Nov. 27), 12 (NQ Dec. 3), 13 / 16 / 17 (NQ Dec. 8) and the Dow table of Dec. 8 (crops in
-CATALOGUE.md, "Replay"). Prices are as printed: CME MNQ for NAS100ft, IC Markets' Dow for DJ30ft;
-our CFDs differ by a per-day offset, fitted as the median difference. Times are New York.
+Nov. 27), 12 (NQ Dec. 3), 13 / 16 / 17 (NQ Dec. 8), the Dow table of Dec. 8, 26 (NQ Dec. 11),
+19 / 21 (NQ Dec. 16) and the labels of 18 / 26 / 27 (crops in CATALOGUE.md, "Replay"). Prices
+are as printed: CME MNQ for NAS100ft, IC Markets' Dow for DJ30ft; our CFDs differ by a per-day
+offset, fitted as the median difference. Times are New York.
 """
 
 import statistics
@@ -58,17 +59,54 @@ TABLES = {
         "LO D H": (50544.00, "07:00"), "LO D L": (50420.00, "-"),
         "AM A H": (50544.50, "09:27"), "AM A L": (50472.00, "08:49"),
     }),
+    ("NAS100ft", "2026-12-11"): Table("09:12", {
+        "PD H": (27071.50, "-"), "PD L": (25896.50, "18:00"),
+        "PPD H": (27049.50, "-"), "PPD L": (26334.50, "18:00"),
+        "PW H": (27793.00, "-"), "PW L": (26768.25, "18:00"),
+        "Asia H": (26012.50, "05:17"), "Asia L": (25724.00, "03:03"),
+        "LO A H": (25815.75, "04:23"), "LO A L": (25637.50, "-"),
+        "LO M H": (26111.50, "06:37"), "LO M L": (25673.00, "-"),
+        "London H": (26199.00, "-"), "London L": (25637.50, "-"),
+        "LO D H": (26199.00, "-"), "LO D L": (26001.75, "-"),
+        "AM A H": (26190.50, "-"), "AM A L": (26029.00, "08:46"),
+    }),
+    ("NAS100ft", "2026-12-16"): Table("10:24", {
+        "PD H": (26578.75, "-"), "PD L": (26001.50, "18:31"),
+        "PPD H": (26718.00, "-"), "PPD L": (25907.75, "19:07"),
+        "PW H": (27120.00, "-"), "PW L": (25637.50, "-"),
+        "Asia H": (26363.25, "07:32"), "Asia L": (25812.25, "-"),
+        "LO A H": (26312.50, "04:00"), "LO A L": (26230.75, "05:28"),
+        "LO M H": (26345.25, "07:31"), "LO M L": (26226.50, "05:33"),
+        "London H": (26345.25, "07:31"), "London L": (26209.25, "09:52"),
+        "LO D H": (26320.00, "07:14"), "LO D L": (26209.25, "09:52"),
+        "AM A H": (26402.50, "09:15"), "AM A L": (26268.75, "09:48"),
+        "AM M H": (26424.75, "-"), "AM M L": (26177.25, "-"),
+    }),
+    # 27 has no table: its "Continuation (Info)" labels name PW H 27120.00 as a target at 04:08.
+    ("NAS100ft", "2026-12-17"): Table("04:08", {"PW H": (27120.00, "-")}),
 }  # fmt: skip
 
 _BASIS = ("IC Markets' Dow is the cash index, DJ30ft follows the futures: the basis shrinks about "
           "1.5-2 points a day toward the Dec. 18 expiry, so an older day's price sits further from "
           "Dec. 8's offset (PD H and L both +4.5, PPD H and L both +6: the same bars)")
 
+_ROLL = ("Vantage's NAS100ft holds the December future through Dec. 15 and rolls to March at its "
+         "close (+275 points at 18:00); MNQ1! was on March from Dec. 15, so our Dec. 15 sits about "
+         "270 points under theirs (their PD 26001.50-26578.75, ours 25735.00-26299.95)")
+_REOPEN = ("Dec. 10's high printed on the 18:00 reopen bar after a +108 gap: ours 27055.82, MNQ "
+           "27071.50 (a reopen spike the CFD and the future print differently)")
+
 # (symbol, day, "<cell> price" | "<cell> taken") -> why ours differs: a feed difference, not a rule.
 KNOWN_DIFFS: dict[tuple[str, str, str], str] = {
-    ("DJ30ft", "2026-12-08", f"{cell} price"): _BASIS
-    for cell in ("PD H", "PD L", "PPD H", "PPD L", "PW H", "PW L")
-}
+    **{("DJ30ft", "2026-12-08", f"{cell} price"): _BASIS
+       for cell in ("PD H", "PD L", "PPD H", "PPD L", "PW H", "PW L")},
+    **{("NAS100ft", "2026-12-16", f"PD {side} {check}"): _ROLL
+       for side in "HL" for check in ("price", "taken")},
+    ("NAS100ft", "2026-12-11", "PD H price"): _REOPEN,
+    ("NAS100ft", "2026-12-11", "PPD L price"): (
+        "Dec. 9's low printed on one 16:40 bar, a 520-point wick in the thin after-hours: ours "
+        "26351.20, MNQ 26334.50"),
+}  # fmt: skip
 
 
 def ny_ts(day: str, hhmm: str) -> int:
@@ -146,9 +184,24 @@ SEEN = [
     Seen("DJ30ft", "2026-12-08", "purge", -1, around("09:30"), label="AM M", phase="M",
          t1=50420.00, t1_name="London L", t2=50319.50, t2_name="Asia L", entry=50536.20,
          stop=50581.39, smt=True, unasserted=(("entry", _ENTRY_30S),)),
+    Seen("NAS100ft", "2026-12-11", "sweep", -1, around("08:24"), level="30m 07:30 H",
+         t1=26001.75, t1_name="LO D L", t2=25673.00, t2_name="LO M L", extreme=26130.00,
+         entry=26097.00, smt=True,
+         unasserted=(("entry", "theirs sits at our 08:23 close (26096.38 with the offset), 11 "
+                               "points under our 08:22 gap's edge; no 1m gap reaches it"),)),
+    Seen("NAS100ft", "2026-12-11", "sweep", 1, around("09:12"), label="AM M", level="AM A L",
+         phase="A", macro=True, t1=26190.50, t1_name="AM A H", t2=26199.00, t2_name="London H",
+         extreme=26013.50, entry=26043.00, stop=26004.50, smt=True),
+    Seen("NAS100ft", "2026-12-16", "purge", -1, around("09:24"), label="AM M", t1=26268.75,
+         t1_name="AM A L", t2=26209.25, t2_name="London L", entry=26383.25, smt=True),
+    Seen("NAS100ft", "2026-12-16", "sweep", 1, around("10:02"), label="AM D", level="AM A L",
+         phase="D", macro=True, t1=26424.75, t1_name="AM M H", t2=26578.75, t2_name="PD H",
+         extreme=26177.25, entry=26210.00, stop=26156.00, smt=True,
+         unasserted=(("t2", _ROLL), ("t2_name", _ROLL))),
+    Seen("NAS100ft", "2026-12-17", None, -1, ("04:50", "04:55"), entry=27029.00),
 ]
 
-# Index into SEEN -> why our bars cannot reproduce it (a feed difference, not a rule).
+# Index into SEEN -> why we do not reproduce it: 3-4 a feed difference, 12-15 Po43's own timing.
 KNOWN_MISSES: dict[int, str] = {
     3: "the label's type and time are hidden; its entry 26671.50 is the near edge of our 07:12 "
        "gap (26671.03 + 1.04), but no long of ours decides at 07:08-07:12: the 07:03 bar takes "
@@ -157,8 +210,27 @@ KNOWN_MISSES: dict[int, str] = {
     4: "their 'AM A L' +5 sits near 26602 while their own table has AM A L at 26630.75 (taken "
        "08:30); our lows of 08:28-09:16 are 26567-26585 (MNQ 26568-26586): no level of ours is "
        "near their extreme",
+    # 12-15 (Dec. 11-17): Po43's own timing, not a feed difference. In 12-14 it lets a close back
+    # past the level go by and decides minutes later; requiring a close past the latest 1m swing
+    # (which gives 13 and 14 their minute) or an SMT loses Nov. 27 04:20, Dow 08:52 / 09:01 and
+    # Dec. 11 08:24, so no rule of ours is changed (research-notes, "Dec. 11-17 replays").
+    12: "ours decides at 08:49 (the 08:48 close back above AM A L; the same extreme 26013.20, "
+        "phase A, macro, T1 AM A H, SMT), a sweep and a purge; theirs labels 09:12 and its slot "
+        "reads 'reclaimed': Po43 let the 08:48 reclaim go by and decided after the 09:10-09:11 "
+        "closes under the level",
+    13: "ours decides at 09:20: the 09:19 close (26395.72) is back under AM A H (26400.66) after "
+        "the 09:15 close above it; theirs at 09:24, the first close (09:23) under the 09:20 swing "
+        "low; their entry 26383.25 is also 6 points over our 09:25 gap's middle (a 30s chart)",
+    14: "ours decides at 09:54: the 09:53 bar takes London L / LO D L to 26179.38 and closes back "
+        "above (26225.48); theirs is still armed at 09:55 ('needs close > 26209.25', screenshot "
+        "21) and decides at 10:02, the first close (10:01) over the 09:54 swing high; their name "
+        "AM A L is the slot's first level (+5 deeper ones), ours the deepest",
+    15: "the label is hidden (type unknown); their entry 27029.00 fills on our 04:53 bar too "
+        "(high 27029.90; the 04:39-04:41 gap's edge is 27029.40), but no rule of ours decides a "
+        "short at 04:50-04:55: LO A H was taken at 04:06, the latest-swing MSS closes at 04:56, "
+        "the CISD at 04:44, and nothing was swept at the 04:38 high",
 }
 # Setups of ours per day, session block and type that the screenshots do not show: a guard
 # against firing on every wick (arming every swept level gave up to 34), not Po43's count,
-# which the screenshots do not give (v2 makes 2-14).
-EXTRA_BOUND = 15
+# which the screenshots do not give (v2 makes 2-14; Dec. 11 London, a 560-point rally, 18).
+EXTRA_BOUND = 20

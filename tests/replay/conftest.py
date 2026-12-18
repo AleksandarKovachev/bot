@@ -7,7 +7,7 @@ from po3bt.timeutil import NY
 
 DATA = Path(__file__).resolve().parents[2] / "data"
 START = pd.Timestamp("2026-11-08 18:00", tz=NY)  # a week before the first replay day's PW
-STOP = pd.Timestamp("2026-12-08 17:00", tz=NY)
+STOP = pd.Timestamp("2026-12-17 17:00", tz=NY)  # the cache ends Dec. 17 14:24
 
 if not (DATA / "vantage" / "NAS100ft").is_dir():
     pytest.skip("the Vantage cache (data/vantage) is not here", allow_module_level=True)

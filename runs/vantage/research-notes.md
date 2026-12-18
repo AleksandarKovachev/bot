@@ -146,6 +146,51 @@ on the replay days that no screenshot draws (the test bounds them at 15; arming 
 level gave up to 34). Our SMT at the sweep is a weak filter: 69 % of the setups carry a 30M+ SMT
 within 10 bars; NQ's 09:57 short, "SMT ✗" in Po43, has only a 3M / 10M one in ours.
 
+## The Dec. 11-17 replays (2026-12-18)
+
+Added from the screenshots of 2026-12-17 (26 = NQ Dec. 11, 18 / 19 / 21 = NQ Dec. 16, 27 = NQ
+Dec. 17); the replay span now ends with the data (Dec. 17 14:24). MGC (20, 23, 25) has no Vantage
+data; the Dow's Dec. 15 30s chart (22) has no table to fit the cash-vs-futures offset.
+
+**Liquidity tables** (Dec. 11, Dec. 16, Dec. 17's PW H): every level and taken time matches but
+three feed differences:
+
+- The contract roll. NAS100ft rolls from the December to the March future at the Dec. 15 close
+  (+275 points at 18:00; SP500ft at the Dec. 14 close, +54; DJ30ft at the Dec. 16 close, +380).
+  MNQ1! was on March from Dec. 15, so our Dec. 15 sits ~270 points under theirs: Dec. 16's PD
+  (and Dec. 17's PPD) cannot match. These roll gaps are not price moves: backtests across a roll
+  day see them as one.
+- Dec. 10's high, printed on the 18:00 reopen bar after a +108 gap (ours 27055.82, MNQ 27071.50),
+  and Dec. 9's low, one 16:40 bar with a 520-point wick (ours 26351.20, MNQ 26334.50).
+
+**Setups**: of the 5 new ones, Dec. 11's 08:24 Sweep Reversal short is found at the same minute
+with its level (30m 07:30 H), extreme, T1 / T2 and SMT, but not its entry (theirs 26097, at our
+08:23 close; ours the 08:22 gap's edge, 11 points higher). The other four are misses:
+
+| setup | ours | theirs |
+| --- | --- | --- |
+| Dec. 11 SR long, AM A L | 08:49 (the first close back above) | 09:12 (slot "reclaimed") |
+| Dec. 16 P&R short, AM A H | 09:20 (the 09:19 close back under) | 09:24 (close under the 09:20 swing low) |
+| Dec. 16 SR long, "AM A L +5" | 09:54 (the 09:53 close back above) | 10:02 (close over the 09:54 swing high); at 09:55 still "needs close > 26209.25" |
+| Dec. 17 short (label hidden) | none | 04:53, entry 27029 (fills on our 04:53 bar too) |
+
+In the first three, Po43 lets the first close back past the level go by and decides 4-23
+minutes later on the same sweep and extreme. No rule of ours explains it without losing
+matched setups (all 16, `tests/replay`):
+
+| variant | matched |
+| --- | --- |
+| current: P&R first of MSS / reclaim, SR reclaim, slot named by its deepest level | 9 + Dec. 11 08:24 but its entry |
+| P&R: a close past the latest 1m swing (gives Dec. 16 09:24) | 7 |
+| SR: a reclaim and a close past the latest swing (gives Dec. 16 10:02) | 8 |
+| SR: a reclaim and an SMT since the sweep (30m+ SMT) | 9 (7) |
+| SR: slot named by its first level ("AM A L +5" = the first of 6 swept) | 8 |
+| current without the 15m swing levels | 9 + Dec. 11 08:24 but its entry, 2291 setups (2449 with) |
+
+So the rules stay. Across the 16 screenshot setups on replayable days, 10 are reproduced at the
+same minute (one with another entry); 2 misses are feed differences, 4 are Po43's own timing (3)
+or a hidden type (1). On the same sweeps, ours can decide up to 23 minutes before Po43 does.
+
 ## Matrix v2 backtest (`python -m po3bt.cfd.matrix_report`, 2026-12-17)
 
 **Exploratory**: the last 4 weeks hold the replay days the rules were fitted on and were scored
