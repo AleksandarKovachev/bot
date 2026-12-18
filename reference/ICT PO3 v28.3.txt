@@ -889,6 +889,11 @@
 //   • Cost: no new data requests; swept levels sit in their own arrays, so the per-bar sweep
 //     trigger is still one array.min / array.max; purges only on 15m closes; the new sources
 //     and the Nearest Only pass run only when switched on / on the last bar.
+//   • PERF: the three Engineered Liquidity requests run only for their enabled TFs (v28.2
+//     requested the chart TF for the others); W.O. / M.O. / Y.O. come from the chart's own bars
+//     on intraday / daily charts of the symbol itself (requests only for the metals reference
+//     or charts ≥ the period); Session OH/OL uses the chart bar itself when it already aligns
+//     (1-30m charts dividing 30), no lower-TF request.
 // ═══════════════════════════════════════
 indicator("ICT PO3 Streamlined v28.3", overlay=true,
      max_lines_count=500, max_labels_count=500, max_boxes_count=500, calc_bars_count=10000)
@@ -919,7 +924,7 @@ i_on_ifvg     = input.bool(true,  "Inverted FVG (iFVG)",        group=grpFEAT)
 i_on_smr      = input.bool(true,  "SMR (overlapping gaps @ level)", group=grpFEAT,
      tooltip="SMR marks a spot where a live (non-inverted) gap and the INVERTED opposite gap overlap AND that overlap touches a PO3 level band (RH/RL/FCL ±DR/9). Direction AND size come from the NON-inverted gap: Bullish SMR = live Bull FVG + inverted bear (box = the Bull FVG); Bearish SMR = live Bear FVG + inverted bull (box = the Bear FVG). The inverted gap is drawn as a faint companion box and kept visible until the SMR breaks. The SMR BREAKS when the non-inverted gap itself inverts — a body closes beyond it (bullish: close below the gap; bearish: close above it).")
 i_on_opens    = input.bool(true,  "Opening Lines (True Opens)", group=grpFEAT,
-     tooltip="ICT True Opens, drawn 1:1 with TMU. 00:00 / 09:30 NY and the 90m Cycle Open (C.O.) are captured intraday; W/M/Y come from request.security (authoritative, matches the exchange & TMU). For gold/silver CFDs every open is taken from the configured Futures contract and translated to spot, exactly like the zones.")
+     tooltip="ICT True Opens, drawn 1:1 with TMU. 00:00 / 09:30 NY and the 90m Cycle Open (C.O.) are captured intraday; W/M/Y are the opens of the exchange's week / month / year (the chart's own bars; request.security for the metals reference or charts at / above the period). For gold/silver CFDs every open is taken from the configured Futures contract and translated to spot, exactly like the zones.")
 i_on_gaps     = input.bool(true,  "Opening Gaps (NWOG/NDOG)",   group=grpFEAT)
 i_on_sl       = input.bool(true,  "Projected Liquidity",        group=grpFEAT,
      tooltip="Untaken session (Asia / London / NY AM / NY PM; optional 90m cycles and 30m candles) and previous Day / Week / Month highs & lows that are PROJECTED: their extreme did NOT reach the mid of a PO3 level band (RH/RL ±DR/9, FCL and EQ ±DR/27, repeated into the adjacent ranges). Solid = outside every level (strongest magnet); dashed = inside a level but short of its mid. A high/low that reached its band's mid was respected and is not shown. Price returns to take projected liquidity and enter the range. With Sweep States a wick marks it Just Swept (dotted) and a 15m close beyond purges it; without, a wick deletes it.")
@@ -2454,9 +2459,20 @@ f_pl_period(2, _pl_chM, _pl_m_ok, "M", i_pl_m_col, 2)
 _el_on_1h = i_show_el and i_el_use_1h and tf_secs <= 3600
 _el_on_4h = i_show_el and i_el_use_4h and tf_secs <= 14400
 _el_on_1d = i_show_el and i_el_use_1d and tf_secs <= 86400
-[ph_1h, pl_1h, ph_1h_t] = request.security(syminfo.tickerid, _el_on_1h ? "60"  : timeframe.period, [ta.pivothigh(high, i_el_lb, i_el_lb)[1], ta.pivotlow(low, i_el_lb, i_el_lb)[1], time[i_el_lb + 1]], lookahead=barmerge.lookahead_off)
-[ph_4h, pl_4h, ph_4h_t] = request.security(syminfo.tickerid, _el_on_4h ? "240" : timeframe.period, [ta.pivothigh(high, i_el_lb, i_el_lb)[1], ta.pivotlow(low, i_el_lb, i_el_lb)[1], time[i_el_lb + 1]], lookahead=barmerge.lookahead_off)
-[ph_1d, pl_1d, ph_1d_t] = request.security(syminfo.tickerid, _el_on_1d ? "D"   : timeframe.period, [ta.pivothigh(high, i_el_lb, i_el_lb)[1], ta.pivotlow(low, i_el_lb, i_el_lb)[1], time[i_el_lb + 1]], lookahead=barmerge.lookahead_off)
+// v28.3 PERF: each EL request runs only inside the `if` of its enabled TF (Pine v6 dynamic
+//  request), so a disabled or skipped TF loads no series at all (v28.2 requested the chart TF).
+float ph_1h = na, float pl_1h = na, int ph_1h_t = na
+float ph_4h = na, float pl_4h = na, int ph_4h_t = na
+float ph_1d = na, float pl_1d = na, int ph_1d_t = na
+if _el_on_1h
+    [_e1a, _e1b, _e1c] = request.security(syminfo.tickerid, "60", [ta.pivothigh(high, i_el_lb, i_el_lb)[1], ta.pivotlow(low, i_el_lb, i_el_lb)[1], time[i_el_lb + 1]], lookahead=barmerge.lookahead_off)
+    ph_1h := _e1a, pl_1h := _e1b, ph_1h_t := _e1c
+if _el_on_4h
+    [_e4a, _e4b, _e4c] = request.security(syminfo.tickerid, "240", [ta.pivothigh(high, i_el_lb, i_el_lb)[1], ta.pivotlow(low, i_el_lb, i_el_lb)[1], time[i_el_lb + 1]], lookahead=barmerge.lookahead_off)
+    ph_4h := _e4a, pl_4h := _e4b, ph_4h_t := _e4c
+if _el_on_1d
+    [_eda, _edb, _edc] = request.security(syminfo.tickerid, "D", [ta.pivothigh(high, i_el_lb, i_el_lb)[1], ta.pivotlow(low, i_el_lb, i_el_lb)[1], time[i_el_lb + 1]], lookahead=barmerge.lookahead_off)
+    ph_1d := _eda, pl_1d := _edb, ph_1d_t := _edc
 _new_ph1 = not na(ph_1h) and (na(ph_1h[1]) or ph_1h != ph_1h[1])
 _new_pl1 = not na(pl_1h) and (na(pl_1h[1]) or pl_1h != pl_1h[1])
 _new_ph4 = not na(ph_4h) and (na(ph_4h[1]) or ph_4h != ph_4h[1])
@@ -2567,9 +2583,30 @@ f_ohl_kind(float o, float h, float l, float c) =>
 //  this they were drawn at futures prices, ~basis too high → off-screen).
 //  Use met_ref_armed (SIMPLE bool) — request.security's symbol arg can't be a series.
 _open_sym = met_ref_armed ? met_ref_sym : syminfo.tickerid
-open_wk = request.security(_open_sym, "W",   open, lookahead = barmerge.lookahead_on) - met_spread
-open_mo = request.security(_open_sym, "M",   open, lookahead = barmerge.lookahead_on) - met_spread
-open_yr = request.security(_open_sym, "12M", open, lookahead = barmerge.lookahead_on) - met_spread
+// v28.3 PERF: on the chart's own symbol below the period, the W / M / Y open is the open of the
+//  chart bar where the exchange's week / month / year changes (the same bars v28.2 anchors the
+//  lines on), so no request; the requests stay for the metals reference and charts ≥ the
+//  period. The first, partial period on the chart has no open (na) instead of the request's.
+_tf_s_op = timeframe.in_seconds()
+_req_wk = met_ref_armed or _tf_s_op >= timeframe.in_seconds("W")
+_req_mo = met_ref_armed or _tf_s_op >= timeframe.in_seconds("M")
+_req_yr = met_ref_armed or _tf_s_op >= timeframe.in_seconds("12M")
+var float _own_wk = na, var float _own_mo = na, var float _own_yr = na
+if timeframe.change("W") and bar_index > 0
+    _own_wk := open
+if timeframe.change("M") and bar_index > 0
+    _own_mo := open
+if timeframe.change("12M") and bar_index > 0
+    _own_yr := open
+float open_wk = _own_wk - met_spread
+float open_mo = _own_mo - met_spread
+float open_yr = _own_yr - met_spread
+if _req_wk
+    open_wk := request.security(_open_sym, "W",   open, lookahead = barmerge.lookahead_on) - met_spread
+if _req_mo
+    open_mo := request.security(_open_sym, "M",   open, lookahead = barmerge.lookahead_on) - met_spread
+if _req_yr
+    open_yr := request.security(_open_sym, "12M", open, lookahead = barmerge.lookahead_on) - met_spread
 // 00:00 / 09:30 NY opens: the chart's own open, already in spot space (matches
 //  the zones). No spread offset — otherwise they'd sit basis-high off the zones.
 //  09:30 uses a MINUTE-OF-DAY crossing (first bar at/after 09:30 NY) so it fires
@@ -2753,7 +2790,20 @@ var label ohl_live_s = na
 // The sub-bars are requested (Pine v6 dynamic request in a local scope) and walked ONLY while
 //  Session OH/OL is on. It is off by default, and the ohs_* state is read nowhere else, so
 //  with it off there is no lower-TF feed, no 5 arrays per bar and no per-bar loop.
-if _ohl_s_ok
+// v28.3 PERF: when the chart's bars already align (_ohl_ltf is the chart TF: 1-30m charts that
+//  divide 30, seconds charts), the one sub-bar IS the chart bar: it is used directly, no request.
+if _ohl_s_ok and _ohl_ltf == timeframe.period
+    _sj = f_ohl_sid(ny_mins >= 1140 ? ny_mins - 1140 : ny_mins + 300)
+    if _sj != ohs_sid
+        if ohs_full and ohs_sid >= 0
+            f_ohl_scoped(ohl_arr_s, f_ohl_kind(ohs_o, ohs_h, ohs_l, ohs_c), ohs_t, ohs_h, ohs_l, f_ohl_stag(ohs_sid), i_ohl_s_col, 3, 0.0)
+        ohs_o := open, ohs_h := high, ohs_l := low, ohs_t := time
+        ohs_full := ohs_seen, ohs_sid := _sj
+    else
+        ohs_h := math.max(ohs_h, high), ohs_l := math.min(ohs_l, low)
+    ohs_c := close
+    ohs_seen := true
+else if _ohl_s_ok
     [_sb_t, _sb_o, _sb_h, _sb_l, _sb_c] = request.security_lower_tf(syminfo.tickerid, _ohl_ltf, [time, open, high, low, close])
     _sb_n = array.size(_sb_t)
     if _sb_n > 0
