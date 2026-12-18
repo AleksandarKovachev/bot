@@ -106,6 +106,16 @@ ATR(14) and the gap's two bars are then the chart's own bars; 1m is the validate
 candle closes with the bar that reaches its end, so a candle whose last minute is missing has no
 close and no purge.
 
+ICT PO3 v28.5 (`reference/ICT PO3 v28.5.txt`) draws both setups on TradingView: master switch
+"Setups (Po43)" in the Features group, then Purge & Revert / Sweep Reversal in "🎯 Setups (Po43)".
+It runs these rules on the chart's own bars (charts whose bar divides 30 minutes) with its own
+level book (sessions, 90m cycles, PD / PPD / PW, the last 3 finished 30m candles; no 15m
+swings), settles each setup two bars after its decision (when its entry gap is final), and shows
+a LONG / SHORT bubble at the extreme with the details on hover, four setup rows on top of the
+Liquidity Table and the alerts Setup Long / Short / Filled. `python -m po3bt.setup_parity`
+checks an export against this engine bar by bar ([docs/parity.md](parity.md)); the first full
+export check of v28.5 is still to be run.
+
 `python -m po3bt.cfd.matrix_report` backtests every variant of `matrix_grid()` (setup x
 confirmation x SMT x A / M phase x order flow x gap or market entry x T1 / T2 plan or 2R) the
 same way as the pattern report. Its last 4 weeks hold the replay days, so its numbers are

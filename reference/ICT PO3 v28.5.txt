@@ -960,8 +960,9 @@
 //     after a close beyond; it re-arms when its stop trades. Sweep Reversal: one armed level per
 //     session block and side (the deepest swept), a close back inside decides; it re-arms only after
 //     a filled setup was stopped, which also leaves a failed level. Stop = the extreme ± 0.2 ATR(14).
-//   • A label at the extreme per setup (type, cycle, time, the level, the 30m third of the extreme,
-//     macro, the 90m order flow, the entry and its status); the Liquidity Table gains the Setup /
+//   • A LONG / SHORT bubble at the extreme per setup, its details on hover (type, cycle, time, the
+//     level, the 30m third of the extreme, macro, the 90m order flow, the entry and its status;
+//     "Labels: Full text" writes them on the chart instead); the Liquidity Table gains the Setup /
 //     Entry / Prev cycle / Sweep (armed) rows; alerts Setup Long / Setup Short / Setup Filled.
 // ═══════════════════════════════════════
 indicator("ICT PO3 Streamlined v28.5", overlay=true,
@@ -1246,6 +1247,8 @@ i_su_pr  = input.bool(true, "Purge & Revert", group=grpSU, active=i_on_su,
      tooltip="Po43's Purge & Revert: a London / NY AM / NY PM 90-minute cycle takes the previous cycle's high (short) or low (long), then confirms before the cycle ends (the first of a close past the last swing and a close back inside). Information, not a signal. Runs on charts whose bar divides 30 minutes (30s to 30m).")
 i_su_sr  = input.bool(true, "Sweep Reversal", group=grpSU, active=i_on_su,
      tooltip="Po43's Sweep Reversal: a session / cycle / day / 30m level (or a failed one) is swept and a close comes back inside. One armed level per session block and side. Information, not a signal. Runs on charts whose bar divides 30 minutes (30s to 30m).")
+i_su_lbl = input.string("Bubble (hover for details)", "Labels", options=["Bubble (hover for details)", "Full text"], group=grpSU, active=i_on_su,
+     tooltip="Bubble: a small LONG / SHORT label at the setup's extreme; hover it for the setup, the level, the phase, the entry and its status. Full text: all of it written on the chart.")
 i_su_max = input.int(10, "Labels kept", minval=1, maxval=50, group=grpSU, active=i_on_su,
      tooltip="How many of the newest setup labels stay on the chart (they share the 500-label limit).")
 
@@ -2794,7 +2797,9 @@ f_su_text(SuLive lv) =>
 f_su_new(int typ, int d, int pbi, float ext, int ext_t, int ext_cs, bool ext_mac, string lvl, float lpx, int flow, string cyc, int blk_end) =>
     [_t1, _t1n] = f_su_t1(d, close)
     SuLive _lv = SuLive.new(typ = typ, dir = d, dbi = bar_index, dt = time_close, pbi = pbi, blk_end = blk_end, ext = ext, ext_t = ext_t, ext_cs = ext_cs, ext_mac = ext_mac, stop = ext - d * 0.2 * su_atr, t1 = _t1, t1n = _t1n, lvl = lvl, lpx = lpx, ids = array.new_int(), nms = array.new_string(), cyc = cyc, flow = flow)
-    _lv.lb := label.new(ext_t, ext, f_su_text(_lv), xloc = xloc.bar_time, style = d > 0 ? label.style_label_up : label.style_label_down, color = d > 0 ? color.new(#26A69A, 10) : color.new(#EF5350, 10), textcolor = color.white, size = size.small, textalign = text.align_left)
+    string _tx = f_su_text(_lv)
+    bool _full = i_su_lbl == "Full text"
+    _lv.lb := label.new(ext_t, ext, _full ? _tx : d > 0 ? "LONG" : "SHORT", xloc = xloc.bar_time, style = d > 0 ? label.style_label_up : label.style_label_down, color = d > 0 ? color.new(#26A69A, 10) : color.new(#EF5350, 10), textcolor = color.white, size = _full ? size.small : size.tiny, textalign = _full ? text.align_left : text.align_center, tooltip = _tx)
     array.push(su_lbls, _lv.lb)
     if array.size(su_lbls) > i_su_max
         label.delete(array.shift(su_lbls))
@@ -3111,7 +3116,10 @@ if su_on and barstate.isconfirmed
             string _sig = str.tostring(_lv.state) + "/" + str.tostring(_lv.gap_t) + "/" + str.tostring(_lv.fill_t) + "/" + str.tostring(_lv.end_t) + "/" + str.tostring(_lv.t1_t)
             if _sig != _lv.sig
                 _lv.sig := _sig
-                label.set_text(_lv.lb, f_su_text(_lv))
+                string _tx = f_su_text(_lv)
+                label.set_tooltip(_lv.lb, _tx)
+                if i_su_lbl == "Full text"
+                    label.set_text(_lv.lb, _tx)
             if _lv.dbi < bar_index - 2 and (_lv.state == 4 or time >= _lv.blk_end)
                 array.remove(su_lives, i)
 
