@@ -185,6 +185,9 @@ matched setups (all 16, `tests/replay`):
 | SR: a reclaim and a close past the latest swing (gives Dec. 16 10:02) | 8 |
 | SR: a reclaim and an SMT since the sweep (30m+ SMT) | 9 (7) |
 | SR: slot named by its first level ("AM A L +5" = the first of 6 swept) | 8 |
+| SR / P&R: after the reclaim, wait for a bar with a new SMT (ours; theirs 09:12 and 09:24 sit on one) | 7 / 5 |
+| SR: no reclaim on the bar that makes the extreme (Dec. 16 then 10:00, but in AM M, T1 PPD H, no gap) | 10, 2180 setups |
+| the entry gap only up to the decision bar (no 2-bar look-ahead) / up to 1 bar after | 7 / 7 |
 | current without the 15m swing levels | 9 + Dec. 11 08:24 but its entry, 2291 setups (2449 with) |
 
 So the rules stay. Across the 16 screenshot setups on replayable days, 10 are reproduced at the
