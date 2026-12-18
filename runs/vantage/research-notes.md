@@ -204,6 +204,24 @@ committed in this commit's parent plus a scoring runner, for exactly these five 
 - Reported as description only (no pass / fail): each year and each index.
 - Dec. 9-17, 2026 is also unseen; it is kept for replays of the Dec. 14-17 screenshots.
 
+### Result (run once, 2026-12-18; `python -m po3bt.cfd.holdout_report`, `runs/vantage/holdout/`)
+
+**No candidate passes. All five lose at 1x cost over the six unseen years.**
+
+| # | 1x: trades, mean R | 2x mean R | baseline | passed |
+| --- | --- | --- | --- | --- |
+| P1 checklist, no filters, 2R | 4,553, -0.025 R | -0.061 R | -0.004 R | no |
+| P2 London sweep + SMT, 2R | 1,239, -0.102 R | -0.126 R | -0.108 R | no |
+| M1 P&R, MSS, 30M+ SMT, A/M, market, 2R | 13,603, -0.058 R | -0.099 R | -0.074 R | no |
+| M2 Sweep Reversal, A/M, gap entry, 2R | 15,066, -0.142 R | -0.180 R | -0.107 R | no |
+| M3 Sweep Reversal, A/M, market, plan | 44,392, -0.131 R | -0.167 R | -0.135 R | no |
+
+By year (1x, description): P1 -0.09 to +0.04 (positive only in 2024 and 2025), P2 -0.24 to
++0.03, M1 -0.12 to -0.00 (never positive), M2 / M3 -0.21 to -0.09 (never positive). Every index
+is negative for every candidate. The 14-week results that chose them (+0.18 R, +0.39 R on the
+4 weeks) were noise: on six years the same rules lose about what their costs and random
+direction lose.
+
 ## What this says
 
 Nothing here is a validated trading pattern. 14 weeks is a short sample, and the holdout fell
