@@ -224,6 +224,9 @@ direction lose.
 
 ## What this says
 
+The Liquidity Sweeper is built into ICT PO3 v28.3 (Projected Liquidity) as chart context; the
+clean test above says its setups are not a signal on their own.
+
 Nothing here is a validated trading pattern. 14 weeks is a short sample, and the holdout fell
 in a different market (from their October highs NAS100 fell about 20 %, the S&P 500 and the Dow
 11-13 %): no candidate is significant

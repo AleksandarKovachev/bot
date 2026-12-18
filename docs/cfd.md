@@ -84,6 +84,13 @@ window) and purge (the first 15m close beyond it), so its state is untapped, jus
 purged; `liquidity_table` gives the Po43 LIQUIDITY rows, `correlate_sweeps` / `smt_mark` the
 correlated market's check (only one of the two swept the level: a possible SMT).
 
+On the chart the Sweeper lives in ICT PO3 v28.3's Projected Liquidity (`reference/ICT PO3
+v28.3.txt`), ported in `po3bt.indicator.liquidity`: Asia 18:00, NY AM / NY PM, optional 90m
+cycles and 30m candles, sweep states (a wick: Just Swept, dotted; a 15m close beyond: Purged),
+Nearest Only for the D / W / M levels and an optional liquidity table; respected levels stay
+hidden. `python -m po3bt.liquidity_parity FILE` checks a TradingView export against the port
+([docs/parity.md](parity.md)).
+
 `po3bt.cfd.matrix` finds the two setups of the Po43 indicator on that book: Purge & Revert (a
 London / NY AM / NY PM 90m cycle takes the previous cycle's high or low, then the first of an
 MSS and a reclaim that follows a close beyond) and Sweep Reversal (one armed level per session
