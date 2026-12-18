@@ -121,3 +121,20 @@ Some TradingView versions leave Data Window-only plots out of the export. The to
 with "lacks the columns PX …". In the `plot(...)` lines under "PARITY EXPORT" in each indicator
 (three in ICT PO3, four in ICT SMT), temporarily change `display=display.data_window` to
 `display=display.all`, export again, and then change it back.
+
+## Projected Liquidity (ICT PO3 v28.3)
+
+ICT PO3 v28.3 adds four more hidden plots: `PX liq_hi` and `PX liq_lo` (the nearest untapped
+projected high above / low below, empty when there is none) and `PX liq_swept_hi` /
+`PX liq_swept_lo` (how many projected levels are "Just Swept"). They are checked on their own,
+with only ICT PO3 on the chart:
+
+1. Open a 1m chart of a Vantage index CFD (e.g. NAS100ft) and add ICT PO3 v28.3.
+2. In its settings turn on **Parity export** and turn off **Engineered Liquidity (MTF)** (its 1D
+   swings come from history before the export, which the port cannot see). Leave every other
+   liquidity input as you use it.
+3. Export the chart data as above.
+4. Run `uv run python -m po3bt.liquidity_parity FILE --tf 1m`. It runs the port on the export's
+   own bars with the export's dealing range (`PX dr_low` / `PX dr_range`), skips the first 1440
+   computed bars (`--skip`: levels older than the export are still missing from the port there)
+   and prints the mismatches per plot with the first bars that differ; exit code 1 when any.
