@@ -881,6 +881,8 @@
 //     at its session's end, unless another source printed the same price).
 //   • Nearest Only (D / W / M, default on): of the untaken previous Day / Week / Month levels
 //     only the nearest high above and low below are drawn (the others come back later).
+//   • Liquidity Table (off by default): the day's PD / PPD / PW / Asia / London / NY AM / NY PM
+//     (+ 90m cycles) highs and lows with ✓ hh:mm once taken, on the New York trading day.
 //   • Alerts: "Liquidity Taken" now fires on the sweep; new "Liquidity Purged (High / Low)".
 //   • Parity export: + PX liq_hi / liq_lo (nearest untapped projected high / low) and
 //     PX liq_swept_hi / lo (swept counts) for po3bt.liquidity_parity.
@@ -1120,6 +1122,9 @@ i_sw_keep    = input.int(6, "Keep", minval=1, maxval=20, group=grpSL, inline="sw
      tooltip="Untapped → Just Swept → Purged. A wick beyond a level no longer deletes it: the line turns dotted and its label reads '· Just Swept'. A 15-minute close beyond it (charts of 15m and above: the bar close) PURGES it (deleted). Swept levels leave at the end of the New York trading day (17:00 NY). Keep = swept levels kept per side, Projected and Engineered each (30m levels not counted). Off = v28.2: a wick deletes the level.", active=(i_on_sl or i_on_el) and i_sw_states)
 i_nearest    = input.bool(true, "Nearest Only (D / W / M)", group=grpSL, active=i_on_sl,
      tooltip="Of the untaken previous Day / Week / Month levels, draw only the nearest high above and the nearest low below price, per period. The others stay stored and are drawn again once the nearer one is swept.")
+i_tb         = input.bool(false, "Liquidity Table", group=grpSL, inline="tb", active=i_on_sl)
+i_tb_pos     = input.string("Bottom Right", "", options=["Top Right", "Bottom Right", "Bottom Left", "Top Left"], group=grpSL, inline="tb",
+     tooltip="The day's liquidity map (New York trading day, 18:00 → 17:00): PD, PPD, PW, Asia, London, NY AM, NY PM (+ the 90m cycles when they are on), each high / low with ✓ hh:mm (NY) once a wick took it — PD / PPD / PW from the day's open, the others once their window ended. Respected levels are listed too. Drawn on the last bar only.", active=i_on_sl and i_tb)
 i_max_sl     = input.int(8, "Max levels (per source, each side)", minval=1, maxval=30, group=grpSL,
      tooltip="How many untaken projected highs and lows to keep per enabled source. Older ones drop off as new ones form.", active=i_on_sl)
 i_sl_labels  = input.bool(true, "Date Labels", group=grpSL,
@@ -2221,6 +2226,46 @@ if _sw_new_day
     f_sw_clear(esh_px, esh_ln, esh_lb, esh_ex)
     f_sw_clear(esl_px, esl_ln, esl_lb, esl_ex)
 
+// ── v28.3 Liquidity Table: the day's rows (po3bt.indicator.sweeper.liquidity_table) ─────
+//  Rows: 0 PD, 1 PPD, 2 PW, 3 Asia, 4 LO A, 5 LO M, 6 London, 7 LO D, 8 AM A, 9 AM M, 10 AM D,
+//  11 NY AM, 12 PM A, 13 PM M, 14 PM D, 15 NY PM. A row is ready once its window ended (PD /
+//  PPD / PW at the day's open); its taken time is the first bar from then on beyond it. Its own
+//  day / week trackers on the New York trading day, so it does not depend on the line stores.
+var string[] tb_name = array.from("PD", "PPD", "PW", "Asia", "LO A", "LO M", "London", "LO D", "AM A", "AM M", "AM D", "NY AM", "PM A", "PM M", "PM D", "NY PM")
+var int[]   _cyc_row = array.from(4, 5, 7, 8, 9, 10, 12, 13, 14)
+var float[] tb_h  = array.new_float(16, na), var float[] tb_l  = array.new_float(16, na)
+var int[]   tb_ht = array.new_int(16, 0),    var int[]   tb_lt = array.new_int(16, 0)
+var bool[]  tb_ok = array.new_bool(16, false)
+var float td_h = na, var float td_l = na, var bool td_full = false
+var float tw_h = na, var float tw_l = na, var bool tw_full = false, var int tb_wd = 0
+var float pd_h = na, var float pd_l = na, var bool pd_ok = false
+var float ppd_h = na, var float ppd_l = na, var bool ppd_ok = false
+var float pw_h = na, var float pw_l = na, var bool pw_ok = false
+f_tb_set(int r, float h, float l) =>
+    if i_tb
+        array.set(tb_h, r, h), array.set(tb_l, r, l), array.set(tb_ht, r, 0), array.set(tb_lt, r, 0)
+        array.set(tb_ok, r, not na(h))
+    r
+if i_tb and i_show_sl
+    if _sw_new_day
+        ppd_h := pd_h, ppd_l := pd_l, ppd_ok := pd_ok
+        pd_h := td_h, pd_l := td_l, pd_ok := td_full
+        _wd = dayofweek(time + 25200000, "America/New_York")
+        if _wd < tb_wd
+            pw_h := tw_h, pw_l := tw_l, pw_ok := tw_full
+            tw_h := na, tw_l := na, tw_full := true
+        tb_wd := _wd
+        td_h := na, td_l := na, td_full := true
+        for r = 3 to 15
+            int _s = r
+            array.set(tb_ok, r, false)
+            _s
+        f_tb_set(0, pd_ok ? pd_h : na, pd_l)
+        f_tb_set(1, ppd_ok ? ppd_h : na, ppd_l)
+        f_tb_set(2, pw_ok ? pw_h : na, pw_l)
+    td_h := na(td_h) ? high : math.max(td_h, high), td_l := na(td_l) ? low : math.min(td_l, low)
+    tw_h := na(tw_h) ? high : math.max(tw_h, high), tw_l := na(tw_l) ? low : math.min(tw_l, low)
+
 // ── Sources: sessions (Projected) ──────────────────────────────────────
 //  At the first bar after a session window the accumulated H/L (and the time of the bar
 //  that made each) is offered to f_pl_add. Windows are the inputs in the group.
@@ -2262,6 +2307,7 @@ if i_show_sl and i_sl_asia
             a_t := time
     else if not na(a_hi)
         f_pl_sess("Asia", a_hi, a_lo, a_hi_t, a_lo_t, a_t, i_sl_asia_col, 0)
+        f_tb_set(3, a_hi, a_lo)
         a_hi := na, a_lo := na, a_t := 0
 if i_show_sl and i_sl_london
     if in_london
@@ -2273,6 +2319,7 @@ if i_show_sl and i_sl_london
             l_t := time
     else if not na(l_hi)
         f_pl_sess("London", l_hi, l_lo, l_hi_t, l_lo_t, l_t, i_sl_london_col, 0)
+        f_tb_set(6, l_hi, l_lo)
         l_hi := na, l_lo := na, l_t := 0
 if i_show_sl and i_sl_ny
     if in_ny
@@ -2284,6 +2331,7 @@ if i_show_sl and i_sl_ny
             n_t := time
     else if not na(n_hi)
         f_pl_sess("NY AM", n_hi, n_lo, n_hi_t, n_lo_t, n_t, i_sl_ny_col, 0)
+        f_tb_set(11, n_hi, n_lo)
         n_hi := na, n_lo := na, n_t := 0
 if i_show_sl and i_sl_nypm
     if in_nypm
@@ -2295,6 +2343,7 @@ if i_show_sl and i_sl_nypm
             m_t := time
     else if not na(m_hi)
         f_pl_sess("NY PM", m_hi, m_lo, m_hi_t, m_lo_t, m_t, i_sl_nypm_col, 0)
+        f_tb_set(15, m_hi, m_lo)
         m_hi := na, m_lo := na, m_t := 0
 
 // ── Sources: 90m cycles + 30m candles (Projected, v28.3) ──────────────
@@ -2309,6 +2358,7 @@ if i_show_sl and i_pl_cyc
     if _yk != y_k
         if y_k >= 0 and not na(y_hi)
             f_pl_sess(array.get(_cyc_names, y_k), y_hi, y_lo, y_hi_t, y_lo_t, y_t, i_pl_cyc_col, 0)
+            f_tb_set(array.get(_cyc_row, y_k), y_hi, y_lo)
         y_hi := na, y_lo := na, y_t := 0, y_k := _yk
     if _yk >= 0
         if na(y_hi) or high > y_hi
@@ -2458,6 +2508,44 @@ liq_purged_hi = _pg_hi > 0
 liq_purged_lo = _pg_lo > 0
 if barstate.islast
     f_sw_extend(psh_ln, psh_lb), f_sw_extend(psl_ln, psl_lb), f_sw_extend(esh_ln, esh_lb), f_sw_extend(esl_ln, esl_lb)
+
+// Liquidity Table: taken times (every bar while on), cells (last bar only).
+if i_tb and i_show_sl
+    for r = 0 to 15
+        int _s = r
+        if array.get(tb_ok, r)
+            if array.get(tb_ht, r) == 0 and high > array.get(tb_h, r)
+                array.set(tb_ht, r, time)
+            if array.get(tb_lt, r) == 0 and low < array.get(tb_l, r)
+                array.set(tb_lt, r, time)
+            _s := r
+        _s
+var table _tb = table.new(i_tb_pos == "Top Right" ? position.top_right : i_tb_pos == "Bottom Left" ? position.bottom_left : i_tb_pos == "Top Left" ? position.top_left : position.bottom_right, 3, 17, border_width=1, border_color=color.new(color.gray, 70))
+f_tb_cell(float p, int t) =>
+    na(p) ? "" : str.tostring(p, format.mintick) + (t > 0 ? " ✓" + str.format_time(t, "HH:mm", "America/New_York") : "")
+if i_tb and i_show_sl and barstate.islast
+    _bg = color.new(color.black, 20)
+    _done = color.new(color.teal, 55)
+    table.cell(_tb, 0, 0, "LIQUIDITY", text_color=color.white, text_size=size.tiny, bgcolor=_bg)
+    table.cell(_tb, 1, 0, "High", text_color=color.white, text_size=size.tiny, bgcolor=_bg)
+    table.cell(_tb, 2, 0, "Low (✓ = taken)", text_color=color.white, text_size=size.tiny, bgcolor=_bg)
+    int _row = 1
+    for r = 0 to 15
+        int _s = r
+        _cyc = r == 4 or r == 5 or r == 7 or r == 8 or r == 9 or r == 10 or r == 12 or r == 13 or r == 14
+        if array.get(tb_ok, r) and (i_pl_cyc or not _cyc)
+            _ht = array.get(tb_ht, r), _lt = array.get(tb_lt, r)
+            table.cell(_tb, 0, _row, array.get(tb_name, r), text_color=color.white, text_size=size.tiny, bgcolor=_bg)
+            table.cell(_tb, 1, _row, f_tb_cell(array.get(tb_h, r), _ht), text_color=color.white, text_size=size.tiny, bgcolor=_ht > 0 ? _done : _bg)
+            table.cell(_tb, 2, _row, f_tb_cell(array.get(tb_l, r), _lt), text_color=color.white, text_size=size.tiny, bgcolor=_lt > 0 ? _done : _bg)
+            _row += 1
+            _s := r
+        _s
+    if _row < 17
+        for k = _row to 16
+            int _s = k
+            table.cell(_tb, 0, k, ""), table.cell(_tb, 1, k, ""), table.cell(_tb, 2, k, "")
+            _s
 
 // (g_new_day — the first bar of a new NY calendar day — lives in the shared NY clock.)
 
