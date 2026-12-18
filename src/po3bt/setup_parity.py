@@ -11,7 +11,9 @@ Bar-for-bar parity of ICT PO3 v28.5's Purge & Revert / Sweep Reversal with the e
   direction, 9 for both directions, else 0; PX entry_pr / PX entry_sr: the limit on the bar
   that settles the setup (two bars after the decision, when its entry gap is final).
 
-The engine runs on the export's own bars (any length that divides 30 minutes) with the Sweeper
+Only the day levels are required; the book and setup columns are compared when the export has
+them (a setup type that was off has an empty plot). The engine runs on the export's own bars
+(any length that divides 30 minutes) with the Sweeper
 without the 15m swings and no correlated market (SMT is not in PO3). The first trading day is
 not compared (the indicator's accumulators start mid-window). A Sweep Reversal that Pine
 decides one or two bars after the engine, because a fill and stop only the settle can see
@@ -60,8 +62,8 @@ def parse_tf(text: str) -> int:
 
 
 def read_setup_export(path: Path) -> pd.DataFrame:
-    """The export as ts, open, high, low, close, the day, book and (present) setup columns,
-    sorted by ts."""
+    """The export as ts, open, high, low, close, the day columns and the book and setup columns
+    it has (they are compared when present), sorted by ts."""
     try:
         raw = pd.read_csv(path, encoding="utf-8-sig", float_precision="round_trip")
     except pd.errors.EmptyDataError:
@@ -69,8 +71,7 @@ def read_setup_export(path: Path) -> pd.DataFrame:
     except (pd.errors.ParserError, UnicodeDecodeError) as exc:
         raise ExportError(f"{path} is not a CSV export: {exc}") from None
     raw.columns = [str(name).strip() for name in raw.columns]
-    missing = [name for name in ("time", *OHLC_COLUMNS, *DAY_PX, *BOOK_PX)
-               if name not in raw.columns]  # fmt: skip
+    missing = [name for name in ("time", *OHLC_COLUMNS, *DAY_PX) if name not in raw.columns]
     if missing:
         raise ExportError(f"{path} lacks the columns {', '.join(missing)}: add ICT PO3 v28.5, "
                           "turn on its 'Parity export' input and a setup (docs/parity.md)")  # fmt: skip
@@ -177,7 +178,7 @@ def compare_setups(tv: pd.DataFrame, port: pd.DataFrame, tick: float, skip: int)
     later = np.flatnonzero(day > day[0])
     first_ts = int(both["ts"].iloc[later[0]]) if len(later) else int(both["ts"].iloc[-1]) + 1
     both = both[both["ts"] >= first_ts].iloc[skip:].reset_index(drop=True)
-    columns = ["book_hi", "book_lo"]
+    columns = [c for c in ("book_hi", "book_lo") if c in tv.columns and tv[c].notna().any()]
     for name in ("pr", "sr"):
         if f"setup_{name}" in tv.columns and tv[f"setup_{name}"].notna().any():
             columns += [f"setup_{name}"] + ([f"entry_{name}"] if f"entry_{name}" in tv else [])

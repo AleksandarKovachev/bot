@@ -166,6 +166,23 @@ def test_a_setup_type_that_was_off_is_not_compared(tmp_path):
     assert "setup_pr" not in report["mismatches"] and "entry_pr" not in report["mismatches"]
 
 
+def test_an_export_with_only_the_day_levels_still_checks_them(tmp_path, capsys):
+    columns = (*BOOK_PX, *(t for pair in SETUP_PX.values() for t in pair))
+    good = export(tmp_path, purge_day(), 60, drop=columns)
+    tv = read_setup_export(good)
+
+    report = compare_setups(tv, port_setups(tv, 60), 0.01, 0)
+
+    assert report["mismatches"] == {} and report["bars"] > 0
+    assert main([str(good), "--tf", "1m"]) == 0
+    sub = tmp_path / "bad"
+    sub.mkdir()
+    bad = export(sub, purge_day(), 60, drop=columns,
+                 change=(ny("2026-12-03", "09:00"), "PX pd_h", 1.0))  # fmt: skip
+    assert main([str(bad), "--tf", "1m"]) == 1
+    assert "pd_h" in capsys.readouterr().out
+
+
 @pytest.mark.parametrize(("dirs", "code"), [([], 0), ([1], 1), ([-1], -1), ([1, 1], 2),
                                             ([-1, -1], -2), ([1, -1], 9)])  # fmt: skip
 def test_setup_codes(dirs, code):

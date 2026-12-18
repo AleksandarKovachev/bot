@@ -162,7 +162,8 @@ hidden plots are checked with `po3bt.setup_parity`, with only ICT PO3 on the cha
    compared), turn off **Engineered Liquidity (MTF)**, and leave every other input at its
    default (sessions Asia 18:00, London, NY AM, NY PM; the setups' level book runs the
    sessions, 90m cycles and 30m candles itself, shown or not).
-3. Export the chart data as above.
+3. Export the chart data as above. Only the day-level columns are required; the book and setup
+   columns are compared when the export has them.
 4. Run `uv run python -m po3bt.setup_parity FILE --tf 1m` (the chart's bar length: `30s`, `5m`
    ...). The engine runs on the export's own bars, with the day levels of the export
    (`PX pd_h` ...), the Sweeper without 15m swings, and no correlated market (PO3 has none).
