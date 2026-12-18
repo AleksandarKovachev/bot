@@ -90,3 +90,16 @@ def test_an_empty_level_equals_an_empty_level(tmp_path):
     tv = read_liquidity_export(export(tmp_path, bars()))
     assert tv["liq_hi"].isna().any() and math.isnan(tv["liq_hi"].iloc[0])
     assert report["mismatches"]["liq_hi"] == 0
+
+
+def test_the_port_runs_without_the_week_like_the_export():
+    # Three weeks of hourly bars: the second (full) week's high 97 would be the third week's PW.
+    start = int(datetime(2026, 1, 5, 0, tzinfo=NY).timestamp())  # Monday (a partial first week)
+    ts = np.arange(start, start + 18 * 86400, 3600, dtype=np.int64)
+    high = np.where(ts == int(datetime(2026, 1, 14, 10, tzinfo=NY).timestamp()), 97.0, 89.5)
+    tv = pd.DataFrame({"ts": ts, "open": 89.0, "high": high, "low": 88.5, "close": 89.0,
+                       "dr_low": 81.0, "dr_range": 27.0})  # fmt: skip
+
+    port = port_liquidity(tv, 3600, "index", 0.01, LiquidityCfg(sessions=(), day=False))
+
+    assert port["liq_hi"].isna().all()  # no PW: v28.4 takes it from a weekly request

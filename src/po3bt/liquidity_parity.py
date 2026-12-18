@@ -4,8 +4,9 @@ Bar-for-bar parity of ICT PO3 v28.3's Projected Liquidity with the port
 (po3bt.indicator.liquidity), through the indicator's hidden PX plots: PX liq_hi / PX liq_lo
 (the nearest untapped projected high / low, na when none) and PX liq_swept_hi / PX liq_swept_lo
 (the swept counts). The port runs on the export's own bars with the export's dealing range
-(PX dr_low / PX dr_range), so no other data is needed. Export with "Parity export" on and
-Engineered Liquidity off (its 1D swings come from history beyond the export); --skip drops the
+(PX dr_low / PX dr_range), so no other data is needed. Export with "Parity export" on,
+Engineered Liquidity and Prev. Week off (both come from requests over history beyond the
+export); --skip drops the
 first computed bars, where levels older than the export are still missing from the port.
 docs/parity.md says how to export.
 """
@@ -57,9 +58,10 @@ def read_liquidity_export(path: Path) -> pd.DataFrame:
 
 def port_liquidity(tv: pd.DataFrame, tf_secs: int, kind: str, tick: float,
                    cfg: LiquidityCfg = DEFAULT_CFG) -> pd.DataFrame:  # fmt: skip
-    """The port's PX values on the export's bars (Engineered Liquidity always off)."""
+    """The port's PX values on the export's bars, with Engineered Liquidity and Prev. Week off
+    (PO3 v28.4 takes both from requests over history the export does not hold)."""
     return parity_frame(tv, tf_secs, kind, tv["dr_low"].tolist(), tv["dr_range"].tolist(), tick,
-                        replace(cfg, engineered=False))  # fmt: skip
+                        replace(cfg, engineered=False, week=False))  # fmt: skip
 
 
 def _same(a: float, b: float, tick: float) -> bool:
