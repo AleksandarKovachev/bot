@@ -933,8 +933,11 @@
 //     equal, and an SMR the cap pushed out is remembered (the last 64) so the next scan does not
 //     add it back — the boxes no longer rotate when more pairs qualify than "Max SMRs"; the
 //     Engineered swing test uses ta.highest / ta.lowest inside the HTF context.)
+//     (v28.4.7: the SMR scan reruns when a band moved by more than DR/270 — a tenth of the FCL /
+//     EQ band; the metals spread nudged the bands by a few ticks every bar — and when a gap was
+//     ADDED; removing a gap cannot make a new SMR.)
 // ═══════════════════════════════════════
-indicator("ICT PO3 Streamlined v28.4.6", overlay=true,
+indicator("ICT PO3 Streamlined v28.4.7", overlay=true,
      max_lines_count=500, max_labels_count=500, max_boxes_count=500, calc_bars_count=10000)
 // Only the CSD box reaches far back in history (time[_lb_off] — a tap can stay armed for
 //  a long time). `time` alone gets the 5000-bar buffer instead of EVERY series in the
@@ -1719,8 +1722,8 @@ if i_show_fvg and array.size(bf_t) > 0 and low <= array.max(bf_t)
                 array.unshift(isf_t, t_v), array.unshift(isf_b, b_v), array.unshift(isf_lbar, array.get(bf_lbar, i)), array.unshift(isf_gd, f_gap_dim(b_v, t_v))
                 while array.size(isf_t) > i_max_ifvg
                     array.pop(isf_t), array.pop(isf_b), array.pop(isf_lbar), array.pop(isf_gd)
+                gap_ver += 1
             array.remove(bf_t, i), array.remove(bf_b, i), array.remove(bf_drb, i), array.remove(bf_lbar, i), array.remove(bf_gd, i)
-            gap_ver += 1
 
 if i_show_fvg and array.size(sf_t) > 0 and high >= array.min(sf_b)
     for i = array.size(sf_t) - 1 to 0
@@ -1734,8 +1737,8 @@ if i_show_fvg and array.size(sf_t) > 0 and high >= array.min(sf_b)
                 array.unshift(ibf_t, t_v), array.unshift(ibf_b, b_v), array.unshift(ibf_lbar, array.get(sf_lbar, i)), array.unshift(ibf_gd, f_gap_dim(b_v, t_v))
                 while array.size(ibf_t) > i_max_ifvg
                     array.pop(ibf_t), array.pop(ibf_b), array.pop(ibf_lbar), array.pop(ibf_gd)
+                gap_ver += 1
             array.remove(sf_t, i), array.remove(sf_b, i), array.remove(sf_drb, i), array.remove(sf_lbar, i), array.remove(sf_gd, i)
-            gap_ver += 1
 
 if i_show_ifvg and array.size(ibf_t) > 0 and low <= array.max(ibf_t)
     for i = array.size(ibf_t) - 1 to 0
@@ -1744,7 +1747,6 @@ if i_show_ifvg and array.size(ibf_t) > 0 and low <= array.max(ibf_t)
         rm = (_ifvg_full and barstate.isconfirmed and close <= b_v) or (_ifvg_half and low <= (t_v+b_v)/2)
         if rm
             array.remove(ibf_t, i), array.remove(ibf_b, i), array.remove(ibf_lbar, i), array.remove(ibf_gd, i)
-            gap_ver += 1
 
 if i_show_ifvg and array.size(isf_t) > 0 and high >= array.min(isf_b)
     for i = array.size(isf_t) - 1 to 0
@@ -1753,7 +1755,6 @@ if i_show_ifvg and array.size(isf_t) > 0 and high >= array.min(isf_b)
         rm = (_ifvg_full and barstate.isconfirmed and close >= t_v) or (_ifvg_half and high >= (t_v+b_v)/2)
         if rm
             array.remove(isf_t, i), array.remove(isf_b, i), array.remove(isf_lbar, i), array.remove(isf_gd, i)
-            gap_ver += 1
 
 // FVG / iFVG drawing (v28.4): the survivors' boxes and labels, rebuilt on the last bar (every
 //  realtime tick, like the PO3 zones): the same box, colors and label (mid of the box, "·IRB"
@@ -1874,9 +1875,9 @@ f_smr_add(float nlo, float nhi, int nlb, float ilo, float ihi, int ilb, bool bul
 //  PO3 band moved, an SMR broke, or the last scan added one (an add can push an older SMR out
 //  at the cap, so the next scan may add again). Otherwise every overlapping pair is already
 //  tracked and the scan would add nothing.
-// Equal, or both na (na == na is false in Pine).
-f_same(float a, float b) =>
-    (na(a) and na(b)) or a == b
+// Equal within tol, or both na (na == na is false in Pine).
+f_same(float a, float b, float tol) =>
+    (na(a) and na(b)) or (not na(a) and not na(b) and math.abs(a - b) <= tol)
 var int smr_ver = -1
 var bool smr_again = true
 var float sb_a = na, var float sb_b = na, var float sb_c = na, var float sb_d = na
@@ -1903,9 +1904,10 @@ if i_show_smr and barstate.isconfirmed
                 _lne = array.get(smr_ln, i)
                 if not na(_lne)
                     line.set_x2(_lne, bar_index + fvg_right_offset)
-    _r_a = math.round_to_mintick(csd_rh_lo), _r_b = math.round_to_mintick(csd_rh_hi), _r_c = math.round_to_mintick(csd_rl_lo), _r_d = math.round_to_mintick(csd_rl_hi)
-    _r_e = math.round_to_mintick(csd2_lo), _r_f = math.round_to_mintick(csd2_hi), _r_g = math.round_to_mintick(csd1_lo), _r_h = math.round_to_mintick(csd1_hi)
-    _bands_same = f_same(_r_a, sb_a) and f_same(_r_b, sb_b) and f_same(_r_c, sb_c) and f_same(_r_d, sb_d) and f_same(_r_e, sb_e) and f_same(_r_f, sb_f) and f_same(_r_g, sb_g) and f_same(_r_h, sb_h)
+    _r_a = csd_rh_lo, _r_b = csd_rh_hi, _r_c = csd_rl_lo, _r_d = csd_rl_hi
+    _r_e = csd2_lo, _r_f = csd2_hi, _r_g = csd1_lo, _r_h = csd1_hi
+    _btol = math.max(syminfo.mintick, nz(dr_range, 0.0) / 270.0)
+    _bands_same = f_same(_r_a, sb_a, _btol) and f_same(_r_b, sb_b, _btol) and f_same(_r_c, sb_c, _btol) and f_same(_r_d, sb_d, _btol) and f_same(_r_e, sb_e, _btol) and f_same(_r_f, sb_f, _btol) and f_same(_r_g, sb_g, _btol) and f_same(_r_h, sb_h, _btol)
     if _smr_brk or smr_again or gap_ver != smr_ver or not _bands_same
         smr_again := false
         smr_ver := gap_ver
