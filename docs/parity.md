@@ -142,3 +142,38 @@ with only ICT PO3 on the chart:
    own bars with the export's dealing range (`PX dr_low` / `PX dr_range`), skips the first 1440
    computed bars (`--skip`: levels older than the export are still missing from the port there)
    and prints the mismatches per plot with the first bars that differ; exit code 1 when any.
+
+
+## Setups (ICT PO3 v28.5)
+
+ICT PO3 v28.5 draws the Purge & Revert and Sweep Reversal setups of `po3bt.cfd.matrix`. Its
+hidden plots are checked with `po3bt.setup_parity`, with only ICT PO3 on the chart:
+
+| Column | Value |
+|---|---|
+| `PX pd_h` ... `PX pw_l` | the PD / PPD / PW the indicator used (a daily / weekly request below 5m, the chart's own trackers from 5m) |
+| `PX book_hi` / `PX book_lo` | the nearest untaken session / cycle / day / 30m level above / below, after the bar |
+| `PX setup_pr` / `PX setup_sr` | on the decision bar: +1 long, -1 short, +2 / -2 two of one direction, 9 both directions, else 0 |
+| `PX entry_pr` / `PX entry_sr` | the limit on the bar that settles the setup, two bars after the decision (its entry gap is final then) |
+
+1. Open any chart of an index CFD whose bar divides 30 minutes (30s, 1m, 2m, 3m, 5m, 6m, 10m,
+   15m, 30m) and add ICT PO3 v28.5.
+2. Turn on **Parity export** and the setups to check (a setup type that is off is not
+   compared), turn off **Engineered Liquidity (MTF)**, and leave every other input at its
+   default (sessions Asia 18:00, London, NY AM, NY PM; the setups' level book runs the
+   sessions, 90m cycles and 30m candles itself, shown or not).
+3. Export the chart data as above.
+4. Run `uv run python -m po3bt.setup_parity FILE --tf 1m` (the chart's bar length: `30s`, `5m`
+   ...). The engine runs on the export's own bars, with the day levels of the export
+   (`PX pd_h` ...), the Sweeper without 15m swings, and no correlated market (PO3 has none).
+   It does not compare the first trading day of the export, and prints the mismatches per
+   column with the first bars that differ; exit code 1 when any.
+5. The day levels are checked against the bars themselves: on a 1m chart a 5000-bar export holds
+   about 3.5 trading days, too few for PW and PPD, so add `--history vantage/NAS100ft` (the
+   cached 1m bars of the symbol, three weeks before the export) to check them against the
+   full history; `--level-tol` (default 0.5) is the price tolerance.
+
+**Late (settle).** Pine learns an entry gap two bars after the decision, so it settles each
+setup then. A Sweep Reversal whose fill and stop only the settle can see re-arms the level and
+decides again one or two bars later than the engine does; that counts as "late (settle)", not
+as a mismatch. Everything else must be identical.
